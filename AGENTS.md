@@ -7,7 +7,7 @@
 
 ## Repo overview
 - pnpm monorepo (`pnpm-workspace.yaml`), Node/TS (ESM). Main packages:
-  - `packages/shared` (`@foldersync/shared`): sync domain types + `list-file.md`/zones registry codec (`list-file-codec.ts`) and diff logic. Built to `dist/` and consumed by other packages.
+  - `packages/shared` (`@foldersync/shared`): sync domain types, `list-file.md`/zones registry codec (`list-file-codec.ts`), diff logic, shared ignore constants/helpers (`sync-ignore.ts`), and dual-bar progress tracker (`sync-progress.ts`). Built to `dist/` and consumed by other packages.
   - `packages/desktop-agent` (`@foldersync/desktop-agent`): core PC agent/server (HTTP+WS), Google Drive/Telegram integration, folder watching/indexing, and sync orchestration. Serves static Web UI from `packages/web-ui/dist` when present.
   - `packages/web-ui` (`@foldersync/web-ui`): React/Vite dashboard (port 8384 via agent). Also hosts **Android dev simulator** via `vite.mobile.config.ts` + mobile dev-fs middleware on port 8390.
   - `packages/mobile-app` (`@foldersync/mobile-app`): Expo/React Native (SDK 58) app with separate Android sync engine (`src/services/android-sync-engine.ts`) and platform storage adapters (`src/storage/platform-fs.ts`, SAF on native, `/__mobile_dev_fs/*` shim in web-sim).
@@ -18,7 +18,7 @@
 - Build all (order matters): `pnpm build` → builds `shared`, then `web-ui`, then `desktop-agent`, then `mobile-app` (`mobile-app` build = `tsc --noEmit`).
 - Run desktop agent (serves API + built Web UI): `pnpm start` (or `pnpm --filter @foldersync/desktop-agent start` after build). Dev: `pnpm dev`.
 - Second local PC node for multi-device testing: `pnpm dev:node2` (default port 8385, separate config at `~/.foldersync/desktop-agent-node2/config.json`, sync dir `/tmp/foldersync-pc-node2` unless env overridden).
-- Mobile web simulator (runs `packages/mobile-app/App.tsx` in browser, uses local FS shim): `pnpm dev:mobile` → http://localhost:8390. Real Android dev client: `npx --yes expo@58.0.23 start --dir packages/mobile-app --lan`.
+- Mobile web simulator (runs `packages/mobile-app/App.tsx` in browser, uses local FS shim): `pnpm dev:mobile` (or `pnpm sim:mobile`) → http://localhost:8390. Real Android dev client (Expo Go SDK 58): `pnpm mobile`.
 - Tests (all): `pnpm test` (`pnpm -r test`; `web-ui`/`mobile-app` scripts are placeholders that echo, so real tests are in `shared` and `desktop-agent`).
 - Focused tests: `pnpm --filter @foldersync/shared test`, `pnpm --filter @foldersync/desktop-agent test`, or run a single file with Vitest from package dir, e.g. `pnpm --filter @foldersync/desktop-agent exec vitest run test/sync-coordinator.test.ts`.
 

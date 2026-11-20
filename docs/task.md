@@ -142,3 +142,15 @@
 - [x] **Task 24.1**: Tạo `packages/shared/src/sync-ignore.ts` (export qua `index.ts`) chứa tập trung `SYNC_TMP_DIR_NAME`, `UNSYNCED_BACKUP_DIR_NAME`, `SYSTEM_IGNORED_NAMES`, `TRANSIENT_FILE_PREFIXES`, `TRANSIENT_FILE_SUFFIXES` cùng 3 helper (`isInternalSyncArtifactName`, `shouldIgnoreSyncEntryName`, `shouldIgnoreSyncRelativePath`), viết unit test `packages/shared/test/sync-ignore.test.ts` và build `@foldersync/shared`
 - [x] **Task 24.2**: Refactor toàn bộ 5 file đang lặp (`folder-service.ts`, `file-indexer.ts`, `sync-coordinator.ts`, `platform-fs.ts`, `vite.mobile.config.ts`) sang dùng hằng số & helper từ `@foldersync/shared`
 - [x] **Task 24.3**: Cập nhật docs (`docs/system-architecture.md`, `docs/task.md`), kiểm chứng `pnpm -r build && pnpm test` + Vite Mobile Simulator build, và tạo 1 commit gọn riêng cho phần refactor này
+
+## Phase 6: Tiến Độ 2 Thanh (Tổng & Từng File), Lệnh Ngắn Mobile Expo & Đồng Bộ Tài Liệu
+> 📄 **Tài liệu chi tiết giai đoạn này**: [docs/phase-6-progress-and-dx.md](./phase-6-progress-and-dx.md)
+
+- [x] **Task 6.1**: Thêm lệnh ngắn khởi chạy Expo Mobile từ root (`pnpm mobile`, `pnpm sim:mobile`) trong `package.json` và `packages/mobile-app/package.json`
+- [x] **Task 6.2**: Mở rộng `SyncProgress` (Dual-Bar) và tạo bộ theo dõi dùng chung `SyncProgressTracker` + `formatSyncBytes` + unit test trong `@foldersync/shared`
+- [x] **Task 6.3**: Nâng cấp Desktop (`CloudStorageProvider`, `GoogleDriveProvider` streaming byte progress, `SyncCoordinator`, `packages/web-ui/src/App.tsx`) hỗ trợ 2 thanh tiến độ + viết test kiểm chứng trong `sync-coordinator.test.ts`
+- [x] **Task 6.4**: Nâng cấp Mobile (`platform-fs.ts` dùng `createDownloadResumable`/stream, `expo-stubs.ts`, `android-sync-engine.ts` dùng `XMLHttpRequest.upload.onprogress`, `packages/mobile-app/App.tsx`) hỗ trợ 2 thanh tiến độ
+- [x] **Task 6.5**: Đồng bộ toàn bộ tài liệu khớp code (`docs/system-architecture.md`, `docs/phase-5-ui-web-and-mobile.md`, `docs/implementation_plan.md`, `README.md`, `AGENTS.md`, tạo mới `docs/phase-6-progress-and-dx.md`), build + test toàn monorepo + kiểm tra Vite Mobile Simulator + khởi động lại daemon `:8384`
+- [x] **Task 6.6**: Hỗ trợ nút/cử chỉ Back Android (`onRequestClose` cho cả 7 `<Modal>`, `BackHandler` lùi thư mục con `currentSubDir`), chạm vùng nền tối đóng modal xem/chọn và cập nhật `rn-web-shim.tsx` (Escape + `Pressable` + `BackHandler` + `StyleSheet.absoluteFill`)
+- [x] **Task 6.7**: Sửa hiển thị đường dẫn SAF thân thiện (`formatDisplayFolderPath` hỗ trợ cả `devfs://`) trong Modal Quản lý Vùng trên Mobile và thêm thanh tìm kiếm + lọc nhanh vùng (`Tất cả` / `Đã tham gia` / `Chưa tham gia`) đồng bộ trên cả Mobile (`App.tsx`) và Web UI (`SyncZonesPanel.tsx`)
+- [x] **Task 6.8**: Thêm tính năng Quản lý & Gỡ thiết bị thành viên khỏi vùng (hỗ trợ tìm kiếm, chọn nhiều & gỡ hàng loạt khi số thành viên lớn, tự kích hoạt Ephemeral Relay Auto-Purge & Tombstone Cleanup trên Drive) trên Desktop Agent, Web UI, Mobile App, vá `leaveAndroidZone` đồng bộ Cloud và viết integration test

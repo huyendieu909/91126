@@ -1,6 +1,6 @@
 # 🏗️ Kiến Trúc Hệ Thống FolderSync (Android · Linux · Windows)
 
-> **Cập nhật đến**: Giai đoạn 8 (Expo SDK 58 · Trạm Trung Chuyển Tự Hủy · Bảo Vệ Thư Mục Có Sẵn Dữ Liệu · Xác Thực 4G/5G Độc Lập)
+> **Cập nhật đến**: Phase 6 (Dual-Bar Sync Progress · Multi-Zone Sync · Trạm Trung Chuyển Tự Hủy · Mobile File Manager & Messenger Upload · Lệnh Ngắn `pnpm mobile`)
 
 Tài liệu này mô tả chi tiết kiến trúc tổng thể, cấu trúc bảng chỉ mục **`list-file.md`**, các luồng hoạt động cốt lõi và sơ đồ **Mermaid** của hệ thống **FolderSync**.
 
@@ -26,30 +26,30 @@ Tài liệu này mô tả chi tiết kiến trúc tổng thể, cấu trúc bả
 ```mermaid
 flowchart TB
     subgraph Shared["📦 @foldersync/shared (TypeScript Core)"]
-        Types["types.ts\n(ListFileDocument, FileIndexEntry,\nFolderSwitchMode, ExistingDataMode)"]
-        Codec["list-file-codec.ts\n(parseListFile, serializeListFile, diffListFiles)"]
+        Types["types.ts & sync-ignore.ts\n(ListFileDocument, SyncProgress,\nSHOULD_IGNORE filters)"]
+        Codec["list-file-codec.ts & sync-progress.ts\n(parseListFile, diffListFiles,\nSyncProgressTracker Dual-Bar)"]
     end
 
     subgraph Desktop["💻 @foldersync/desktop-agent (Linux & Windows - Port 8384)"]
         Cfg["ConfigService\n(config.json + Auto-load .env)"]
         Fld["FolderService\n(POINT_ONLY / COPY_EXISTING +\nMERGE_ALL / ISOLATE_BACKUP / CREATE_SUBFOLDER)"]
-        Idx["FileIndexer & FolderWatcher\n(Chokidar + SHA-256 + Anti-Loop Lock)"]
-        Coord["SyncCoordinator\n(3-Way Diff + Ephemeral Relay Purge +\nDELETED Cleanup + .conflict Backup)"]
-        GDrive["GoogleOAuthService & GoogleDriveProvider\n(OAuth2 Loopback + Mobile Bridge API)"]
-        Tele["TelegramService\n(Long-polling /status, /list, /sync + Push Alert)"]
-        Srv["Fastify Server + WebSocket (/ws)"]
+        Idx["FileIndexer & FolderWatcher\n(Chokidar Multi-Zone + SHA-256 + Anti-Loop Lock)"]
+        Coord["SyncCoordinator\n(3-Way Diff + Dual-Bar Byte Progress +\nEphemeral Relay + DELETED Cleanup)"]
+        GDrive["GoogleOAuthService & GoogleDriveProvider\n(OAuth2 Loopback + Streaming Upload/Download +\nMobile Bridge API)"]
+        Tele["TelegramService\n(1-Click Deep-Link Pairing + /status, /list, /sync)"]
+        Srv["Node HTTP Server (node:http) +\nWebSocket (ws /ws)"]
     end
 
     subgraph WebUI["🌐 @foldersync/web-ui (React 18 + Vite + Tailwind)"]
         Onboard["OnboardingView & FolderBrowserModal"]
-        Dash["Dashboard & ListFileTable (Markdown Viewer)"]
-        Modals["SettingsModals & SyncActivityLog (Live WS)"]
+        Dash["Dashboard (Dual-Bar Progress) &\nListFileTable (Zone Filter)"]
+        Modals["SyncZonesPanel, SettingsModals &\nSyncActivityLog (Live WS)"]
     end
 
     subgraph Mobile["📱 @foldersync/mobile-app (Android - React Native / Expo SDK 58)"]
-        MCfg["mobile-config.ts\n(AsyncStorage + 1-Tap PC Bridge +\n4G/5G Auto RefreshToken)"]
-        MEngine["android-sync-engine.ts\n(SAF Recursive Scanner + SHA-256 +\nEphemeral Relay + Telegram Push)"]
-        MUI["App.tsx\n(Native Tabs: Đồng bộ, list-file.md, Cài đặt)"]
+        MCfg["mobile-config.ts & platform-fs.ts\n(expo-file-system JSON / Simulator localStorage +\n1-Tap Bridge + 4G/5G Auto RefreshToken)"]
+        MEngine["android-sync-engine.ts\n(SAF Recursive Scanner + Dual-Bar Progress +\ncreateDownloadResumable & XHR Upload)"]
+        MUI["App.tsx\n(Zone Pills, File Manager, In-App Viewer,\nMessenger Upload & Dual-Bar Progress)"]
     end
 
     subgraph Cloud["☁️ Hạ Tầng Trung Gian (Zero-Server)"]
@@ -75,22 +75,22 @@ flowchart TB
 File `list-file.md` được lưu cả ở thư mục đồng bộ cục bộ của mỗi máy lẫn trên thư mục `.FolderSync_Workspace` của Google Drive:
 
 ```markdown
-# FolderSync Index (list-file.md)
+# 📋 Danh Sách File Đồng Bộ (FolderSync Index)
 
-- **Last Updated**: 2026-11-10T10:00:00.000Z
-- **Updated By**: Linux-PC
-- **Revision**: 12
-- **Known Devices**: Linux-PC, Windows-PC, Android-Phone
+- **Cập nhật lần cuối**: `2026-11-10T10:00:00.000Z`
+- **Thiết bị cập nhật**: `Linux-PC`
+- **Phiên bản chỉ mục (Revision)**: `12`
+- **Thiết bị tham gia**: `Android-Phone, Linux-PC, Windows-PC`
 
-| Relative Path | SHA-256 | Size (Bytes) | Modified At (ISO) | Status | Updated By | Drive File ID | Synced Devices |
-| :--- | :--- | ---: | :--- | :--- | :--- | :--- | :--- |
-| `docs/spec.pdf` | `a1b2c3...` | 14200 | 2026-11-10T09:55:00.000Z | ACTIVE | Linux-PC | `-` | Linux-PC, Windows-PC, Android-Phone |
-| `notes/todo.txt` | `f9e8d7...` | 512 | 2026-11-10T10:00:00.000Z | ACTIVE | Android-Phone | `1AbCdEfGhIjKlMnOp` | Android-Phone |
+| Đường dẫn file (`Path`) | Mã băm (`SHA-256`) | Dung lượng (`Bytes`) | Thời gian sửa (`ModifiedAt`) | Trạng thái (`Status`) | Thiết bị (`UpdatedBy`) | Drive ID (`DriveFileId`) | Đã nhận (`SyncedDevices`) |
+| :--- | :--- | ---: | :--- | :---: | :--- | :--- | :--- |
+| `docs/spec.pdf` | `a1b2c3...` | 14200 | `2026-11-10T09:55:00.000Z` | `ACTIVE` | `Linux-PC` | `-` | `Android-Phone, Linux-PC, Windows-PC` |
+| `notes/todo.txt` | `f9e8d7...` | 512 | `2026-11-10T10:00:00.000Z` | `ACTIVE` | `Android-Phone` | `1AbCdEfGhIjKlMnOp` | `Android-Phone` |
 ```
 
-- **Khi `Drive File ID` là `1AbCdEfGhIjKlMnOp`**: File đang nằm tạm trên Google Drive vì mới chỉ có `Android-Phone` trong cột `Synced Devices`.
-- **Khi `Drive File ID` là `'-'`**: Cả 3 thiết bị trong `Known Devices` đều đã tải xong (`Synced Devices: Linux-PC, Windows-PC, Android-Phone`), nên bản tạm trên Google Drive đã được **tự động xóa sạch**.
-- **Khi cột `Synced Devices` có hậu tố `@NEED_UPLOAD`**: Một thiết bị mới vừa tham gia chưa có file này trên ổ cứng nên bật cờ yêu cầu một máy cũ đẩy tạm lại lên Google Drive.
+- **Khi `Drive ID (DriveFileId)` là `1AbCdEfGhIjKlMnOp`**: File đang nằm tạm trên Google Drive vì mới chỉ có `Android-Phone` trong cột `Đã nhận (SyncedDevices)`.
+- **Khi `Drive ID (DriveFileId)` là `'-'`**: Cả 3 thiết bị trong `Thiết bị tham gia` đều đã tải xong (`Android-Phone, Linux-PC, Windows-PC`), nên bản tạm trên Google Drive đã được **tự động xóa sạch**.
+- **Khi cột `Đã nhận (SyncedDevices)` có hậu tố `@NEED_UPLOAD`**: Một thiết bị mới vừa tham gia chưa có file này trên ổ cứng nên bật cờ yêu cầu một máy cũ đẩy tạm lại lên Google Drive.
 
 ---
 
@@ -185,11 +185,11 @@ sequenceDiagram
     alt Cách 1: Liên kết 1-Chạm với PC (Chỉ cần làm 1 lần duy nhất)
         Phone->>PC: GET /api/auth/mobile-bridge
         PC-->>Phone: Trả về clientId, clientSecret, refreshToken (vĩnh viễn) + Telegram Config
-        Phone->>Phone: Lưu refreshToken vĩnh viễn vào AsyncStorage
+        Phone->>Phone: Lưu refreshToken vào FileSystem (foldersync-mobile-config.json)
     else Cách 2: Đăng nhập độc lập 100% trên 4G/5G (Không cần PC)
         Phone->>Google: Mở trình duyệt lấy Authorization Code
         Phone->>Google: POST /token (đổi Code lấy refreshToken + accessToken)
-        Phone->>Phone: Lưu refreshToken vĩnh viễn vào AsyncStorage
+        Phone->>Phone: Lưu refreshToken vào FileSystem (foldersync-mobile-config.json)
     end
 
     Note over Phone,Google: Mọi lần đồng bộ về sau trên 4G/5G/Wi-Fi (Hoàn toàn độc lập, không cần PC)
@@ -204,7 +204,7 @@ sequenceDiagram
 
 ### 4.5. Kiến Trúc Mạng Lưới Nhiều Vùng Đồng Bộ Độc Lập (Multi-Zone Sync Network)
 
-Hệ thống hỗ trợ tạo nhiều **Vùng Đồng Bộ (`SyncZone`)** độc lập. Mỗi vùng có 1 thư mục riêng trên Google Drive (`Zone_<zoneId>`), 1 bảng chỉ mục `list-file.md` riêng và danh sách thành viên (`knownDevices` / `memberDevices`) riêng được quản lý qua `zones-registry.json`:
+Hệ thống hỗ trợ tạo nhiều **Vùng Đồng Bộ (`SyncZone`)** độc lập. Mỗi vùng có 1 thư mục riêng trên Google Drive (`Zone_<zoneId>`), 1 bảng chỉ mục `list-file.md` riêng và danh sách thành viên (`knownDevices` / `memberDevices`) riêng được quản lý qua `zones-registry.json`. Hỗ trợ **Quản lý & gỡ thiết bị thành viên** (tìm kiếm, chọn nhiều và gỡ hàng loạt qua `POST /api/zones/remove-devices` trên PC hoặc `removeAndroidZoneDevices` trên Mobile) để tự động giải phóng & tự hủy các file tạm bị treo do Simulator hoặc máy hỏng không còn online:
 
 ```mermaid
 flowchart TD
@@ -262,17 +262,27 @@ flowchart TD
 
 ---
 
+### 4.8. Tiến Độ Đồng Bộ 2 Thanh (Dual-Bar Progress: Tổng Chu Kỳ & Byte Từng File)
+
+- **Hợp đồng dùng chung ([`SyncProgressTracker`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/sync-progress.ts))**: Mở rộng [`SyncProgress`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/types.ts#L226-L246) với nhóm trường **Tiến độ tổng** (`overallCurrent`, `overallTotal`, `overallPercent`, `overallBytesDone`, `overallBytesTotal`) chạy liên tục từ `0% -> 100%` qua mọi pha (tải về, đẩy lên, xóa, xử lý xung đột) và nhóm trường **Chi tiết file hiện tại** (`fileBytesDone`, `fileBytesTotal`, `filePercent`). Hỗ trợ throttle `~120ms` để tránh làm nghẽn WebSocket và React render.
+- **Desktop ([`GoogleDriveProvider`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/google-drive-service.ts) + [`SyncCoordinator`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/sync-coordinator.ts))**: Upload multipart bằng `ReadableStream` từng chunk `64 KB` kèm `Content-Length`, và download theo stream `res.body.getReader()` ghi trực tiếp xuống file handle để cập nhật byte thực tế.
+- **Mobile ([`platform-fs.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/platform-fs.ts) + [`android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts))**: Tải về bằng `FileSystem.createDownloadResumable` trên Android thật (hoặc stream `res.body` trên Web Simulator) và đẩy lên bằng `XMLHttpRequest.upload.onprogress` quy đổi về dung lượng file gốc.
+- **Hiển thị UI ([`web-ui/src/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/App.tsx) & [`mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx))**: Khi đồng bộ từ 2 file trở lên (`overallTotal > 1`), hiển thị song song **Thanh 1 (Tiến độ tổng: số file & tổng dung lượng)** và **Thanh 2 (File đang xử lý: đường dẫn & byte đang truyền)**; khi chỉ có 1 file thì hiển thị gọn 1 thanh chi tiết theo byte.
+
+---
+
 ## 5. Danh Mục Các Package & File Quan Trọng
 
 | Package | File chính | Vai trò |
 | :--- | :--- | :--- |
-| **`@foldersync/shared`** | [`packages/shared/src/types.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/types.ts) | Định nghĩa toàn bộ kiểu dữ liệu dùng chung (`ListFileDocument`, `FileIndexEntry`, `ExistingDataMode`, `FolderSwitchMode`). |
+| **`@foldersync/shared`** | [`packages/shared/src/types.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/types.ts) | Định nghĩa toàn bộ kiểu dữ liệu dùng chung (`ListFileDocument`, `FileIndexEntry`, `SyncProgress`, `ExistingDataStrategy`, `SwitchFolderMode`). |
 | **`@foldersync/shared`** | [`packages/shared/src/list-file-codec.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/list-file-codec.ts) | Bộ giải mã/mã hóa bảng Markdown `list-file.md` và thuật toán so khớp 3 chiều `diffListFiles`. |
 | **`@foldersync/shared`** | [`packages/shared/src/sync-ignore.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/sync-ignore.ts) | Hằng số và bộ lọc dùng chung toàn monorepo cho thư mục tạm (`.sync_tmp`, `.unsynced_local_backup`), file hệ thống và file khóa tạm. |
+| **`@foldersync/shared`** | [`packages/shared/src/sync-progress.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/sync-progress.ts) | `SyncProgressTracker` và `formatSyncBytes` điều phối tiến độ tổng và tiến độ byte từng file (Dual-Bar Progress). |
 | **`@foldersync/desktop-agent`** | [`packages/desktop-agent/src/services/config-service.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/config-service.ts) | Quản lý `config.json` trên PC và tự động nạp biến môi trường từ `.env`. |
 | **`@foldersync/desktop-agent`** | [`packages/desktop-agent/src/services/folder-service.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/folder-service.ts) | Chọn/đổi thư mục đồng bộ (`POINT_ONLY` / `COPY_EXISTING`) và 3 chế độ bảo vệ thư mục có sẵn dữ liệu. |
-| **`@foldersync/desktop-agent`** | [`packages/desktop-agent/src/services/sync-coordinator.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/sync-coordinator.ts) | Bộ điều phối đồng bộ trung tâm trên PC: tải/đẩy file, tự hủy file tạm trên Drive, tự xóa dòng `DELETED`. |
-| **`@foldersync/desktop-agent`** | [`packages/desktop-agent/src/server.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/server.ts) | Fastify REST API + WebSocket `/ws` + `/api/auth/mobile-bridge` + phục vụ tĩnh Web UI tại cổng `8384`. |
-| **`@foldersync/web-ui`** | [`packages/web-ui/src/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/App.tsx) | Giao diện quản trị trên trình duyệt cho Linux & Windows. |
-| **`@foldersync/mobile-app`** | [`packages/mobile-app/src/services/android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts) | Lõi đồng bộ trên Android sử dụng SAF (quét đệ quy thư mục con), `SHA-256` và cơ chế Trạm trung chuyển tự hủy. |
-| **`@foldersync/mobile-app`** | [`packages/mobile-app/src/storage/mobile-config.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/mobile-config.ts) | Lưu trữ cấu hình Android, liên kết 1-chạm với PC và tự động làm mới `accessToken` trên 4G/5G. |
+| **`@foldersync/desktop-agent`** | [`packages/desktop-agent/src/services/sync-coordinator.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/sync-coordinator.ts) | Bộ điều phối đồng bộ trung tâm trên PC: tải/đẩy file, theo dõi tiến độ 2 thanh, tự hủy file tạm trên Drive, tự xóa dòng `DELETED`. |
+| **`@foldersync/desktop-agent`** | [`packages/desktop-agent/src/server.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/server.ts) | Node HTTP REST API (`node:http`) + WebSocket (`ws` tại `/ws`) + `/api/auth/mobile-bridge` + phục vụ tĩnh Web UI tại cổng `8384`. |
+| **`@foldersync/web-ui`** | [`packages/web-ui/src/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/App.tsx) | Giao diện quản trị trên trình duyệt cho Linux & Windows (hỗ trợ Dual-Bar Progress & Multi-Zone). |
+| **`@foldersync/mobile-app`** | [`packages/mobile-app/src/services/android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts) | Lõi đồng bộ trên Android sử dụng SAF (quét đệ quy thư mục con), `SHA-256`, tiến độ byte XHR/`createDownloadResumable` và cơ chế Trạm trung chuyển tự hủy. |
+| **`@foldersync/mobile-app`** | [`packages/mobile-app/src/storage/mobile-config.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/mobile-config.ts) | Lưu trữ cấu hình Android (qua `platform-fs.ts`), liên kết 1-chạm với PC và tự động làm mới `accessToken` trên 4G/5G. |
