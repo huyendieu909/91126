@@ -229,8 +229,26 @@ export interface SyncProgress {
   total: number;
   currentPath?: string | null;
   message?: string;
-  /** 0-100 when total > 0 */
+  /** 0-100 when total > 0 (khớp overallPercent khi có tác vụ) */
   percent: number;
+  /** Tiến độ tổng trên toàn bộ chu kỳ đồng bộ */
+  overallCurrent?: number;
+  overallTotal?: number;
+  overallPercent?: number;
+  overallBytesDone?: number;
+  overallBytesTotal?: number;
+  /** Tiến độ byte chi tiết cho file hiện tại (currentPath) */
+  fileBytesDone?: number;
+  fileBytesTotal?: number;
+  filePercent?: number;
+}
+
+export interface SyncProgressTrackerOptions {
+  overallTotal: number;
+  overallBytesTotal: number;
+  throttleMs?: number;
+  onEmit: (progress: SyncProgress) => void;
+  now?: () => number;
 }
 
 export interface SyncStatusSnapshot {
