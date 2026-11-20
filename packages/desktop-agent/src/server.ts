@@ -344,6 +344,23 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
+      // POST /api/zones/remove-devices
+      if (req.method === 'POST' && pathname === '/api/zones/remove-devices') {
+        if (!ctx.syncCoordinator) {
+          sendJson(res, 400, { error: 'SyncCoordinator chưa được khởi tạo.' });
+          return;
+        }
+        const body = await readJsonBody<{ zoneId: string; deviceNames: string[] }>(req);
+        if (!body.zoneId || !Array.isArray(body.deviceNames)) {
+          sendJson(res, 400, { error: 'Thiếu zoneId hoặc danh sách deviceNames.' });
+          return;
+        }
+        const result = await ctx.syncCoordinator.removeZoneDevices(body.zoneId, body.deviceNames);
+        const config = await ctx.configService.getPublicConfig();
+        sendJson(res, 200, { ...result, config });
+        return;
+      }
+
       // POST /api/zones/activate
       if (req.method === 'POST' && pathname === '/api/zones/activate') {
         if (!ctx.syncCoordinator) {

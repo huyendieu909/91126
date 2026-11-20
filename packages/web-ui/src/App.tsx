@@ -7,14 +7,15 @@ import {
   CheckCircle2,
   AlertCircle,
 } from 'lucide-react';
-import type {
-  ExistingDataStrategy,
-  ListFileDocument,
-  PublicAppConfig,
-  SwitchFolderMode,
-  SyncLogEntry,
-  SyncProgress,
-  SyncStatusSnapshot,
+import {
+  formatSyncBytes,
+  type ExistingDataStrategy,
+  type ListFileDocument,
+  type PublicAppConfig,
+  type SwitchFolderMode,
+  type SyncLogEntry,
+  type SyncProgress,
+  type SyncStatusSnapshot,
 } from '@foldersync/shared';
 import { api, subscribeAgentEvents } from './services/api';
 import { OnboardingView } from './components/OnboardingView';
@@ -191,45 +192,125 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="max-w-7xl mx-auto px-6 py-8 space-y-6">
-        {(syncStatus?.isSyncing || syncProgress) && (
-          <div className="rounded-2xl border border-indigo-500/30 bg-slate-900/70 backdrop-blur-md p-5 space-y-3">
-            <div className="flex items-center justify-between gap-4">
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-white">
-                  {syncProgress?.message || 'Đang đồng bộ dữ liệu...'}
-                </div>
-                {syncProgress?.currentPath && (
-                  <div className="text-xs text-slate-400 truncate mt-1 font-mono">
-                    {syncProgress.currentPath}
-                  </div>
+        {(syncStatus?.isSyncing || syncProgress) &&
+          (() => {
+            const overallTotal = syncProgress?.overallTotal ?? syncProgress?.total ?? 0;
+            const overallCurrent = syncProgress?.overallCurrent ?? syncProgress?.current ?? 0;
+            const overallPercent = syncProgress?.overallPercent ?? syncProgress?.percent ?? 0;
+            const overallBytesTotal = syncProgress?.overallBytesTotal ?? 0;
+            const overallBytesDone = syncProgress?.overallBytesDone ?? 0;
+            const fileBytesTotal = syncProgress?.fileBytesTotal ?? 0;
+            const fileBytesDone = syncProgress?.fileBytesDone ?? 0;
+            const filePercent =
+              syncProgress?.filePercent ??
+              (fileBytesTotal > 0
+                ? Math.min(100, Math.round((fileBytesDone / fileBytesTotal) * 100))
+                : overallPercent);
+            const showDualBars = overallTotal > 1;
+
+            return (
+              <div className="rounded-2xl border border-indigo-500/30 bg-slate-900/70 backdrop-blur-md p-5 space-y-3">
+                {showDualBars ? (
+                  <>
+                    {/* Thanh 1: Tiến độ tổng */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">
+                            Tiến độ tổng
+                          </span>
+                          <span className="text-sm font-semibold text-white truncate">
+                            {overallCurrent}/{overallTotal} file
+                          </span>
+                        </div>
+                        <div className="text-xs font-semibold text-indigo-300 shrink-0">
+                          {overallBytesTotal > 0
+                            ? `${formatSyncBytes(overallBytesDone)} / ${formatSyncBytes(overallBytesTotal)} · ${overallPercent}%`
+                            : `${overallPercent}%`}
+                        </div>
+                      </div>
+                      <div className="h-2.5 w-full rounded-full bg-slate-800 overflow-hidden border border-slate-700/60">
+                        <div
+                          className="h-full bg-indigo-500 transition-all duration-200"
+                          style={{ width: `${Math.max(2, overallPercent)}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Thanh 2: File đang thực hiện */}
+                    {syncProgress?.currentPath && syncProgress.phase !== 'FINALIZING' ? (
+                      <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-slate-300">
+                              {syncProgress.message || 'Đang xử lý file...'}
+                            </div>
+                            <div className="text-xs text-sky-300 truncate mt-0.5 font-mono">
+                              {syncProgress.currentPath}
+                            </div>
+                          </div>
+                          <div className="text-xs font-semibold text-sky-300 shrink-0">
+                            {fileBytesTotal > 0
+                              ? `${formatSyncBytes(fileBytesDone)} / ${formatSyncBytes(fileBytesTotal)} (${filePercent}%)`
+                              : `${filePercent}%`}
+                          </div>
+                        </div>
+                        <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden border border-slate-700/60">
+                          <div
+                            className="h-full bg-sky-400 transition-all duration-150"
+                            style={{ width: `${Math.max(2, filePercent)}%` }}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-xs text-slate-400 pt-1">
+                        {syncProgress?.message || 'Đang hoàn tất đồng bộ...'}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-white">
+                          {syncProgress?.message || 'Đang đồng bộ dữ liệu...'}
+                        </div>
+                        {syncProgress?.currentPath && (
+                          <div className="text-xs text-slate-400 truncate mt-1 font-mono">
+                            {syncProgress.currentPath}
+                          </div>
+                        )}
+                      </div>
+                      <div className="text-xs font-semibold text-indigo-300 shrink-0">
+                        {overallTotal > 0
+                          ? fileBytesTotal > 0
+                            ? `${formatSyncBytes(fileBytesDone)} / ${formatSyncBytes(fileBytesTotal)} (${filePercent}%)`
+                            : `${overallCurrent}/${overallTotal} (${overallPercent}%)`
+                          : syncProgress?.phase === 'SCANNING'
+                            ? 'Quét...'
+                            : 'Đang xử lý...'}
+                      </div>
+                    </div>
+                    <div className="h-2.5 w-full rounded-full bg-slate-800 overflow-hidden border border-slate-700/60">
+                      <div
+                        className="h-full bg-indigo-500 transition-all duration-200"
+                        style={{
+                          width: `${
+                            overallTotal > 0
+                              ? Math.max(2, fileBytesTotal > 0 ? filePercent : overallPercent)
+                              : syncStatus?.isSyncing
+                                ? 100
+                                : 0
+                          }%`,
+                          opacity: overallTotal > 0 ? 1 : syncStatus?.isSyncing ? 0.35 : 0,
+                        }}
+                      />
+                    </div>
+                  </>
                 )}
               </div>
-              <div className="text-xs font-semibold text-indigo-300 shrink-0">
-                {syncProgress && syncProgress.total > 0
-                  ? `${syncProgress.current}/${syncProgress.total} (${syncProgress.percent}%)`
-                  : syncProgress?.phase === 'SCANNING'
-                    ? 'Quét...'
-                    : 'Đang xử lý...'}
-              </div>
-            </div>
-            <div className="h-2.5 w-full rounded-full bg-slate-800 overflow-hidden border border-slate-700/60">
-              <div
-                className="h-full bg-indigo-500 transition-all duration-300"
-                style={{
-                  width: `${
-                    syncProgress && syncProgress.total > 0
-                      ? Math.max(2, syncProgress.percent)
-                      : syncStatus?.isSyncing
-                        ? 100
-                        : 0
-                  }%`,
-                  opacity:
-                    syncProgress && syncProgress.total > 0 ? 1 : syncStatus?.isSyncing ? 0.35 : 0,
-                }}
-              />
-            </div>
-          </div>
-        )}
+            );
+          })()}
 
         {/* Multi-Zone Sync Network Panel */}
         <SyncZonesPanel config={config} onZonesUpdated={refreshAll} />

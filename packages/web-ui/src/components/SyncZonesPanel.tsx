@@ -10,6 +10,12 @@ import {
   Users,
   CheckCircle2,
   Sparkles,
+  Search,
+  X,
+  UserMinus,
+  Trash2,
+  CheckSquare,
+  Square,
 } from 'lucide-react';
 import type {
   ExistingDataStrategy,
@@ -31,6 +37,13 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({ config, onZonesU
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [newZoneName, setNewZoneName] = useState('');
   const [newZoneDesc, setNewZoneDesc] = useState('');
+  const [zoneSearch, setZoneSearch] = useState('');
+  const [zoneFilter, setZoneFilter] = useState<'ALL' | 'JOINED' | 'AVAILABLE'>('ALL');
+  const [membersModalZoneId, setMembersModalZoneId] = useState<string | null>(null);
+  const [memberSearch, setMemberSearch] = useState('');
+  const [selectedDevices, setSelectedDevices] = useState<Set<string>>(new Set());
+  const [removingMembers, setRemovingMembers] = useState(false);
+  const [memberActionBanner, setMemberActionBanner] = useState<string | null>(null);
   const [folderPickerTarget, setFolderPickerTarget] = useState<
     | { type: 'CREATE'; zoneName: string; description?: string }
     | { type: 'JOIN'; zoneId: string; zoneName: string }
@@ -39,6 +52,31 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({ config, onZonesU
 
   const zones: LocalZoneBinding[] = config.zones ?? [];
   const activeZoneId = config.activeZoneId || 'default-zone';
+
+  const joinedCount = zones.filter((z) => z.joined).length;
+  const availableCount = zones.length - joinedCount;
+  const sortedZones = [...zones].sort((a, b) => {
+    const aOrder = a.zoneId === activeZoneId && a.joined ? 0 : a.joined ? 1 : 2;
+    const bOrder = b.zoneId === activeZoneId && b.joined ? 0 : b.joined ? 1 : 2;
+    if (aOrder !== bOrder) return aOrder - bOrder;
+    return a.zoneName.localeCompare(b.zoneName);
+  });
+  const normalizedZoneQuery = zoneSearch.trim().toLowerCase();
+  const filteredZones = sortedZones.filter((z) => {
+    if (zoneFilter === 'JOINED' && !z.joined) return false;
+    if (zoneFilter === 'AVAILABLE' && z.joined) return false;
+    if (!normalizedZoneQuery) return true;
+    const haystack = [
+      z.zoneName,
+      z.zoneId,
+      z.description ?? '',
+      z.localFolderPath ?? '',
+      ...(z.memberDevices ?? []),
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(normalizedZoneQuery);
+  });
 
   const handleDiscover = async () => {
     setDiscovering(true);
@@ -84,6 +122,65 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({ config, onZonesU
       setBusyZoneId(null);
     }
   };
+
+  const openMembersModal = (zoneId: string) => {
+    setMembersModalZoneId(zoneId);
+    setMemberSearch('');
+    setSelectedDevices(new Set());
+    setMemberActionBanner(null);
+  };
+
+  const handleRemoveMembers = async (zone: LocalZoneBinding, targets: string[]) => {
+    const cleanTargets = Array.from(
+      new Set(targets.map((d) => d.trim()).filter((d) => Boolean(d) && d !== config.deviceName)),
+    );
+    if (cleanTargets.length === 0) return;
+
+    const previewNames =
+      cleanTargets.length <= 5
+        ? cleanTargets.join(', ')
+        : `${cleanTargets.slice(0, 5).join(', ')} và ${cleanTargets.length - 5} máy khác`;
+    const ok = window.confirm(
+      `Bạn có chắc muốn gỡ ${cleanTargets.length} thiết bị khỏi vùng "${zone.zoneName}"?\n(${previewNames})\n\nHệ thống sẽ tự động kích hoạt tự hủy các file tạm trên Google Drive đang bị treo do chờ thiết bị đã mất/offline này.`,
+    );
+    if (!ok) return;
+
+    setRemovingMembers(true);
+    setMemberActionBanner(null);
+    try {
+      const res = await api.removeZoneDevices(zone.zoneId, cleanTargets);
+      setSelectedDevices(new Set());
+      setMemberActionBanner(
+        `✅ Đã gỡ ${res.removedDevices.length} thiết bị · Tự hủy ${res.purgedRelayCount} file tạm & dọn ${res.purgedTombstoneCount} dòng DELETED trên Drive.`,
+      );
+      await onZonesUpdated();
+    } catch (err) {
+      setMemberActionBanner(
+        `❌ ${err instanceof Error ? err.message : 'Không thể gỡ thiết bị khỏi vùng.'}`,
+      );
+    } finally {
+      setRemovingMembers(false);
+    }
+  };
+
+  const membersModalZone = membersModalZoneId
+    ? zones.find((z) => z.zoneId === membersModalZoneId) ?? null
+    : null;
+  const sortedModalMembers = membersModalZone
+    ? [...(membersModalZone.memberDevices ?? [])].sort((a, b) => {
+        if (a === config.deviceName) return -1;
+        if (b === config.deviceName) return 1;
+        return a.localeCompare(b);
+      })
+    : [];
+  const normalizedMemberSearch = memberSearch.trim().toLowerCase();
+  const filteredModalMembers = normalizedMemberSearch
+    ? sortedModalMembers.filter((d) => d.toLowerCase().includes(normalizedMemberSearch))
+    : sortedModalMembers;
+  const removableFilteredMembers = filteredModalMembers.filter((d) => d !== config.deviceName);
+  const allFilteredSelected =
+    removableFilteredMembers.length > 0 &&
+    removableFilteredMembers.every((d) => selectedDevices.has(d));
 
   return (
     <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 backdrop-blur-md p-6 space-y-5">
@@ -131,8 +228,75 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({ config, onZonesU
           Chưa có vùng đồng bộ nào được đăng ký. Bấm <b>Quét Vùng Từ Cloud</b> hoặc <b>Tạo Vùng Sync Mới</b> để bắt đầu.
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {zones.map((zone) => {
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={zoneSearch}
+                onChange={(e) => setZoneSearch(e.target.value)}
+                placeholder="Tìm vùng theo tên, mã vùng, thư mục, tên máy..."
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 pl-9 pr-8 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              />
+              {zoneSearch && (
+                <button
+                  type="button"
+                  onClick={() => setZoneSearch('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  title="Xóa từ khóa"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { key: 'ALL', label: `Tất cả (${zones.length})` },
+                  { key: 'JOINED', label: `Đã tham gia (${joinedCount})` },
+                  { key: 'AVAILABLE', label: `Chưa tham gia (${availableCount})` },
+                ] as const
+              ).map((tab) => {
+                const selected = zoneFilter === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setZoneFilter(tab.key)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                      selected
+                        ? 'bg-indigo-600/20 text-indigo-300 border-indigo-500/40'
+                        : 'bg-slate-950/70 text-slate-400 border-slate-800 hover:text-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {filteredZones.length === 0 ? (
+            <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-5 text-center space-y-2">
+              <p className="text-xs text-slate-400">
+                Không tìm thấy vùng đồng bộ phù hợp với bộ lọc hiện tại.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setZoneSearch('');
+                  setZoneFilter('ALL');
+                }}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 border border-slate-700"
+              >
+                Xóa bộ lọc
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {filteredZones.map((zone) => {
             const isActive = zone.zoneId === activeZoneId && zone.joined;
             const isBusy = busyZoneId === zone.zoneId;
 
@@ -185,15 +349,28 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({ config, onZonesU
                   )}
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 pt-1">
-                    <span className="inline-flex items-center gap-1">
-                      <Users className="w-3.5 h-3.5 text-indigo-400" />
-                      Thành viên ({zone.memberDevices?.length || 0}):{' '}
-                      <strong className="text-slate-200">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <Users className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span>Thành viên ({zone.memberDevices?.length || 0}):</span>
+                      <strong className="text-slate-200 truncate max-w-[260px]">
                         {zone.memberDevices && zone.memberDevices.length > 0
-                          ? zone.memberDevices.join(', ')
+                          ? zone.memberDevices.length <= 3
+                            ? zone.memberDevices.join(', ')
+                            : `${zone.memberDevices.slice(0, 3).join(', ')} +${zone.memberDevices.length - 3} khác`
                           : 'Chưa có'}
                       </strong>
-                    </span>
+                      {(zone.memberDevices?.length || 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => openMembersModal(zone.zoneId)}
+                          className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800/90 hover:bg-slate-700 text-indigo-300 border border-slate-700 text-[10px] font-semibold transition"
+                          title="Xem danh sách & gỡ thiết bị offline/simulator khỏi vùng"
+                        >
+                          <UserMinus className="w-3 h-3" />
+                          Quản lý
+                        </button>
+                      )}
+                    </div>
                     {zone.joined && (
                       <span>Rev #{zone.lastSyncedRevision ?? 0}</span>
                     )}
@@ -252,7 +429,9 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({ config, onZonesU
               </div>
             );
           })}
-        </div>
+            </div>
+          )}
+        </>
       )}
 
       {/* Create Zone Modal */}
@@ -315,6 +494,192 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({ config, onZonesU
                   className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white"
                 >
                   Tiếp tục: Chọn thư mục trên máy
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* Zone Members Management Modal (Supports Search & Bulk Remove) */}
+      {membersModalZone &&
+        createPortal(
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+            <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4 shadow-2xl">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-white flex items-center gap-2">
+                    <Users className="w-4 h-4 text-indigo-400" />
+                    Thành viên vùng &ldquo;{membersModalZone.zoneName}&rdquo; (
+                    {sortedModalMembers.length})
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Gỡ bỏ các thiết bị Simulator hoặc máy đã hỏng/ngừng dùng để giải phóng chu trình tự hủy file tạm trên Google Drive.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMembersModalZoneId(null)}
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {memberActionBanner && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+                    memberActionBanner.startsWith('❌')
+                      ? 'border-rose-500/35 bg-rose-500/10 text-rose-200'
+                      : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                  }`}
+                >
+                  {memberActionBanner}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={memberSearch}
+                    onChange={(e) => setMemberSearch(e.target.value)}
+                    placeholder="Tìm theo tên thiết bị..."
+                    className="w-full rounded-xl bg-slate-950 border border-slate-800 pl-9 pr-8 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                  {memberSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setMemberSearch('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {removableFilteredMembers.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={removingMembers}
+                    onClick={() => {
+                      const next = new Set(selectedDevices);
+                      if (allFilteredSelected) {
+                        for (const d of removableFilteredMembers) next.delete(d);
+                      } else {
+                        for (const d of removableFilteredMembers) next.add(d);
+                      }
+                      setSelectedDevices(next);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 border border-slate-700"
+                  >
+                    {allFilteredSelected ? (
+                      <CheckSquare className="w-3.5 h-3.5 text-indigo-400" />
+                    ) : (
+                      <Square className="w-3.5 h-3.5 text-slate-400" />
+                    )}
+                    {allFilteredSelected
+                      ? 'Bỏ chọn lọc'
+                      : `Chọn tất cả lọc (${removableFilteredMembers.length})`}
+                  </button>
+                )}
+              </div>
+
+              <div className="max-h-[48vh] overflow-y-auto space-y-2 pr-1">
+                {filteredModalMembers.length === 0 ? (
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-center text-xs text-slate-400">
+                    Không có thiết bị nào khớp từ khóa.
+                  </div>
+                ) : (
+                  filteredModalMembers.map((dev) => {
+                    const isSelf = dev === config.deviceName;
+                    const checked = selectedDevices.has(dev);
+                    return (
+                      <div
+                        key={dev}
+                        className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 ${
+                          isSelf
+                            ? 'border-indigo-500/35 bg-indigo-950/25'
+                            : checked
+                              ? 'border-rose-500/40 bg-rose-950/20'
+                              : 'border-slate-800 bg-slate-950/60'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {!isSelf ? (
+                            <button
+                              type="button"
+                              disabled={removingMembers}
+                              onClick={() => {
+                                const next = new Set(selectedDevices);
+                                if (checked) next.delete(dev);
+                                else next.add(dev);
+                                setSelectedDevices(next);
+                              }}
+                              className="text-slate-300 hover:text-white shrink-0"
+                            >
+                              {checked ? (
+                                <CheckSquare className="w-4 h-4 text-rose-400" />
+                              ) : (
+                                <Square className="w-4 h-4 text-slate-500" />
+                              )}
+                            </button>
+                          ) : (
+                            <span className="w-4 h-4 inline-flex items-center justify-center text-indigo-400 text-xs shrink-0">
+                              ●
+                            </span>
+                          )}
+                          <span className="text-xs font-mono text-white truncate">{dev}</span>
+                          {isSelf && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">
+                              Máy này
+                            </span>
+                          )}
+                        </div>
+
+                        {!isSelf && (
+                          <button
+                            type="button"
+                            disabled={removingMembers}
+                            onClick={() => void handleRemoveMembers(membersModalZone, [dev])}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/25 text-[11px] font-semibold shrink-0 disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Gỡ
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
+                <div>
+                  {selectedDevices.size > 0 && (
+                    <button
+                      type="button"
+                      disabled={removingMembers}
+                      onClick={() =>
+                        void handleRemoveMembers(membersModalZone, Array.from(selectedDevices))
+                      }
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {removingMembers
+                        ? 'Đang gỡ...'
+                        : `Gỡ đã chọn (${selectedDevices.size})`}
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setMembersModalZoneId(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
+                >
+                  Đóng
                 </button>
               </div>
             </div>

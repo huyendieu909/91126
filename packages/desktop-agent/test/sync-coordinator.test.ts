@@ -661,4 +661,102 @@ describe('Phase 4: Multi-Device SyncCoordinator (list-file.md + Cloud + Telegram
       await nodeC.folderWatcher.stop();
     }
   });
+
+  it('emits dual-bar syncProgress (overall + per-file bytes) monotonically across multi-file download and upload phases', async () => {
+    const eventsA: Array<Record<string, unknown>> = [];
+    const onProgressA = (evt: unknown) => {
+      if (evt) eventsA.push(evt as Record<string, unknown>);
+    };
+    nodeA.coordinator.on('syncProgress', onProgressA);
+
+    await fs.writeFile(path.join(nodeA.syncDir, 'f1.bin'), 'A'.repeat(200), 'utf-8');
+    await fs.writeFile(path.join(nodeA.syncDir, 'f2.bin'), 'B'.repeat(300), 'utf-8');
+    await fs.writeFile(path.join(nodeA.syncDir, 'f3.bin'), 'C'.repeat(500), 'utf-8');
+    await nodeA.coordinator.syncNow('DUAL_BAR_A');
+    nodeA.coordinator.off('syncProgress', onProgressA);
+
+    const uploadProgressEvents = eventsA.filter((e) => (e.overallTotal as number) === 3);
+    expect(uploadProgressEvents.length).toBeGreaterThanOrEqual(3);
+    expect(uploadProgressEvents.some((e) => (e.fileBytesTotal as number) > 0)).toBe(true);
+    expect(uploadProgressEvents.some((e) => (e.filePercent as number) === 100)).toBe(true);
+    expect(uploadProgressEvents.at(-1)?.overallCurrent).toBe(3);
+    expect(uploadProgressEvents.at(-1)?.overallPercent).toBe(100);
+    expect(uploadProgressEvents.at(-1)?.overallBytesTotal).toBe(1000);
+    expect(uploadProgressEvents.at(-1)?.overallBytesDone).toBe(1000);
+
+    // Node B vừa tạo 1 file (400B) vừa cần tải 3 file (1000B) => overallTotal = 4 xuyên suốt DOWNLOADING -> UPLOADING
+    await fs.writeFile(path.join(nodeB.syncDir, 'from-b.bin'), 'D'.repeat(400), 'utf-8');
+    const eventsB: Array<Record<string, unknown>> = [];
+    const onProgressB = (evt: unknown) => {
+      if (evt) eventsB.push(evt as Record<string, unknown>);
+    };
+    nodeB.coordinator.on('syncProgress', onProgressB);
+    await nodeB.coordinator.syncNow('DUAL_BAR_B');
+    nodeB.coordinator.off('syncProgress', onProgressB);
+
+    const multiPhaseEvents = eventsB.filter((e) => (e.overallTotal as number) === 4);
+    expect(multiPhaseEvents.some((e) => e.phase === 'DOWNLOADING')).toBe(true);
+    expect(multiPhaseEvents.some((e) => e.phase === 'UPLOADING')).toBe(true);
+    expect(multiPhaseEvents.at(-1)?.overallCurrent).toBe(4);
+    expect(multiPhaseEvents.at(-1)?.overallPercent).toBe(100);
+    expect(multiPhaseEvents.at(-1)?.overallBytesTotal).toBe(1400);
+
+    for (let i = 1; i < multiPhaseEvents.length; i++) {
+      expect(multiPhaseEvents[i].overallPercent as number).toBeGreaterThanOrEqual(
+        multiPhaseEvents[i - 1].overallPercent as number,
+      );
+    }
+  });
+
+  it('removes dead/simulator devices from zone and immediately purges stuck relay blobs and DELETED tombstones', async () => {
+    const noOpFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+    const simNode = await createNode('Android-Sim-Dead', 'node-sim-dead', noOpFetch);
+
+    try {
+      // Seed 3 devices into default-zone
+      await fs.writeFile(path.join(nodeA.syncDir, 'init.txt'), 'init', 'utf-8');
+      await nodeA.coordinator.syncNow('INIT_A');
+      await nodeB.coordinator.syncNow('INIT_B');
+      await simNode.coordinator.syncNow('INIT_SIM');
+
+      // Node A creates 2 files -> Node B syncs both, while Android-Sim-Dead stays offline forever
+      await fs.writeFile(path.join(nodeA.syncDir, 'stuck-relay.txt'), 'Relay body', 'utf-8');
+      await fs.writeFile(path.join(nodeA.syncDir, 'to-delete.txt'), 'Will be deleted', 'utf-8');
+      await nodeA.coordinator.syncNow('A_PUSH_2');
+      await nodeB.coordinator.syncNow('B_PULL_2');
+
+      // Node A deletes to-delete.txt and Node B syncs the deletion
+      await fs.rm(path.join(nodeA.syncDir, 'to-delete.txt'));
+      await nodeA.coordinator.syncNow('A_DEL');
+      await nodeB.coordinator.syncNow('B_DEL');
+
+      // Before removing dead sim: both init.txt (re-uploaded for sim) and stuck-relay.txt are waiting on Drive for Android-Sim-Dead!
+      expect(sharedCloud.getStoredFileCount()).toBe(2);
+      const beforeDoc = await sharedCloud.readRemoteListFile();
+      expect(beforeDoc?.entries.some((e) => e.relativePath === 'to-delete.txt' && e.status === 'DELETED')).toBe(true);
+
+      // Remove Android-Sim-Dead (plus confirm self 'Linux-PC' cannot be removed)
+      const res = await nodeA.coordinator.removeZoneDevices('default-zone', [
+        'Android-Sim-Dead',
+        'Linux-PC',
+      ]);
+
+      expect(res.removedDevices).toEqual(['Android-Sim-Dead']);
+      expect(res.purgedRelayCount).toBe(2);
+      expect(res.purgedTombstoneCount).toBe(1);
+      expect(sharedCloud.getStoredFileCount()).toBe(0);
+
+      const afterDoc = await sharedCloud.readRemoteListFile();
+      expect(afterDoc?.knownDevices).toEqual(['Linux-PC', 'Windows-PC']);
+      expect(afterDoc?.entries.some((e) => e.relativePath === 'to-delete.txt')).toBe(false);
+      const relayEntry = afterDoc?.entries.find((e) => e.relativePath === 'stuck-relay.txt');
+      expect(relayEntry?.driveFileId).toBe('-');
+      expect(relayEntry?.syncedDevices).not.toContain('Android-Sim-Dead');
+    } finally {
+      simNode.telegramService.stop();
+      simNode.coordinator.dispose();
+      await simNode.folderWatcher.stop();
+    }
+  });
 });

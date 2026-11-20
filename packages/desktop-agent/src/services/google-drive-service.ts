@@ -13,7 +13,7 @@ import {
   type ZonesRegistryDocument,
 } from '@foldersync/shared';
 import type { ConfigService } from './config-service.js';
-import type { CloudStorageProvider } from './cloud-storage.js';
+import type { CloudStorageProvider, TransferProgressCallback } from './cloud-storage.js';
 
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
@@ -459,6 +459,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     relativePath: string,
     existingDriveFileId?: string,
     zoneId = DEFAULT_ZONE_ID,
+    onProgress?: TransferProgressCallback,
   ): Promise<string> {
     const token = await this.oauthService.getValidAccessToken();
     const targetFolderId = await this.ensureZoneFolder(zoneId);
@@ -476,10 +477,15 @@ export class GoogleDriveProvider implements CloudStorageProvider {
       fileBuffer,
       targetFolderId,
       targetExistingId,
+      onProgress,
     );
   }
 
-  public async downloadFile(driveFileId: string, destinationPath: string): Promise<void> {
+  public async downloadFile(
+    driveFileId: string,
+    destinationPath: string,
+    onProgress?: TransferProgressCallback,
+  ): Promise<void> {
     const token = await this.oauthService.getValidAccessToken();
     const res = await fetch(`${DRIVE_FILES_API}/${driveFileId}?alt=media`, {
       headers: { Authorization: `Bearer ${token}` },
@@ -489,9 +495,37 @@ export class GoogleDriveProvider implements CloudStorageProvider {
       throw new Error(`Không thể tải file (${driveFileId}) từ Google Drive: ${await res.text()}`);
     }
 
-    const arrayBuf = await res.arrayBuffer();
     await fs.mkdir(path.dirname(destinationPath), { recursive: true });
-    await fs.writeFile(destinationPath, Buffer.from(arrayBuf));
+
+    const headerLen = Number(res.headers.get('content-length') || 0);
+    const expectedTotal = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : 0;
+    onProgress?.(0, expectedTotal);
+
+    if (res.body) {
+      const reader = res.body.getReader();
+      const fh = await fs.open(destinationPath, 'w');
+      let loaded = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            await fh.write(value);
+            loaded += value.byteLength;
+            onProgress?.(loaded, expectedTotal);
+          }
+        }
+      } finally {
+        await fh.close();
+      }
+      onProgress?.(loaded, expectedTotal > 0 ? expectedTotal : loaded);
+      return;
+    }
+
+    const arrayBuf = await res.arrayBuffer();
+    const buf = Buffer.from(arrayBuf);
+    await fs.writeFile(destinationPath, buf);
+    onProgress?.(buf.byteLength, expectedTotal > 0 ? expectedTotal : buf.byteLength);
   }
 
   public async deleteRemoteFile(driveFileId: string): Promise<void> {
@@ -510,6 +544,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     data: Buffer,
     parentFolderId: string,
     existingFileId?: string,
+    onProgress?: TransferProgressCallback,
   ): Promise<string> {
     const boundary = `foldersync_boundary_${Date.now()}`;
     const metadata: Record<string, unknown> = existingFileId
@@ -531,19 +566,49 @@ export class GoogleDriveProvider implements CloudStorageProvider {
 
     const method = existingFileId ? 'PATCH' : 'POST';
 
-    const res = await fetch(url, {
+    const useStreamingProgress = Boolean(onProgress && data.byteLength > 0);
+    let bodyPayload: RequestInit['body'] = multipartBody;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': `multipart/related; boundary=${boundary}`,
+    };
+
+    if (useStreamingProgress && onProgress) {
+      onProgress(0, data.byteLength);
+      headers['Content-Length'] = String(multipartBody.byteLength);
+      const chunkSize = 64 * 1024;
+      let offset = 0;
+      bodyPayload = new ReadableStream<Uint8Array>({
+        pull: (controller) => {
+          if (offset >= multipartBody.byteLength) {
+            controller.close();
+            return;
+          }
+          const end = Math.min(offset + chunkSize, multipartBody.byteLength);
+          controller.enqueue(multipartBody.subarray(offset, end));
+          offset = end;
+          const fileLoaded = Math.max(0, Math.min(data.byteLength, offset - preamble.byteLength));
+          onProgress(fileLoaded, data.byteLength);
+        },
+      });
+    } else {
+      onProgress?.(0, data.byteLength);
+    }
+
+    const requestInit: RequestInit & { duplex?: 'half' } = {
       method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': `multipart/related; boundary=${boundary}`,
-      },
-      body: multipartBody,
-    });
+      headers,
+      body: bodyPayload,
+      ...(useStreamingProgress ? { duplex: 'half' } : {}),
+    };
+
+    const res = await fetch(url, requestInit);
 
     if (!res.ok) {
       throw new Error(`Lỗi tải dữ liệu lên Google Drive: ${await res.text()}`);
     }
 
+    onProgress?.(data.byteLength, data.byteLength);
     const result = (await res.json()) as { id: string };
     return result.id;
   }

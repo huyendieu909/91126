@@ -9,6 +9,8 @@ import {
   type ZonesRegistryDocument,
 } from '@foldersync/shared';
 
+export type TransferProgressCallback = (loadedBytes: number, totalBytes: number) => void;
+
 export interface CloudStorageProvider {
   isReady(): Promise<boolean>;
   readRemoteListFile(zoneId?: string): Promise<ListFileDocument | null>;
@@ -18,8 +20,13 @@ export interface CloudStorageProvider {
     relativePath: string,
     existingDriveFileId?: string,
     zoneId?: string,
+    onProgress?: TransferProgressCallback,
   ): Promise<string>;
-  downloadFile(driveFileId: string, destinationPath: string): Promise<void>;
+  downloadFile(
+    driveFileId: string,
+    destinationPath: string,
+    onProgress?: TransferProgressCallback,
+  ): Promise<void>;
   deleteRemoteFile(driveFileId: string): Promise<void>;
   readZonesRegistry?(): Promise<ZonesRegistryDocument>;
   writeZonesRegistry?(doc: ZonesRegistryDocument): Promise<void>;
@@ -64,24 +71,41 @@ export class InMemoryCloudProvider implements CloudStorageProvider {
     _relativePath: string,
     existingDriveFileId?: string,
     zoneId = DEFAULT_ZONE_ID,
+    onProgress?: TransferProgressCallback,
   ): Promise<string> {
     const content = await fs.readFile(localFilePath);
+    const total = content.byteLength;
+    onProgress?.(0, total);
+    if (total > 0) {
+      onProgress?.(Math.floor(total / 2), total);
+    }
     const id =
       existingDriveFileId && existingDriveFileId !== '-' && this.blobs.has(existingDriveFileId)
         ? existingDriveFileId
         : `drive_${zoneId}_${crypto.randomUUID()}`;
     this.blobs.set(id, Buffer.from(content));
     this.blobZoneMap.set(id, zoneId);
+    onProgress?.(total, total);
     return id;
   }
 
-  public async downloadFile(driveFileId: string, destinationPath: string): Promise<void> {
+  public async downloadFile(
+    driveFileId: string,
+    destinationPath: string,
+    onProgress?: TransferProgressCallback,
+  ): Promise<void> {
     const buf = this.blobs.get(driveFileId);
     if (!buf) {
       throw new Error(`Remote file not found in cloud storage: ${driveFileId}`);
     }
+    const total = buf.byteLength;
+    onProgress?.(0, total);
+    if (total > 0) {
+      onProgress?.(Math.floor(total / 2), total);
+    }
     await fs.mkdir(path.dirname(destinationPath), { recursive: true });
     await fs.writeFile(destinationPath, buf);
+    onProgress?.(total, total);
   }
 
   public async deleteRemoteFile(driveFileId: string): Promise<void> {

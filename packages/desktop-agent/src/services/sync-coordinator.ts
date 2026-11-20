@@ -6,6 +6,7 @@ import {
   DEFAULT_ZONE_ID,
   DEFAULT_ZONE_NAME,
   SYNC_TMP_DIR_NAME,
+  SyncProgressTracker,
   diffListFiles,
   slugifyZoneId,
   type ExistingDataStrategy,
@@ -24,7 +25,7 @@ import type { ConfigService } from './config-service.js';
 import type { FolderChangedEvent, FolderService } from './folder-service.js';
 import type { FileIndexer } from './file-indexer.js';
 import type { FolderWatcher, IndexUpdatedEvent } from './folder-watcher.js';
-import type { CloudStorageProvider } from './cloud-storage.js';
+import type { CloudStorageProvider, TransferProgressCallback } from './cloud-storage.js';
 import type {
   TelegramNotificationErrorEvent,
   TelegramNotificationSentEvent,
@@ -235,6 +236,11 @@ export class SyncCoordinator extends EventEmitter {
     };
   }
 
+  private emitProgressSnapshot(progress: SyncProgress): void {
+    this.currentProgress = progress;
+    this.emit('syncProgress', progress);
+  }
+
   private setProgress(
     phase: SyncProgressPhase,
     current = 0,
@@ -243,8 +249,7 @@ export class SyncCoordinator extends EventEmitter {
     message?: string,
   ): void {
     const percent = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
-    this.currentProgress = { phase, current, total, currentPath, message, percent };
-    this.emit('syncProgress', this.currentProgress);
+    this.emitProgressSnapshot({ phase, current, total, currentPath, message, percent });
   }
 
   private clearProgress(): void {
@@ -683,6 +688,68 @@ export class SyncCoordinator extends EventEmitter {
     return latestCfg.zones?.find((z) => z.zoneId === params.zoneId) ?? joinedBinding;
   }
 
+  private async purgeReadyEntriesOnCloud(doc: ListFileDocument): Promise<{
+    doc: ListFileDocument;
+    purgedRelayCount: number;
+    purgedTombstoneCount: number;
+  }> {
+    const known = doc.knownDevices ?? [];
+    if (known.length < 2) {
+      return { doc, purgedRelayCount: 0, purgedTombstoneCount: 0 };
+    }
+
+    let purgedRelayCount = 0;
+    let purgedTombstoneCount = 0;
+    const nextEntries: FileIndexEntry[] = [];
+
+    for (const entry of doc.entries) {
+      const syncedList = entry.syncedDevices ?? [entry.updatedBy];
+      const allKnownSynced = known.every((dev) => syncedList.includes(dev));
+
+      if (!allKnownSynced) {
+        nextEntries.push(entry);
+        continue;
+      }
+
+      if (entry.status === 'DELETED') {
+        purgedTombstoneCount += 1;
+        continue;
+      }
+
+      if (
+        entry.status === 'ACTIVE' &&
+        entry.driveFileId &&
+        entry.driveFileId !== '-' &&
+        !entry.requestUpload
+      ) {
+        await this.cloudProvider.deleteRemoteFile(entry.driveFileId).catch(() => undefined);
+        nextEntries.push({
+          ...entry,
+          driveFileId: '-',
+          syncedDevices: syncedList,
+          requestUpload: false,
+        });
+        purgedRelayCount += 1;
+        continue;
+      }
+
+      nextEntries.push(entry);
+    }
+
+    const updatedAt =
+      purgedRelayCount + purgedTombstoneCount > 0 ? new Date().toISOString() : doc.lastUpdatedAt;
+
+    return {
+      doc: {
+        ...doc,
+        lastUpdatedAt: updatedAt,
+        entries: nextEntries,
+      },
+      purgedRelayCount,
+      purgedTombstoneCount,
+    };
+  }
+
   public async leaveZone(zoneId: string): Promise<LocalZoneBinding[]> {
     const cfg = await this.configService.loadConfig();
     const zones = [...(cfg.zones ?? [])];
@@ -713,18 +780,16 @@ export class SyncCoordinator extends EventEmitter {
       const remoteDoc = await this.cloudProvider.readRemoteListFile(zoneId);
       if (remoteDoc) {
         const nextKnown = (remoteDoc.knownDevices ?? []).filter((d) => d !== cfg.deviceName);
-        const nextEntries = remoteDoc.entries.map((e) => ({
+        const filteredEntries = remoteDoc.entries.map((e) => ({
           ...e,
           syncedDevices: (e.syncedDevices ?? []).filter((d) => d !== cfg.deviceName),
         }));
-        await this.cloudProvider.writeRemoteListFile(
-          {
-            ...remoteDoc,
-            knownDevices: nextKnown,
-            entries: nextEntries,
-          },
-          zoneId,
-        );
+        const purged = await this.purgeReadyEntriesOnCloud({
+          ...remoteDoc,
+          knownDevices: nextKnown,
+          entries: filteredEntries,
+        });
+        await this.cloudProvider.writeRemoteListFile(purged.doc, zoneId);
       }
     }
 
@@ -743,6 +808,100 @@ export class SyncCoordinator extends EventEmitter {
 
     this.appendLog('INFO', 'ZONE_LEFT', `👋 Đã rời khỏi vùng đồng bộ "${zoneId}".`);
     return zones;
+  }
+
+  public async removeZoneDevices(
+    zoneId: string,
+    deviceNames: string[],
+  ): Promise<{
+    zones: LocalZoneBinding[];
+    removedDevices: string[];
+    purgedRelayCount: number;
+    purgedTombstoneCount: number;
+  }> {
+    const cfg = await this.configService.loadConfig();
+    const removedDevices = Array.from(
+      new Set(
+        (deviceNames ?? [])
+          .map((d) => d.trim())
+          .filter((d) => Boolean(d) && d !== cfg.deviceName),
+      ),
+    );
+
+    if (removedDevices.length === 0) {
+      return {
+        zones: cfg.zones ?? [],
+        removedDevices: [],
+        purgedRelayCount: 0,
+        purgedTombstoneCount: 0,
+      };
+    }
+
+    const removedSet = new Set(removedDevices);
+    let purgedRelayCount = 0;
+    let purgedTombstoneCount = 0;
+
+    const zones = (cfg.zones ?? []).map((z) =>
+      z.zoneId === zoneId
+        ? {
+            ...z,
+            memberDevices: (z.memberDevices ?? []).filter((d) => !removedSet.has(d)),
+          }
+        : z,
+    );
+
+    const cloudReady = await this.cloudProvider.isReady();
+    if (cloudReady) {
+      if (this.cloudProvider.readZonesRegistry && this.cloudProvider.writeZonesRegistry) {
+        const reg = await this.cloudProvider.readZonesRegistry();
+        const rIdx = reg.zones.findIndex((z) => z.zoneId === zoneId);
+        if (rIdx >= 0) {
+          reg.zones[rIdx].memberDevices = (reg.zones[rIdx].memberDevices ?? []).filter(
+            (d) => !removedSet.has(d),
+          );
+          reg.updatedAt = new Date().toISOString();
+          await this.cloudProvider.writeZonesRegistry(reg);
+        }
+      }
+
+      const remoteDoc = await this.cloudProvider.readRemoteListFile(zoneId);
+      if (remoteDoc) {
+        const nextKnown = (remoteDoc.knownDevices ?? []).filter((d) => !removedSet.has(d));
+        const filteredEntries = remoteDoc.entries.map((e) => ({
+          ...e,
+          syncedDevices: (e.syncedDevices ?? [e.updatedBy]).filter((d) => !removedSet.has(d)),
+        }));
+        const purged = await this.purgeReadyEntriesOnCloud({
+          ...remoteDoc,
+          knownDevices: nextKnown,
+          entries: filteredEntries,
+        });
+        purgedRelayCount = purged.purgedRelayCount;
+        purgedTombstoneCount = purged.purgedTombstoneCount;
+        await this.cloudProvider.writeRemoteListFile(purged.doc, zoneId);
+
+        const localZone = zones.find((z) => z.zoneId === zoneId);
+        if (localZone?.joined && localZone.localFolderPath) {
+          await this.fileIndexer
+            .writeLocalListFile(localZone.localFolderPath, purged.doc)
+            .catch(() => undefined);
+        }
+      }
+    }
+
+    await this.configService.saveConfig({ zones });
+    this.appendLog(
+      'INFO',
+      'ZONE_DEVICES_REMOVED',
+      `🧹 Đã gỡ ${removedDevices.length} thiết bị khỏi vùng "${zoneId}" (${removedDevices.join(', ')}) — Tự hủy ${purgedRelayCount} file tạm & dọn ${purgedTombstoneCount} dòng DELETED.`,
+    );
+
+    return {
+      zones,
+      removedDevices,
+      purgedRelayCount,
+      purgedTombstoneCount,
+    };
   }
 
   public async activateZone(zoneId: string): Promise<LocalZoneBinding> {
@@ -905,12 +1064,65 @@ export class SyncCoordinator extends EventEmitter {
     let requestedReuploadCount = 0;
     let relayPurgedCount = 0;
 
+    // Tính trước các ứng viên @NEED_UPLOAD sẽ đẩy lại ở bước 4E để thanh Tiến độ Tổng chính xác xuyên suốt cả chu kỳ
+    const reuploadCandidates = [...finalEntriesMap.values()].filter((entry) => {
+      if (
+        entry.status !== 'ACTIVE' ||
+        (entry.driveFileId && entry.driveFileId !== '-') ||
+        !entry.requestUpload
+      ) {
+        return false;
+      }
+      const localMatch = localActiveMap.get(entry.relativePath);
+      return Boolean(localMatch && localMatch.sha256 === entry.sha256);
+    });
+
+    let overallBytesTotal = 0;
+    for (const c of diff.conflicts) {
+      overallBytesTotal += (c.remoteEntry.size ?? 0) + (c.localEntry.size ?? 0);
+    }
+    for (const d of diff.toDownload) {
+      if (d.driveFileId && d.driveFileId !== '-') {
+        overallBytesTotal += d.size ?? 0;
+      }
+    }
+    for (const u of diff.toUpload) {
+      overallBytesTotal += u.size ?? 0;
+    }
+    for (const r of reuploadCandidates) {
+      overallBytesTotal += r.size ?? 0;
+    }
+
+    const overallTotal =
+      diff.conflicts.length +
+      diff.toDownload.length +
+      diff.toDeleteLocally.length +
+      diff.toUpload.length +
+      reuploadCandidates.length +
+      diff.toMarkDeletedRemotely.length;
+
+    const tracker = new SyncProgressTracker({
+      overallTotal,
+      overallBytesTotal,
+      onEmit: (p) => this.emitProgressSnapshot(p),
+    });
+
     // 4A. Resolve Conflicts safely (.conflict-<deviceName>)
     for (const conflict of diff.conflicts) {
       const { relativePath, localEntry, remoteEntry, winner } = conflict;
       conflictPaths.push(relativePath);
+      const conflictKey = `conflict:${relativePath}`;
+      const conflictExpectedBytes = (remoteEntry.size ?? 0) + (localEntry.size ?? 0);
+      tracker.startTransfer(
+        conflictKey,
+        'DOWNLOADING',
+        relativePath,
+        conflictExpectedBytes,
+        `Đang xử lý xung đột "${relativePath}"...`,
+      );
 
       if (winner === 'REMOTE') {
+        const remoteSize = remoteEntry.size ?? 0;
         // Backup local version -> <name>.conflict-<localDevice>.<ext>
         let conflictRelPath = '';
         await this.folderWatcher.withWriteLock(relativePath, async () => {
@@ -919,7 +1131,16 @@ export class SyncCoordinator extends EventEmitter {
             relativePath,
             deviceName,
           );
-          await this.downloadEntryAtomically(syncFolderPath, remoteEntry);
+          await this.downloadEntryAtomically(syncFolderPath, remoteEntry, (loaded) =>
+            tracker.updateTransfer(
+              conflictKey,
+              'DOWNLOADING',
+              relativePath,
+              loaded,
+              conflictExpectedBytes,
+              `Đang tải bản mới của xung đột "${relativePath}"...`,
+            ),
+          );
         });
 
         // Upload the conflict backup file so no device loses it
@@ -931,6 +1152,15 @@ export class SyncCoordinator extends EventEmitter {
           conflictRelPath,
           undefined,
           zoneId,
+          (loaded) =>
+            tracker.updateTransfer(
+              conflictKey,
+              'UPLOADING',
+              conflictRelPath,
+              remoteSize + loaded,
+              remoteSize + conflictStat.size,
+              `Đang đẩy bản sao lưu "${conflictRelPath}"...`,
+            ),
         );
 
         finalEntriesMap.set(conflictRelPath, {
@@ -953,6 +1183,13 @@ export class SyncCoordinator extends EventEmitter {
         });
         downloadedPaths.push(relativePath);
         uploadedPaths.push(conflictRelPath);
+        tracker.completeTask(
+          conflictKey,
+          'UPLOADING',
+          relativePath,
+          `Đã xử lý xong xung đột "${relativePath}".`,
+          remoteSize + conflictStat.size,
+        );
 
         this.appendLog(
           'WARN',
@@ -973,9 +1210,20 @@ export class SyncCoordinator extends EventEmitter {
           ...remoteEntry,
           relativePath: conflictRelPath,
         };
+        const remoteSize = remoteEntry.size ?? 0;
+        const localSize = localEntry.size ?? 0;
 
         await this.folderWatcher.withWriteLock(conflictRelPath, async () => {
-          await this.downloadEntryAtomically(syncFolderPath, remoteConflictEntry);
+          await this.downloadEntryAtomically(syncFolderPath, remoteConflictEntry, (loaded) =>
+            tracker.updateTransfer(
+              conflictKey,
+              'DOWNLOADING',
+              conflictRelPath,
+              loaded,
+              remoteSize + localSize,
+              `Đang tải bản sao lưu "${conflictRelPath}"...`,
+            ),
+          );
         });
 
         // Upload remote conflict backup under its new conflictRelPath
@@ -1000,6 +1248,15 @@ export class SyncCoordinator extends EventEmitter {
           relativePath,
           remoteEntry.driveFileId,
           zoneId,
+          (loaded) =>
+            tracker.updateTransfer(
+              conflictKey,
+              'UPLOADING',
+              relativePath,
+              remoteSize + loaded,
+              remoteSize + localSize,
+              `Đang đẩy bản chính "${relativePath}"...`,
+            ),
         );
         finalEntriesMap.set(relativePath, {
           ...localEntry,
@@ -1010,6 +1267,13 @@ export class SyncCoordinator extends EventEmitter {
         });
 
         uploadedPaths.push(relativePath, conflictRelPath);
+        tracker.completeTask(
+          conflictKey,
+          'UPLOADING',
+          relativePath,
+          `Đã xử lý xong xung đột "${relativePath}".`,
+          remoteSize + localSize,
+        );
 
         this.appendLog(
           'WARN',
@@ -1020,9 +1284,8 @@ export class SyncCoordinator extends EventEmitter {
     }
 
     // 4B. Download files missing or updated on remote (or request re-upload if relay already purged)
-    let downloadDone = 0;
-    const downloadTotal = diff.toDownload.length;
     await this.runWithConcurrency(diff.toDownload, this.transferConcurrency, async (remoteEntry) => {
+      const dlKey = `dl:${remoteEntry.relativePath}`;
       if (!remoteEntry.driveFileId || remoteEntry.driveFileId === '-') {
         const filteredSynced = (remoteEntry.syncedDevices ?? [remoteEntry.updatedBy]).filter(
           (d) => d !== deviceName,
@@ -1033,13 +1296,12 @@ export class SyncCoordinator extends EventEmitter {
           requestUpload: true,
         });
         requestedReuploadCount += 1;
-        downloadDone += 1;
-        this.setProgress(
+        tracker.completeTask(
+          dlKey,
           'DOWNLOADING',
-          downloadDone,
-          downloadTotal,
           remoteEntry.relativePath,
-          `Đang xử lý tải về (${downloadDone}/${downloadTotal})`,
+          'Đang gửi yêu cầu cấp lại file...',
+          0,
         );
         this.appendLog(
           'INFO',
@@ -1049,8 +1311,21 @@ export class SyncCoordinator extends EventEmitter {
         return;
       }
 
+      const dlMessage = 'Đang tải file về máy...';
+      const expectedBytes = remoteEntry.size ?? 0;
+      tracker.startTransfer(dlKey, 'DOWNLOADING', remoteEntry.relativePath, expectedBytes, dlMessage);
+
       await this.folderWatcher.withWriteLock(remoteEntry.relativePath, async () => {
-        await this.downloadEntryAtomically(syncFolderPath, remoteEntry);
+        await this.downloadEntryAtomically(syncFolderPath, remoteEntry, (loaded, total) => {
+          tracker.updateTransfer(
+            dlKey,
+            'DOWNLOADING',
+            remoteEntry.relativePath,
+            loaded,
+            total > 0 ? total : expectedBytes,
+            dlMessage,
+          );
+        });
       });
       const nextSynced = Array.from(
         new Set([...(remoteEntry.syncedDevices ?? [remoteEntry.updatedBy]), deviceName]),
@@ -1061,14 +1336,7 @@ export class SyncCoordinator extends EventEmitter {
         requestUpload: false,
       });
       downloadedPaths.push(remoteEntry.relativePath);
-      downloadDone += 1;
-      this.setProgress(
-        'DOWNLOADING',
-        downloadDone,
-        downloadTotal,
-        remoteEntry.relativePath,
-        `Đang tải về (${downloadDone}/${downloadTotal})`,
-      );
+      tracker.completeTask(dlKey, 'DOWNLOADING', remoteEntry.relativePath, dlMessage, expectedBytes);
       this.appendLog(
         'SUCCESS',
         'DOWNLOAD',
@@ -1090,6 +1358,13 @@ export class SyncCoordinator extends EventEmitter {
         syncedDevices: nextDelSynced,
       });
       deletedLocallyPaths.push(remoteDel.relativePath);
+      tracker.completeTask(
+        `del-local:${remoteDel.relativePath}`,
+        'DELETING',
+        remoteDel.relativePath,
+        'Đang dọn file đã xóa từ xa...',
+        0,
+      );
       this.appendLog(
         'INFO',
         'DELETE_LOCAL',
@@ -1098,11 +1373,14 @@ export class SyncCoordinator extends EventEmitter {
     }
 
     // 4D. Upload newly added or modified local files
-    let uploadDone = 0;
-    const uploadTotal = diff.toUpload.length;
     await this.runWithConcurrency(diff.toUpload, this.transferConcurrency, async (localEntry) => {
+      const upKey = `up:${localEntry.relativePath}`;
+      const upMessage = 'Đang đẩy file lên Google Drive...';
+      const expectedBytes = localEntry.size ?? 0;
       const localFullPath = path.join(syncFolderPath, ...localEntry.relativePath.split('/'));
       const prevRemote = finalEntriesMap.get(localEntry.relativePath);
+      tracker.startTransfer(upKey, 'UPLOADING', localEntry.relativePath, expectedBytes, upMessage);
+
       let driveFileId: string;
       try {
         driveFileId = await this.cloudProvider.uploadFile(
@@ -1110,16 +1388,25 @@ export class SyncCoordinator extends EventEmitter {
           localEntry.relativePath,
           prevRemote?.driveFileId,
           zoneId,
+          (loaded, total) => {
+            tracker.updateTransfer(
+              upKey,
+              'UPLOADING',
+              localEntry.relativePath,
+              loaded,
+              total > 0 ? total : expectedBytes,
+              upMessage,
+            );
+          },
         );
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-          uploadDone += 1;
-          this.setProgress(
+          tracker.completeTask(
+            upKey,
             'UPLOADING',
-            uploadDone,
-            uploadTotal,
             localEntry.relativePath,
-            `Đang đẩy lên (${uploadDone}/${uploadTotal})`,
+            'Bỏ qua file tạm đã biến mất',
+            expectedBytes,
           );
           this.appendLog(
             'INFO',
@@ -1140,32 +1427,42 @@ export class SyncCoordinator extends EventEmitter {
       };
       finalEntriesMap.set(localEntry.relativePath, updatedEntry);
       uploadedPaths.push(localEntry.relativePath);
-      uploadDone += 1;
-      this.setProgress(
-        'UPLOADING',
-        uploadDone,
-        uploadTotal,
-        localEntry.relativePath,
-        `Đang đẩy lên (${uploadDone}/${uploadTotal})`,
-      );
+      tracker.completeTask(upKey, 'UPLOADING', localEntry.relativePath, upMessage, expectedBytes);
       this.appendLog('SUCCESS', 'UPLOAD', `Đã đẩy lên "${localEntry.relativePath}".`);
     });
 
     // 4E. Fulfill any relay re-upload requests from new/switched devices if this device holds the file locally
-    for (const entry of finalEntriesMap.values()) {
+    for (const candidate of reuploadCandidates) {
+      const entry = finalEntriesMap.get(candidate.relativePath);
       if (
+        entry &&
         entry.status === 'ACTIVE' &&
         (!entry.driveFileId || entry.driveFileId === '-') &&
         entry.requestUpload
       ) {
         const localMatch = localActiveMap.get(entry.relativePath);
         if (localMatch && localMatch.sha256 === entry.sha256) {
+          const reKey = `reup:${entry.relativePath}`;
+          const reMsg = 'Đang đẩy tạm lại file cho thiết bị mới...';
+          const expectedBytes = entry.size ?? 0;
+          tracker.startTransfer(reKey, 'UPLOADING', entry.relativePath, expectedBytes, reMsg);
+
           const localFullPath = path.join(syncFolderPath, ...entry.relativePath.split('/'));
           const reuploadedDriveId = await this.cloudProvider.uploadFile(
             localFullPath,
             entry.relativePath,
             undefined,
             zoneId,
+            (loaded, total) => {
+              tracker.updateTransfer(
+                reKey,
+                'UPLOADING',
+                entry.relativePath,
+                loaded,
+                total > 0 ? total : expectedBytes,
+                reMsg,
+              );
+            },
           );
           const mergedSynced = Array.from(
             new Set([...(entry.syncedDevices ?? []), deviceName]),
@@ -1177,6 +1474,7 @@ export class SyncCoordinator extends EventEmitter {
             requestUpload: false,
           });
           uploadedPaths.push(entry.relativePath);
+          tracker.completeTask(reKey, 'UPLOADING', entry.relativePath, reMsg, expectedBytes);
           this.appendLog(
             'INFO',
             'RELAY_REUPLOAD',
@@ -1206,6 +1504,13 @@ export class SyncCoordinator extends EventEmitter {
       };
       finalEntriesMap.set(localDel.relativePath, tombstone);
       markedDeletedRemotelyPaths.push(localDel.relativePath);
+      tracker.completeTask(
+        `del-remote:${localDel.relativePath}`,
+        'DELETING',
+        localDel.relativePath,
+        'Đang đánh dấu xóa trên Cloud...',
+        0,
+      );
       this.appendLog(
         'INFO',
         'MARK_DELETED_REMOTE',
@@ -1257,7 +1562,7 @@ export class SyncCoordinator extends EventEmitter {
       }
     }
 
-    this.setProgress('FINALIZING', 0, 0, null, 'Đang hoàn tất và cập nhật list-file.md...');
+    tracker.emitFinalizing('Đang hoàn tất và cập nhật list-file.md...');
     // 5. Finalize list-file.md & baseline hashes
     const pushedChanges =
       uploadedPaths.length > 0 ||
@@ -1422,6 +1727,7 @@ export class SyncCoordinator extends EventEmitter {
   private async downloadEntryAtomically(
     syncFolderPath: string,
     entry: FileIndexEntry,
+    onProgress?: TransferProgressCallback,
   ): Promise<void> {
     const normalizedRelPath = entry.relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
     const tmpDir = path.join(syncFolderPath, SYNC_TMP_DIR_NAME);
@@ -1429,7 +1735,7 @@ export class SyncCoordinator extends EventEmitter {
     const tmpFilePath = path.join(tmpDir, `dl_${crypto.randomUUID()}.tmp`);
     const finalFilePath = path.join(syncFolderPath, ...normalizedRelPath.split('/'));
 
-    await this.cloudProvider.downloadFile(entry.driveFileId, tmpFilePath);
+    await this.cloudProvider.downloadFile(entry.driveFileId, tmpFilePath, onProgress);
     await fs.mkdir(path.dirname(finalFilePath), { recursive: true });
     await fs.rename(tmpFilePath, finalFilePath);
 

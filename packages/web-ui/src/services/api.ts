@@ -224,6 +224,28 @@ export const api = {
     );
   },
 
+  removeZoneDevices(
+    zoneId: string,
+    deviceNames: string[],
+  ): Promise<{
+    zones: LocalZoneBinding[];
+    removedDevices: string[];
+    purgedRelayCount: number;
+    purgedTombstoneCount: number;
+    config: PublicAppConfig;
+  }> {
+    return requestJson<{
+      zones: LocalZoneBinding[];
+      removedDevices: string[];
+      purgedRelayCount: number;
+      purgedTombstoneCount: number;
+      config: PublicAppConfig;
+    }>('/api/zones/remove-devices', {
+      method: 'POST',
+      body: JSON.stringify({ zoneId, deviceNames }),
+    });
+  },
+
   activateZone(zoneId: string): Promise<{ zone: LocalZoneBinding; config: PublicAppConfig }> {
     return requestJson<{ zone: LocalZoneBinding; config: PublicAppConfig }>(
       '/api/zones/activate',
