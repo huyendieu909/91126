@@ -2,6 +2,7 @@ import {
   DEFAULT_ZONE_ID,
   DEFAULT_ZONE_NAME,
   LIST_FILE_NAME,
+  SyncProgressTracker,
   ZONES_REGISTRY_FILE_NAME,
   diffListFiles,
   parseListFile,
@@ -257,6 +258,8 @@ async function uploadTextOrBase64ToDrive(
   isBase64: boolean,
   parentFolderId: string,
   existingFileId?: string,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void,
+  expectedFileBytes?: number,
 ): Promise<string> {
   const boundary = `foldersync_rn_${Date.now()}`;
   const metadata = existingFileId ? { name: fileName } : { name: fileName, parents: [parentFolderId] };
@@ -269,9 +272,54 @@ async function uploadTextOrBase64ToDrive(
   const url = existingFileId
     ? `${DRIVE_UPLOAD_API}/${existingFileId}?uploadType=multipart&fields=id`
     : `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id`;
+  const method = existingFileId ? 'PATCH' : 'POST';
+
+  if (onProgress && typeof XMLHttpRequest !== 'undefined') {
+    const targetTotal =
+      expectedFileBytes && expectedFileBytes > 0 ? expectedFileBytes : body.length;
+    onProgress(0, targetTotal);
+
+    return new Promise<string>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open(method, url, true);
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.setRequestHeader('Content-Type', `multipart/related; boundary=${boundary}`);
+
+      xhr.upload.onprogress = (ev) => {
+        const denom = ev.lengthComputable && ev.total > 0 ? ev.total : body.length;
+        const ratio = denom > 0 ? Math.min(1, ev.loaded / denom) : 0;
+        onProgress(Math.round(ratio * targetTotal), targetTotal);
+      };
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress(targetTotal, targetTotal);
+          try {
+            const parsed = JSON.parse(xhr.responseText) as { id: string };
+            resolve(parsed.id);
+          } catch {
+            reject(new Error('Không đọc được phản hồi ID file từ Google Drive.'));
+          }
+          return;
+        }
+        reject(
+          new Error(`Upload Google Drive thất bại (HTTP ${xhr.status}): ${xhr.responseText}`),
+        );
+      };
+
+      xhr.onerror = () => {
+        reject(new Error('Lỗi kết nối mạng khi đẩy file lên Google Drive.'));
+      };
+      xhr.onabort = () => {
+        reject(new Error('Quá trình đẩy file lên Google Drive đã bị hủy.'));
+      };
+
+      xhr.send(body);
+    });
+  }
 
   const res = await fetch(url, {
-    method: existingFileId ? 'PATCH' : 'POST',
+    method,
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': `multipart/related; boundary=${boundary}`,
@@ -493,32 +541,213 @@ export async function activateAndroidZone(zoneId: string): Promise<MobileAppStat
   return updated;
 }
 
+async function removeDevicesFromRemoteZone(
+  initialState: MobileAppState,
+  zoneId: string,
+  deviceNames: string[],
+): Promise<{ purgedRelayCount: number; purgedTombstoneCount: number; listFileId: string | null }> {
+  const removedSet = new Set(deviceNames.map((d) => d.trim()).filter(Boolean));
+  if (removedSet.size === 0) {
+    return { purgedRelayCount: 0, purgedTombstoneCount: 0, listFileId: null };
+  }
+
+  const { token, updatedState: state } = await getValidMobileAccessToken(initialState);
+  const rootFolderId = await ensureDriveWorkspace(state);
+
+  // 1. Update zones-registry.json
+  const { doc: reg, fileId: regFileId } = await readDriveZonesRegistry(token, rootFolderId);
+  const rIdx = reg.zones.findIndex((z) => z.zoneId === zoneId);
+  if (rIdx >= 0) {
+    reg.zones[rIdx].memberDevices = (reg.zones[rIdx].memberDevices ?? []).filter(
+      (d) => !removedSet.has(d),
+    );
+    reg.updatedAt = new Date().toISOString();
+    await uploadTextOrBase64ToDrive(
+      token,
+      ZONES_REGISTRY_FILE_NAME,
+      'application/json',
+      serializeZonesRegistry(reg),
+      false,
+      rootFolderId,
+      regFileId ?? undefined,
+    );
+  }
+
+  // 2. Update zone's list-file.md + trigger Ephemeral Relay Auto-Purge & DELETED cleanup
+  const zoneObj = (state.zones ?? []).find((z) => z.zoneId === zoneId);
+  const targetZoneFolderId = await ensureZoneDriveFolder(
+    token,
+    rootFolderId,
+    zoneId,
+    zoneObj?.zoneName || DEFAULT_ZONE_NAME,
+  );
+  let listFileId =
+    zoneId === DEFAULT_ZONE_ID
+      ? state.googleAuth.listFileDriveId
+      : (zoneObj?.listFileDriveId ?? null);
+  if (!listFileId) {
+    const q = `name = '${LIST_FILE_NAME}' and '${targetZoneFolderId}' in parents and trashed = false`;
+    const searchRes = await fetch(
+      `${DRIVE_FILES_API}?q=${encodeURIComponent(q)}&fields=files(id,name)&spaces=drive`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    const searchData = (await searchRes.json()) as { files?: Array<{ id: string }> };
+    listFileId = searchData.files?.[0]?.id ?? null;
+  }
+
+  let purgedRelayCount = 0;
+  let purgedTombstoneCount = 0;
+
+  if (listFileId) {
+    const res = await fetch(`${DRIVE_FILES_API}/${listFileId}?alt=media`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      const remoteDoc = parseListFile(await res.text());
+      const nextKnown = (remoteDoc.knownDevices ?? []).filter((d) => !removedSet.has(d));
+      const nextEntries: FileIndexEntry[] = [];
+
+      for (const e of remoteDoc.entries) {
+        const filteredSynced = (e.syncedDevices ?? [e.updatedBy]).filter(
+          (d) => !removedSet.has(d),
+        );
+        if (nextKnown.length >= 2 && nextKnown.every((dev) => filteredSynced.includes(dev))) {
+          if (e.status === 'DELETED') {
+            purgedTombstoneCount += 1;
+            continue;
+          }
+          if (
+            e.status === 'ACTIVE' &&
+            e.driveFileId &&
+            e.driveFileId !== '-' &&
+            !e.requestUpload
+          ) {
+            await fetch(`${DRIVE_FILES_API}/${e.driveFileId}`, {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${token}` },
+            }).catch(() => undefined);
+            nextEntries.push({
+              ...e,
+              driveFileId: '-',
+              syncedDevices: filteredSynced,
+              requestUpload: false,
+            });
+            purgedRelayCount += 1;
+            continue;
+          }
+        }
+        nextEntries.push({
+          ...e,
+          syncedDevices: filteredSynced,
+        });
+      }
+
+      const nextDoc: ListFileDocument = {
+        ...remoteDoc,
+        lastUpdatedAt:
+          purgedRelayCount + purgedTombstoneCount > 0
+            ? new Date().toISOString()
+            : remoteDoc.lastUpdatedAt,
+        knownDevices: nextKnown,
+        entries: nextEntries,
+      };
+      listFileId = await uploadTextOrBase64ToDrive(
+        token,
+        LIST_FILE_NAME,
+        'text/markdown',
+        serializeListFile(nextDoc),
+        false,
+        targetZoneFolderId,
+        listFileId,
+      );
+    }
+  }
+
+  return { purgedRelayCount, purgedTombstoneCount, listFileId };
+}
+
 export async function leaveAndroidZone(zoneId: string): Promise<MobileAppState> {
   const current = await loadMobileConfig();
-  const nextZones = (current.zones ?? []).map((z) =>
+  await removeDevicesFromRemoteZone(current, zoneId, [current.deviceName]).catch(() => undefined);
+
+  const latest = await loadMobileConfig();
+  const nextZones = (latest.zones ?? []).map((z) =>
     z.zoneId === zoneId
       ? {
           ...z,
           joined: false,
-          memberDevices: (z.memberDevices ?? []).filter((d) => d !== current.deviceName),
+          memberDevices: (z.memberDevices ?? []).filter((d) => d !== latest.deviceName),
         }
       : z,
   );
   const fallback = nextZones.find((z) => z.joined && z.localFolderPath);
   const updated: MobileAppState = {
-    ...current,
+    ...latest,
     activeZoneId:
-      current.activeZoneId === zoneId
+      latest.activeZoneId === zoneId
         ? (fallback?.zoneId ?? DEFAULT_ZONE_ID)
-        : current.activeZoneId,
+        : latest.activeZoneId,
     syncDirectoryUri:
-      current.activeZoneId === zoneId
+      latest.activeZoneId === zoneId
         ? (fallback?.localFolderPath ?? null)
-        : current.syncDirectoryUri,
+        : latest.syncDirectoryUri,
     zones: nextZones,
   };
   await saveMobileConfig(updated);
   return updated;
+}
+
+export async function removeAndroidZoneDevices(
+  zoneId: string,
+  deviceNames: string[],
+): Promise<{
+  updatedState: MobileAppState;
+  removedDevices: string[];
+  purgedRelayCount: number;
+  purgedTombstoneCount: number;
+}> {
+  const current = await loadMobileConfig();
+  const removedDevices = Array.from(
+    new Set(
+      deviceNames
+        .map((d) => d.trim())
+        .filter((d) => Boolean(d) && d !== current.deviceName),
+    ),
+  );
+  if (removedDevices.length === 0) {
+    return {
+      updatedState: current,
+      removedDevices: [],
+      purgedRelayCount: 0,
+      purgedTombstoneCount: 0,
+    };
+  }
+
+  const { purgedRelayCount, purgedTombstoneCount, listFileId } =
+    await removeDevicesFromRemoteZone(current, zoneId, removedDevices);
+
+  const latest = await loadMobileConfig();
+  const removedSet = new Set(removedDevices);
+  const nextZones = (latest.zones ?? []).map((z) =>
+    z.zoneId === zoneId
+      ? {
+          ...z,
+          listFileDriveId: listFileId ?? z.listFileDriveId ?? null,
+          memberDevices: (z.memberDevices ?? []).filter((d) => !removedSet.has(d)),
+        }
+      : z,
+  );
+  const updatedState: MobileAppState = {
+    ...latest,
+    zones: nextZones,
+  };
+  await saveMobileConfig(updatedState);
+  return {
+    updatedState,
+    removedDevices,
+    purgedRelayCount,
+    purgedTombstoneCount,
+  };
 }
 
 export async function runAndroidSyncNow(
@@ -647,10 +876,52 @@ export async function runAndroidSyncNow(
     let requestedReuploadCount = 0;
     let relayPurgedCount = 0;
 
+    // Tính trước ứng viên @NEED_UPLOAD & tổng dung lượng cho thanh Tiến độ Tổng xuyên suốt chu kỳ
+    const reuploadCandidates = [...finalMap.values()].filter((entry) => {
+      if (
+        entry.status !== 'ACTIVE' ||
+        (entry.driveFileId && entry.driveFileId !== '-') ||
+        !entry.requestUpload
+      ) {
+        return false;
+      }
+      const localMatch = localActiveMap.get(entry.relativePath);
+      const fileUri = uriMap.get(entry.relativePath);
+      return Boolean(localMatch && localMatch.sha256 === entry.sha256 && fileUri);
+    });
+
+    let overallBytesTotal = 0;
+    for (const d of diff.toDownload) {
+      if (d.driveFileId && d.driveFileId !== '-') {
+        overallBytesTotal += d.size ?? 0;
+      }
+    }
+    for (const u of diff.toUpload) {
+      if (uriMap.get(u.relativePath)) {
+        overallBytesTotal += u.size ?? 0;
+      }
+    }
+    for (const r of reuploadCandidates) {
+      overallBytesTotal += r.size ?? 0;
+    }
+
+    const overallTotal =
+      diff.toDownload.length +
+      diff.toDeleteLocally.length +
+      diff.toUpload.length +
+      reuploadCandidates.length +
+      diff.conflicts.length +
+      diff.toMarkDeletedRemotely.length;
+
+    const tracker = new SyncProgressTracker({
+      overallTotal,
+      overallBytesTotal,
+      onEmit: (p) => report(p),
+    });
+
     // Download missing/updated files to Android folder (or request re-upload if relay already purged)
-    let downloadDone = 0;
-    const downloadTotal = diff.toDownload.length;
     await runWithConcurrency(diff.toDownload, TRANSFER_CONCURRENCY, async (rem) => {
+      const dlKey = `dl:${rem.relativePath}`;
       if (!rem.driveFileId || rem.driveFileId === '-') {
         finalMap.set(rem.relativePath, {
           ...rem,
@@ -658,22 +929,33 @@ export async function runAndroidSyncNow(
           requestUpload: true,
         });
         requestedReuploadCount += 1;
-        downloadDone += 1;
-        report(
-          makeProgress(
-            'DOWNLOADING',
-            downloadDone,
-            downloadTotal,
-            rem.relativePath,
-            `Đang xử lý tải về (${downloadDone}/${downloadTotal})`,
-          ),
+        tracker.completeTask(
+          dlKey,
+          'DOWNLOADING',
+          rem.relativePath,
+          'Đang gửi yêu cầu cấp lại file...',
+          0,
         );
         return;
       }
 
+      const dlMessage = 'Đang tải về điện thoại...';
+      const expectedBytes = rem.size ?? 0;
+      tracker.startTransfer(dlKey, 'DOWNLOADING', rem.relativePath, expectedBytes, dlMessage);
+
       const b64 = await downloadUrlAsBase64(
         `${DRIVE_FILES_API}/${rem.driveFileId}?alt=media`,
         { Authorization: `Bearer ${token}` },
+        (loaded, total) => {
+          tracker.updateTransfer(
+            dlKey,
+            'DOWNLOADING',
+            rem.relativePath,
+            loaded,
+            total > 0 ? total : expectedBytes,
+            dlMessage,
+          );
+        },
       );
       await writePlatformFile(syncDirectoryUri, uriMap, rem.relativePath, b64, true);
       finalMap.set(rem.relativePath, {
@@ -684,31 +966,11 @@ export async function runAndroidSyncNow(
         requestUpload: false,
       });
       downloadedCount += 1;
-      downloadDone += 1;
-      report(
-        makeProgress(
-          'DOWNLOADING',
-          downloadDone,
-          downloadTotal,
-          rem.relativePath,
-          `Đang tải về (${downloadDone}/${downloadTotal})`,
-        ),
-      );
+      tracker.completeTask(dlKey, 'DOWNLOADING', rem.relativePath, dlMessage, expectedBytes);
     });
 
     // Delete locally when marked DELETED in list-file.md
-    const deleteLocalTotal = diff.toDeleteLocally.length;
-    for (let i = 0; i < diff.toDeleteLocally.length; i++) {
-      const remDel = diff.toDeleteLocally[i];
-      report(
-        makeProgress(
-          'DELETING',
-          i + 1,
-          deleteLocalTotal,
-          remDel.relativePath,
-          `Đang dọn file cục bộ (${i + 1}/${deleteLocalTotal})`,
-        ),
-      );
+    for (const remDel of diff.toDeleteLocally) {
       const existingUri = uriMap.get(remDel.relativePath);
       if (existingUri) {
         await deletePlatformFile(syncDirectoryUri, existingUri, remDel.relativePath);
@@ -721,26 +983,26 @@ export async function runAndroidSyncNow(
         ),
       });
       deletedLocallyCount += 1;
+      tracker.completeTask(
+        `del-local:${remDel.relativePath}`,
+        'DELETING',
+        remDel.relativePath,
+        'Đang dọn file đã xóa từ xa...',
+        0,
+      );
     }
 
     // Upload new/edited files from Android to Google Drive
-    let uploadDone = 0;
-    const uploadTotal = diff.toUpload.length;
     await runWithConcurrency(diff.toUpload, TRANSFER_CONCURRENCY, async (loc) => {
+      const upKey = `up:${loc.relativePath}`;
+      const upMessage = 'Đang đẩy lên Google Drive...';
+      const expectedBytes = loc.size ?? 0;
       const fileUri = uriMap.get(loc.relativePath);
       if (!fileUri) {
-        uploadDone += 1;
-        report(
-          makeProgress(
-            'UPLOADING',
-            uploadDone,
-            uploadTotal,
-            loc.relativePath,
-            `Đang đẩy lên (${uploadDone}/${uploadTotal})`,
-          ),
-        );
+        tracker.completeTask(upKey, 'UPLOADING', loc.relativePath, upMessage, 0);
         return;
       }
+      tracker.startTransfer(upKey, 'UPLOADING', loc.relativePath, expectedBytes, upMessage);
       const b64 = await readPlatformFileBase64(syncDirectoryUri, fileUri, loc.relativePath);
       const prevRemote = finalMap.get(loc.relativePath);
       const driveId = await uploadTextOrBase64ToDrive(
@@ -751,6 +1013,17 @@ export async function runAndroidSyncNow(
         true,
         targetZoneFolderId,
         prevRemote?.driveFileId !== '-' ? prevRemote?.driveFileId : undefined,
+        (loaded, total) => {
+          tracker.updateTransfer(
+            upKey,
+            'UPLOADING',
+            loc.relativePath,
+            loaded,
+            total > 0 ? total : expectedBytes,
+            upMessage,
+          );
+        },
+        expectedBytes,
       );
       finalMap.set(loc.relativePath, {
         ...loc,
@@ -760,118 +1033,143 @@ export async function runAndroidSyncNow(
         requestUpload: false,
       });
       uploadedCount += 1;
-      uploadDone += 1;
-      report(
-        makeProgress(
-          'UPLOADING',
-          uploadDone,
-          uploadTotal,
-          loc.relativePath,
-          `Đang đẩy lên (${uploadDone}/${uploadTotal})`,
-        ),
-      );
+      tracker.completeTask(upKey, 'UPLOADING', loc.relativePath, upMessage, expectedBytes);
     });
 
-  // Fulfill relay re-upload requests if Android holds the file locally
-  for (const entry of finalMap.values()) {
-    if (
-      entry.status === 'ACTIVE' &&
-      (!entry.driveFileId || entry.driveFileId === '-') &&
-      entry.requestUpload
-    ) {
-      const localMatch = localActiveMap.get(entry.relativePath);
-      const fileUri = uriMap.get(entry.relativePath);
-      if (localMatch && localMatch.sha256 === entry.sha256 && fileUri) {
-        const b64 = await readPlatformFileBase64(syncDirectoryUri, fileUri, entry.relativePath);
-        const driveId = await uploadTextOrBase64ToDrive(
-          token,
-          entry.relativePath.replace(/\//g, '__'),
-          'application/octet-stream',
-          b64,
-          true,
-          targetZoneFolderId,
-        );
-        finalMap.set(entry.relativePath, {
-          ...entry,
-          driveFileId: driveId,
-          syncedDevices: Array.from(new Set([...(entry.syncedDevices ?? []), state.deviceName])),
-          requestUpload: false,
-        });
-        uploadedCount += 1;
-      }
-    }
-  }
-
-  // Handle conflicts safely (.conflict-<device>)
-  for (const conf of diff.conflicts) {
-    conflictsCount += 1;
-    const fileUri = uriMap.get(conf.relativePath);
-    if (fileUri) {
-      const b64 = await readPlatformFileBase64(syncDirectoryUri, fileUri, conf.relativePath);
-      const backupName = `${conf.relativePath}.conflict-${state.deviceName}`;
-      await writePlatformFile(syncDirectoryUri, uriMap, backupName, b64, true);
-    }
-  }
-
-  // Propagate local deletions
-  for (const locDel of diff.toMarkDeletedRemotely) {
-    const prevRemote = finalMap.get(locDel.relativePath);
-    if (prevRemote?.driveFileId && prevRemote.driveFileId !== '-') {
-      await fetch(`${DRIVE_FILES_API}/${prevRemote.driveFileId}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => undefined);
-    }
-    finalMap.set(locDel.relativePath, {
-      ...locDel,
-      status: 'DELETED',
-      sha256: '-',
-      size: 0,
-      driveFileId: '-',
-      syncedDevices: [state.deviceName],
-      requestUpload: false,
-      updatedBy: state.deviceName,
-    });
-    markedDeletedRemotelyCount += 1;
-  }
-
-  // Ephemeral Relay Auto-Purge & DELETED Tombstone Cleanup once all knownDevices (>= 2) have synced
-  if (knownDevices.length >= 2) {
-    for (const entry of [...finalMap.values()]) {
-      const syncedList = entry.syncedDevices ?? [entry.updatedBy];
-      const allKnownSynced = knownDevices.every((dev) => syncedList.includes(dev));
-      if (!allKnownSynced) {
-        continue;
-      }
-
-      if (entry.status === 'DELETED') {
-        finalMap.delete(entry.relativePath);
-        relayPurgedCount += 1;
-        continue;
-      }
-
+    // Fulfill relay re-upload requests if Android holds the file locally
+    for (const candidate of reuploadCandidates) {
+      const entry = finalMap.get(candidate.relativePath);
       if (
+        entry &&
         entry.status === 'ACTIVE' &&
-        entry.driveFileId &&
-        entry.driveFileId !== '-' &&
-        !entry.requestUpload
+        (!entry.driveFileId || entry.driveFileId === '-') &&
+        entry.requestUpload
       ) {
-        await fetch(`${DRIVE_FILES_API}/${entry.driveFileId}`, {
+        const localMatch = localActiveMap.get(entry.relativePath);
+        const fileUri = uriMap.get(entry.relativePath);
+        if (localMatch && localMatch.sha256 === entry.sha256 && fileUri) {
+          const reKey = `reup:${entry.relativePath}`;
+          const reMsg = 'Đang đẩy tạm lại cho thiết bị mới...';
+          const expectedBytes = entry.size ?? 0;
+          tracker.startTransfer(reKey, 'UPLOADING', entry.relativePath, expectedBytes, reMsg);
+
+          const b64 = await readPlatformFileBase64(syncDirectoryUri, fileUri, entry.relativePath);
+          const driveId = await uploadTextOrBase64ToDrive(
+            token,
+            entry.relativePath.replace(/\//g, '__'),
+            'application/octet-stream',
+            b64,
+            true,
+            targetZoneFolderId,
+            undefined,
+            (loaded, total) => {
+              tracker.updateTransfer(
+                reKey,
+                'UPLOADING',
+                entry.relativePath,
+                loaded,
+                total > 0 ? total : expectedBytes,
+                reMsg,
+              );
+            },
+            expectedBytes,
+          );
+          finalMap.set(entry.relativePath, {
+            ...entry,
+            driveFileId: driveId,
+            syncedDevices: Array.from(new Set([...(entry.syncedDevices ?? []), state.deviceName])),
+            requestUpload: false,
+          });
+          uploadedCount += 1;
+          tracker.completeTask(reKey, 'UPLOADING', entry.relativePath, reMsg, expectedBytes);
+        }
+      }
+    }
+
+    // Handle conflicts safely (.conflict-<device>)
+    for (const conf of diff.conflicts) {
+      conflictsCount += 1;
+      const fileUri = uriMap.get(conf.relativePath);
+      if (fileUri) {
+        const b64 = await readPlatformFileBase64(syncDirectoryUri, fileUri, conf.relativePath);
+        const backupName = `${conf.relativePath}.conflict-${state.deviceName}`;
+        await writePlatformFile(syncDirectoryUri, uriMap, backupName, b64, true);
+      }
+      tracker.completeTask(
+        `conflict:${conf.relativePath}`,
+        'UPLOADING',
+        conf.relativePath,
+        'Đang lưu bản sao xung đột...',
+        0,
+      );
+    }
+
+    // Propagate local deletions
+    for (const locDel of diff.toMarkDeletedRemotely) {
+      const prevRemote = finalMap.get(locDel.relativePath);
+      if (prevRemote?.driveFileId && prevRemote.driveFileId !== '-') {
+        await fetch(`${DRIVE_FILES_API}/${prevRemote.driveFileId}`, {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${token}` },
         }).catch(() => undefined);
-        finalMap.set(entry.relativePath, {
-          ...entry,
-          driveFileId: '-',
-          syncedDevices: syncedList,
-          requestUpload: false,
-        });
-        relayPurgedCount += 1;
+      }
+      finalMap.set(locDel.relativePath, {
+        ...locDel,
+        status: 'DELETED',
+        sha256: '-',
+        size: 0,
+        driveFileId: '-',
+        syncedDevices: [state.deviceName],
+        requestUpload: false,
+        updatedBy: state.deviceName,
+      });
+      markedDeletedRemotelyCount += 1;
+      tracker.completeTask(
+        `del-remote:${locDel.relativePath}`,
+        'DELETING',
+        locDel.relativePath,
+        'Đang đánh dấu xóa trên Cloud...',
+        0,
+      );
+    }
+
+    // Ephemeral Relay Auto-Purge & DELETED Tombstone Cleanup once all knownDevices (>= 2) have synced
+    if (knownDevices.length >= 2) {
+      for (const entry of [...finalMap.values()]) {
+        const syncedList = entry.syncedDevices ?? [entry.updatedBy];
+        const allKnownSynced = knownDevices.every((dev) => syncedList.includes(dev));
+        if (!allKnownSynced) {
+          continue;
+        }
+
+        if (entry.status === 'DELETED') {
+          finalMap.delete(entry.relativePath);
+          relayPurgedCount += 1;
+          continue;
+        }
+
+        if (
+          entry.status === 'ACTIVE' &&
+          entry.driveFileId &&
+          entry.driveFileId !== '-' &&
+          !entry.requestUpload
+        ) {
+          await fetch(`${DRIVE_FILES_API}/${entry.driveFileId}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          }).catch(() => undefined);
+          finalMap.set(entry.relativePath, {
+            ...entry,
+            driveFileId: '-',
+            syncedDevices: syncedList,
+            requestUpload: false,
+          });
+          relayPurgedCount += 1;
+        }
       }
     }
-  }
 
-    report(makeProgress('FINALIZING', 0, 0, null, 'Đang hoàn tất đồng bộ...'));
+    tracker.emitFinalizing('Đang hoàn tất đồng bộ...');
     const pushed =
       uploadedCount > 0 ||
       markedDeletedRemotelyCount > 0 ||

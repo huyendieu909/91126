@@ -465,26 +465,72 @@ export async function deletePlatformFile(
 export async function downloadUrlAsBase64(
   url: string,
   headers: Record<string, string>,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void,
 ): Promise<string> {
   if (isWebSimulator()) {
     const res = await fetch(url, { headers });
     if (!res.ok) {
       throw new Error(`Tải file từ Google Drive thất bại (HTTP ${res.status}).`);
     }
+    const headerLen = Number(res.headers.get('content-length') || 0);
+    const totalBytes = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : 0;
+    onProgress?.(0, totalBytes);
+
+    if (res.body && onProgress) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let loaded = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          loaded += value.byteLength;
+          onProgress(loaded, totalBytes);
+        }
+      }
+      const merged = new Uint8Array(loaded);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      onProgress(loaded, totalBytes > 0 ? totalBytes : loaded);
+      return uint8ArrayToBase64(merged);
+    }
+
     const buf = await res.arrayBuffer();
-    return uint8ArrayToBase64(new Uint8Array(buf));
+    const bytes = new Uint8Array(buf);
+    onProgress?.(bytes.byteLength, totalBytes > 0 ? totalBytes : bytes.byteLength);
+    return uint8ArrayToBase64(bytes);
   }
 
   const tmpLocal = `${FileSystem.cacheDirectory ?? ''}dl_${Date.now()}_${Math.random()
     .toString(36)
     .slice(2, 8)}`;
-  const dlRes = await FileSystem.downloadAsync(url, tmpLocal, { headers });
+  onProgress?.(0, 0);
+  const downloadResumable = FileSystem.createDownloadResumable(
+    url,
+    tmpLocal,
+    { headers },
+    (dp) => {
+      const total = dp.totalBytesExpectedToWrite > 0 ? dp.totalBytesExpectedToWrite : 0;
+      onProgress?.(dp.totalBytesWritten, total);
+    },
+  );
+  const dlRes = await downloadResumable.downloadAsync();
   try {
+    if (!dlRes || !dlRes.uri) {
+      throw new Error('Không thể tải file từ Google Drive.');
+    }
+    if (typeof dlRes.status === 'number' && dlRes.status >= 400) {
+      throw new Error(`Tải file từ Google Drive thất bại (HTTP ${dlRes.status}).`);
+    }
     return await FileSystem.readAsStringAsync(dlRes.uri, {
       encoding: FileSystem.EncodingType.Base64,
     });
   } finally {
-    await FileSystem.deleteAsync(dlRes.uri, { idempotent: true });
+    await FileSystem.deleteAsync(dlRes?.uri ?? tmpLocal, { idempotent: true });
   }
 }
 

@@ -37,6 +37,21 @@ export async function downloadAsync() {
   return { uri: '' };
 }
 
+export function createDownloadResumable(
+  _uri: string,
+  fileUri: string,
+  _options?: unknown,
+  _callback?: (data: { totalBytesWritten: number; totalBytesExpectedToWrite: number }) => void,
+) {
+  return {
+    fileUri,
+    async downloadAsync() {
+      return { uri: fileUri, status: 200 };
+    },
+    async cancelAsync() {},
+  };
+}
+
 export async function deleteAsync(): Promise<void> {}
 
 export async function makeDirectoryAsync(): Promise<void> {}

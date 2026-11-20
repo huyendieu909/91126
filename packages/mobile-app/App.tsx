@@ -2,11 +2,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
+  BackHandler,
   FlatList,
   Image,
   Linking,
   Modal,
   Platform,
+  Pressable,
   SafeAreaView,
   ScrollView,
   StatusBar as RNStatusBar,
@@ -18,11 +20,12 @@ import {
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import type {
-  FileIndexEntry,
-  ListFileDocument,
-  SwitchFolderMode,
-  SyncProgress,
+import {
+  formatSyncBytes,
+  type FileIndexEntry,
+  type ListFileDocument,
+  type SwitchFolderMode,
+  type SyncProgress,
 } from '@foldersync/shared';
 import {
   buildStandaloneGoogleAuthUrl,
@@ -38,6 +41,7 @@ import {
   joinOrCreateAndroidZone,
   leaveAndroidZone,
   pickAndSwitchAndroidSyncFolder,
+  removeAndroidZoneDevices,
   runAndroidSyncNow,
   scanAndroidLocalFolder,
 } from './src/services/android-sync-engine';
@@ -56,8 +60,11 @@ import {
 function formatDisplayFolderPath(rawUri: string | null): string {
   if (!rawUri) return 'Chưa chọn thư mục';
   const decoded = decodeURIComponent(rawUri);
+  if (decoded.startsWith('devfs://')) {
+    return decoded.slice('devfs://'.length);
+  }
   if (decoded.startsWith('dev-fs://')) {
-    return decoded.replace('dev-fs://', '');
+    return decoded.slice('dev-fs://'.length);
   }
   const treeIdx = decoded.indexOf('/tree/');
   if (treeIdx >= 0) {
@@ -129,7 +136,14 @@ export default function App() {
   const [switchMode, setSwitchMode] = useState<SwitchFolderMode>('POINT_ONLY');
   const [settingsModalVisible, setSettingsModalVisible] = useState(false);
   const [zonesModalVisible, setZonesModalVisible] = useState(false);
+  const [zoneSearchQuery, setZoneSearchQuery] = useState('');
+  const [zoneFilter, setZoneFilter] = useState<'ALL' | 'JOINED' | 'AVAILABLE'>('ALL');
   const [newZoneName, setNewZoneName] = useState('');
+  const [managingMembersZoneId, setManagingMembersZoneId] = useState<string | null>(null);
+  const [memberSearchQuery, setMemberSearchQuery] = useState('');
+  const [selectedMembersToRemove, setSelectedMembersToRemove] = useState<string[]>([]);
+  const [confirmRemoveMembers, setConfirmRemoveMembers] = useState<string[] | null>(null);
+  const [removingMembers, setRemovingMembers] = useState(false);
   const [standaloneCodeInput, setStandaloneCodeInput] = useState('');
   const [showStandaloneBox, setShowStandaloneBox] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
@@ -234,6 +248,38 @@ export default function App() {
     });
     return () => sub.remove();
   }, [handleSyncNow]);
+
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      const hasOpenModal =
+        zonesModalVisible ||
+        switchModalVisible ||
+        settingsModalVisible ||
+        previewFile !== null ||
+        actionFile !== null ||
+        createFileModalVisible ||
+        uploadPickerVisible;
+
+      if (!hasOpenModal && browseMode === 'FOLDER' && currentSubDir) {
+        const parts = currentSubDir.split('/');
+        parts.pop();
+        setCurrentSubDir(parts.join('/'));
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [
+    zonesModalVisible,
+    switchModalVisible,
+    settingsModalVisible,
+    previewFile,
+    actionFile,
+    createFileModalVisible,
+    uploadPickerVisible,
+    browseMode,
+    currentSubDir,
+  ]);
 
   const handleSyncAuthFromPc = async () => {
     if (!state) return;
@@ -592,6 +638,78 @@ export default function App() {
       )
     : activeEntries;
   const joinedZones = (state.zones ?? []).filter((z) => z.joined && z.localFolderPath);
+  const allZonesCount = (state.zones ?? []).length;
+  const joinedZonesCount = (state.zones ?? []).filter((z) => z.joined).length;
+  const availableZonesCount = allZonesCount - joinedZonesCount;
+  const sortedModalZones = [...(state.zones ?? [])].sort((a, b) => {
+    const aActive = a.zoneId === state.activeZoneId && a.joined ? 0 : a.joined ? 1 : 2;
+    const bActive = b.zoneId === state.activeZoneId && b.joined ? 0 : b.joined ? 1 : 2;
+    if (aActive !== bActive) return aActive - bActive;
+    return a.zoneName.localeCompare(b.zoneName);
+  });
+  const normalizedZoneSearch = zoneSearchQuery.trim().toLowerCase();
+  const filteredModalZones = sortedModalZones.filter((z) => {
+    if (zoneFilter === 'JOINED' && !z.joined) return false;
+    if (zoneFilter === 'AVAILABLE' && z.joined) return false;
+    if (!normalizedZoneSearch) return true;
+    const haystack = [
+      z.zoneName,
+      z.zoneId,
+      z.description ?? '',
+      z.localFolderPath ? formatDisplayFolderPath(z.localFolderPath) : '',
+      ...(z.memberDevices ?? []),
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(normalizedZoneSearch);
+  });
+  const closeZonesModal = () => {
+    setZonesModalVisible(false);
+    setZoneSearchQuery('');
+    setZoneFilter('ALL');
+    setManagingMembersZoneId(null);
+    setMemberSearchQuery('');
+    setSelectedMembersToRemove([]);
+    setConfirmRemoveMembers(null);
+  };
+  const managingZoneObj = managingMembersZoneId
+    ? (state.zones ?? []).find((z) => z.zoneId === managingMembersZoneId) ?? null
+    : null;
+  const sortedManagingMembers = managingZoneObj
+    ? [...(managingZoneObj.memberDevices ?? [])].sort((a, b) => {
+        if (a === state.deviceName) return -1;
+        if (b === state.deviceName) return 1;
+        return a.localeCompare(b);
+      })
+    : [];
+  const normalizedMemberSearch = memberSearchQuery.trim().toLowerCase();
+  const filteredManagingMembers = normalizedMemberSearch
+    ? sortedManagingMembers.filter((d) => d.toLowerCase().includes(normalizedMemberSearch))
+    : sortedManagingMembers;
+  const removableFilteredMembers = filteredManagingMembers.filter((d) => d !== state.deviceName);
+  const allFilteredMembersSelected =
+    removableFilteredMembers.length > 0 &&
+    removableFilteredMembers.every((d) => selectedMembersToRemove.includes(d));
+
+  const handleConfirmRemoveMembers = async () => {
+    if (!managingZoneObj || !confirmRemoveMembers || confirmRemoveMembers.length === 0) return;
+    setRemovingMembers(true);
+    try {
+      const res = await removeAndroidZoneDevices(managingZoneObj.zoneId, confirmRemoveMembers);
+      setState(res.updatedState);
+      setSelectedMembersToRemove([]);
+      setConfirmRemoveMembers(null);
+      await reloadLocalState();
+      setStatusMessage(
+        `✅ Đã gỡ ${res.removedDevices.length} thiết bị khỏi "${managingZoneObj.zoneName}" · Tự hủy ${res.purgedRelayCount} file tạm & dọn ${res.purgedTombstoneCount} dòng DELETED.`,
+      );
+    } catch (err) {
+      setStatusMessage(`❌ ${err instanceof Error ? err.message : 'Không thể gỡ thiết bị'}`);
+      setConfirmRemoveMembers(null);
+    } finally {
+      setRemovingMembers(false);
+    }
+  };
   const activeZoneObj = (state.zones ?? []).find((z) => z.zoneId === state.activeZoneId);
   const activeZoneTitle = activeZoneObj?.zoneName || state.activeZoneId || 'default-zone';
   const isGoogleConnected = Boolean(
@@ -736,44 +854,125 @@ export default function App() {
           </Text>
         </TouchableOpacity>
 
-        {(syncing || syncProgress) && (
-          <View style={styles.progressWrap}>
-            <View style={styles.progressMetaRow}>
-              <Text style={styles.progressText} numberOfLines={1}>
-                {syncProgress?.message || 'Đang xử lý đồng bộ...'}
-              </Text>
-              <Text style={styles.progressPercent}>
-                {syncProgress && syncProgress.total > 0
-                  ? `${syncProgress.current}/${syncProgress.total} (${syncProgress.percent}%)`
-                  : syncProgress?.phase === 'SCANNING'
-                    ? 'Quét...'
-                    : '...'}
-              </Text>
-            </View>
-            {syncProgress?.currentPath ? (
-              <Text style={styles.progressPath} numberOfLines={1}>
-                {syncProgress.currentPath}
-              </Text>
-            ) : null}
-            <View style={styles.progressTrack}>
-              <View
-                style={[
-                  styles.progressFill,
-                  {
-                    width: `${
-                      syncProgress && syncProgress.total > 0
-                        ? Math.max(2, syncProgress.percent)
-                        : syncing
-                          ? 100
-                          : 0
-                    }%`,
-                    opacity: syncProgress && syncProgress.total > 0 ? 1 : syncing ? 0.35 : 0,
-                  },
-                ]}
-              />
-            </View>
-          </View>
-        )}
+        {(syncing || syncProgress) &&
+          (() => {
+            const overallTotal = syncProgress?.overallTotal ?? syncProgress?.total ?? 0;
+            const overallCurrent = syncProgress?.overallCurrent ?? syncProgress?.current ?? 0;
+            const overallPercent = syncProgress?.overallPercent ?? syncProgress?.percent ?? 0;
+            const overallBytesTotal = syncProgress?.overallBytesTotal ?? 0;
+            const overallBytesDone = syncProgress?.overallBytesDone ?? 0;
+            const fileBytesTotal = syncProgress?.fileBytesTotal ?? 0;
+            const fileBytesDone = syncProgress?.fileBytesDone ?? 0;
+            const filePercent =
+              syncProgress?.filePercent ??
+              (fileBytesTotal > 0
+                ? Math.min(100, Math.round((fileBytesDone / fileBytesTotal) * 100))
+                : overallPercent);
+            const showDualBars = overallTotal > 1;
+
+            return (
+              <View style={styles.progressWrap}>
+                {showDualBars ? (
+                  <>
+                    {/* Thanh 1: Tiến độ tổng */}
+                    <View style={styles.progressMetaRow}>
+                      <View style={styles.progressBadgeRow}>
+                        <View style={styles.progressBadgeWrap}>
+                          <Text style={styles.progressBadgeText}>Tổng</Text>
+                        </View>
+                        <Text style={styles.progressText} numberOfLines={1}>
+                          {overallCurrent}/{overallTotal} file
+                        </Text>
+                      </View>
+                      <Text style={styles.progressPercent}>
+                        {overallBytesTotal > 0
+                          ? `${formatSyncBytes(overallBytesDone)} / ${formatSyncBytes(overallBytesTotal)} (${overallPercent}%)`
+                          : `${overallPercent}%`}
+                      </Text>
+                    </View>
+                    <View style={styles.progressTrack}>
+                      <View
+                        style={[
+                          styles.progressFill,
+                          { width: `${Math.max(2, overallPercent)}%` },
+                        ]}
+                      />
+                    </View>
+
+                    {/* Thanh 2: File đang thực hiện */}
+                    {syncProgress?.currentPath && syncProgress.phase !== 'FINALIZING' ? (
+                      <View style={styles.progressDivider}>
+                        <View style={styles.progressMetaRow}>
+                          <Text style={styles.progressFileTitle} numberOfLines={1}>
+                            {syncProgress.message || 'Đang xử lý...'}
+                          </Text>
+                          <Text style={styles.progressFilePercent}>
+                            {fileBytesTotal > 0
+                              ? `${formatSyncBytes(fileBytesDone)} / ${formatSyncBytes(fileBytesTotal)} (${filePercent}%)`
+                              : `${filePercent}%`}
+                          </Text>
+                        </View>
+                        <Text style={styles.progressPath} numberOfLines={1}>
+                          {syncProgress.currentPath}
+                        </Text>
+                        <View style={styles.progressSubTrack}>
+                          <View
+                            style={[
+                              styles.progressSubFill,
+                              { width: `${Math.max(2, filePercent)}%` },
+                            ]}
+                          />
+                        </View>
+                      </View>
+                    ) : (
+                      <Text style={styles.progressPath} numberOfLines={1}>
+                        {syncProgress?.message || 'Đang hoàn tất đồng bộ...'}
+                      </Text>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <View style={styles.progressMetaRow}>
+                      <Text style={styles.progressText} numberOfLines={1}>
+                        {syncProgress?.message || 'Đang xử lý đồng bộ...'}
+                      </Text>
+                      <Text style={styles.progressPercent}>
+                        {overallTotal > 0
+                          ? fileBytesTotal > 0
+                            ? `${formatSyncBytes(fileBytesDone)} / ${formatSyncBytes(fileBytesTotal)} (${filePercent}%)`
+                            : `${overallCurrent}/${overallTotal} (${overallPercent}%)`
+                          : syncProgress?.phase === 'SCANNING'
+                            ? 'Quét...'
+                            : '...'}
+                      </Text>
+                    </View>
+                    {syncProgress?.currentPath ? (
+                      <Text style={styles.progressPath} numberOfLines={1}>
+                        {syncProgress.currentPath}
+                      </Text>
+                    ) : null}
+                    <View style={styles.progressTrack}>
+                      <View
+                        style={[
+                          styles.progressFill,
+                          {
+                            width: `${
+                              overallTotal > 0
+                                ? Math.max(2, fileBytesTotal > 0 ? filePercent : overallPercent)
+                                : syncing
+                                  ? 100
+                                  : 0
+                            }%`,
+                            opacity: overallTotal > 0 ? 1 : syncing ? 0.35 : 0,
+                          },
+                        ]}
+                      />
+                    </View>
+                  </>
+                )}
+              </View>
+            );
+          })()}
 
         <View style={styles.rowGap}>
           <TouchableOpacity
@@ -963,14 +1162,203 @@ export default function App() {
       </View>
 
       {/* Multi-Zone Sync Network Modal */}
-      <Modal visible={zonesModalVisible} transparent animationType="slide">
+      <Modal
+        visible={zonesModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (managingMembersZoneId) {
+            setManagingMembersZoneId(null);
+            setMemberSearchQuery('');
+            setSelectedMembersToRemove([]);
+            setConfirmRemoveMembers(null);
+            return;
+          }
+          closeZonesModal();
+        }}
+      >
         <View style={styles.modalBackdrop}>
           <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalCard}>
+            {managingZoneObj ? (
+              <>
+                <View style={styles.modalHeaderRow}>
+                  <TouchableOpacity
+                    style={styles.miniChipBtn}
+                    onPress={() => {
+                      setManagingMembersZoneId(null);
+                      setMemberSearchQuery('');
+                      setSelectedMembersToRemove([]);
+                      setConfirmRemoveMembers(null);
+                    }}
+                  >
+                    <Text style={styles.miniChipText}>← Vùng</Text>
+                  </TouchableOpacity>
+                  <Text
+                    style={[styles.modalTitle, { flex: 1, marginHorizontal: 8, marginBottom: 0 }]}
+                    numberOfLines={1}
+                  >
+                    👥 Thành viên ({sortedManagingMembers.length})
+                  </Text>
+                  <TouchableOpacity style={styles.modalCloseBtn} onPress={closeZonesModal}>
+                    <Text style={styles.modalCloseText}>✕</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <Text style={[styles.fileMeta, { marginTop: 6, marginBottom: 10 }]}>
+                  Vùng: {managingZoneObj.zoneName} ({managingZoneObj.zoneId}). Gỡ bỏ Simulator hoặc máy hỏng để tự hủy file tạm đang chờ trên Drive.
+                </Text>
+
+                <View style={[styles.searchBox, { marginTop: 0, marginBottom: 8 }]}>
+                  <TextInput
+                    style={styles.searchInput}
+                    value={memberSearchQuery}
+                    onChangeText={setMemberSearchQuery}
+                    placeholder="🔍 Tìm tên thiết bị..."
+                    placeholderTextColor="#64748b"
+                  />
+                  {memberSearchQuery ? (
+                    <TouchableOpacity
+                      style={styles.searchClearBtn}
+                      onPress={() => setMemberSearchQuery('')}
+                    >
+                      <Text style={styles.searchClearText}>✕</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+
+                {removableFilteredMembers.length > 0 ? (
+                  <View style={[styles.rowGap, { marginBottom: 10 }]}>
+                    <TouchableOpacity
+                      style={styles.miniChipBtn}
+                      onPress={() => {
+                        if (allFilteredMembersSelected) {
+                          setSelectedMembersToRemove((prev) =>
+                            prev.filter((d) => !removableFilteredMembers.includes(d)),
+                          );
+                        } else {
+                          setSelectedMembersToRemove((prev) =>
+                            Array.from(new Set([...prev, ...removableFilteredMembers])),
+                          );
+                        }
+                      }}
+                    >
+                      <Text style={styles.miniChipText}>
+                        {allFilteredMembersSelected
+                          ? '☑️ Bỏ chọn lọc'
+                          : `☐ Chọn tất cả lọc (${removableFilteredMembers.length})`}
+                      </Text>
+                    </TouchableOpacity>
+                    {selectedMembersToRemove.length > 0 ? (
+                      <TouchableOpacity
+                        style={[styles.dangerOutlineBtn, { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 }]}
+                        disabled={removingMembers}
+                        onPress={() => setConfirmRemoveMembers([...selectedMembersToRemove])}
+                      >
+                        <Text style={[styles.dangerBtnText, { fontSize: 11 }]}>
+                          🗑️ Gỡ đã chọn ({selectedMembersToRemove.length})
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {confirmRemoveMembers && confirmRemoveMembers.length > 0 ? (
+                  <View style={styles.confirmBox}>
+                    <Text style={styles.confirmTitle}>
+                      Xác nhận gỡ {confirmRemoveMembers.length} thiết bị khỏi &ldquo;
+                      {managingZoneObj.zoneName}&rdquo;?
+                    </Text>
+                    <Text style={styles.fileMeta} numberOfLines={3}>
+                      {confirmRemoveMembers.slice(0, 6).join(', ')}
+                      {confirmRemoveMembers.length > 6
+                        ? ` và ${confirmRemoveMembers.length - 6} máy khác`
+                        : ''}
+                    </Text>
+                    <View style={[styles.rowGap, { marginTop: 10 }]}>
+                      <TouchableOpacity
+                        style={[styles.secondaryBtn, { flex: 1, paddingVertical: 8 }]}
+                        disabled={removingMembers}
+                        onPress={() => setConfirmRemoveMembers(null)}
+                      >
+                        <Text style={styles.secondaryBtnText}>Hủy</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.dangerSolidBtn, { flex: 1, paddingVertical: 8 }]}
+                        disabled={removingMembers}
+                        onPress={() => void handleConfirmRemoveMembers()}
+                      >
+                        <Text style={styles.primaryBtnText}>
+                          {removingMembers ? 'Đang gỡ...' : 'Xác nhận gỡ'}
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ) : null}
+
+                {filteredManagingMembers.length === 0 ? (
+                  <View style={styles.zoneEmptyBox}>
+                    <Text style={styles.fileMeta}>Không có thiết bị nào khớp bộ lọc.</Text>
+                  </View>
+                ) : (
+                  filteredManagingMembers.map((dev) => {
+                    const isSelf = dev === state.deviceName;
+                    const checked = selectedMembersToRemove.includes(dev);
+                    return (
+                      <View
+                        key={dev}
+                        style={[
+                          styles.memberRowCard,
+                          isSelf && styles.modeOptionSelected,
+                          checked && styles.memberRowSelected,
+                        ]}
+                      >
+                        <TouchableOpacity
+                          style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+                          disabled={isSelf || removingMembers}
+                          onPress={() => {
+                            setSelectedMembersToRemove((prev) =>
+                              checked ? prev.filter((x) => x !== dev) : [...prev, dev],
+                            );
+                          }}
+                        >
+                          <Text style={{ fontSize: 14 }}>
+                            {isSelf ? '📱' : checked ? '☑️' : '☐'}
+                          </Text>
+                          <Text style={[styles.modeTitle, { flex: 1 }]} numberOfLines={1}>
+                            {dev}
+                          </Text>
+                          {isSelf ? (
+                            <Text style={styles.selfBadgeText}>Máy này</Text>
+                          ) : null}
+                        </TouchableOpacity>
+                        {!isSelf ? (
+                          <TouchableOpacity
+                            style={styles.memberRemoveMiniBtn}
+                            disabled={removingMembers}
+                            onPress={() => setConfirmRemoveMembers([dev])}
+                          >
+                            <Text style={styles.memberRemoveMiniText}>Gỡ</Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
+                    );
+                  })
+                )}
+
+                <TouchableOpacity
+                  style={[styles.secondaryBtn, { marginTop: 12, alignItems: 'center' }]}
+                  onPress={closeZonesModal}
+                >
+                  <Text style={styles.secondaryBtnText}>Đóng</Text>
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
             <View style={styles.modalHeaderRow}>
               <Text style={styles.modalTitle}>🌐 Mạng Lưới Vùng Đồng Bộ</Text>
               <TouchableOpacity
                 style={styles.modalCloseBtn}
-                onPress={() => setZonesModalVisible(false)}
+                onPress={closeZonesModal}
               >
                 <Text style={styles.modalCloseText}>✕</Text>
               </TouchableOpacity>
@@ -980,7 +1368,7 @@ export default function App() {
               </Text>
 
               <TouchableOpacity
-                style={[styles.secondaryBtn, { marginBottom: 12, alignItems: 'center' }]}
+                style={[styles.secondaryBtn, { marginBottom: 10, alignItems: 'center' }]}
                 onPress={async () => {
                   try {
                     const updated = await discoverAndroidZones();
@@ -994,7 +1382,73 @@ export default function App() {
                 <Text style={styles.secondaryBtnText}>🔍 Quét Danh Sách Vùng Từ Cloud</Text>
               </TouchableOpacity>
 
-              {(state.zones ?? []).map((z) => {
+              {/* Thanh tìm kiếm & lọc vùng */}
+              <View style={[styles.searchBox, { marginTop: 0, marginBottom: 8 }]}>
+                <TextInput
+                  style={styles.searchInput}
+                  value={zoneSearchQuery}
+                  onChangeText={setZoneSearchQuery}
+                  placeholder="🔍 Tìm vùng theo tên, ID, thư mục, máy..."
+                  placeholderTextColor="#64748b"
+                />
+                {zoneSearchQuery ? (
+                  <TouchableOpacity
+                    style={styles.searchClearBtn}
+                    onPress={() => setZoneSearchQuery('')}
+                  >
+                    <Text style={styles.searchClearText}>✕</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+
+              <View style={styles.zoneFilterRow}>
+                {(
+                  [
+                    { key: 'ALL', label: `Tất cả (${allZonesCount})` },
+                    { key: 'JOINED', label: `Đã tham gia (${joinedZonesCount})` },
+                    { key: 'AVAILABLE', label: `Chưa tham gia (${availableZonesCount})` },
+                  ] as const
+                ).map((item) => {
+                  const selected = zoneFilter === item.key;
+                  return (
+                    <TouchableOpacity
+                      key={item.key}
+                      style={[styles.zoneFilterChip, selected && styles.zoneFilterChipActive]}
+                      onPress={() => setZoneFilter(item.key)}
+                    >
+                      <Text
+                        style={[
+                          styles.zoneFilterChipText,
+                          selected && styles.zoneFilterChipTextActive,
+                        ]}
+                      >
+                        {item.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {filteredModalZones.length === 0 ? (
+                <View style={styles.zoneEmptyBox}>
+                  <Text style={styles.fileMeta}>
+                    Không tìm thấy vùng đồng bộ phù hợp.
+                  </Text>
+                  {(zoneSearchQuery || zoneFilter !== 'ALL') ? (
+                    <TouchableOpacity
+                      style={[styles.miniChipBtn, { marginTop: 8 }]}
+                      onPress={() => {
+                        setZoneSearchQuery('');
+                        setZoneFilter('ALL');
+                      }}
+                    >
+                      <Text style={styles.miniChipText}>Xóa bộ lọc</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {filteredModalZones.map((z) => {
                 const isActive = z.zoneId === state.activeZoneId && z.joined;
                 return (
                   <View
@@ -1009,12 +1463,34 @@ export default function App() {
                       {z.zoneName} ({z.zoneId}){' '}
                       {isActive ? '✨ Đang chọn' : z.joined ? '✅ Đã tham gia' : '⚪ Chưa tham gia'}
                     </Text>
-                    <Text style={styles.fileMeta}>
-                      Thành viên: {(z.memberDevices ?? []).join(', ') || 'Chưa có'}
-                    </Text>
+                    <View style={styles.memberSummaryRow}>
+                      <Text style={[styles.fileMeta, { flex: 1 }]} numberOfLines={1}>
+                        Thành viên ({z.memberDevices?.length || 0}):{' '}
+                        {z.memberDevices && z.memberDevices.length > 0
+                          ? z.memberDevices.length <= 3
+                            ? z.memberDevices.join(', ')
+                            : `${z.memberDevices.slice(0, 3).join(', ')} +${z.memberDevices.length - 3}`
+                          : 'Chưa có'}
+                      </Text>
+                      {(z.memberDevices?.length || 0) > 0 ? (
+                        <TouchableOpacity
+                          style={styles.miniChipBtn}
+                          onPress={() => {
+                            setManagingMembersZoneId(z.zoneId);
+                            setMemberSearchQuery('');
+                            setSelectedMembersToRemove([]);
+                            setConfirmRemoveMembers(null);
+                          }}
+                        >
+                          <Text style={styles.miniChipText}>
+                            👥 Quản lý ({z.memberDevices?.length || 0})
+                          </Text>
+                        </TouchableOpacity>
+                      ) : null}
+                    </View>
                     {z.joined && z.localFolderPath ? (
-                      <Text style={styles.fileMeta} numberOfLines={1}>
-                        📂 {decodeURIComponent(z.localFolderPath)}
+                      <Text style={styles.fileMeta} numberOfLines={2}>
+                        📂 {formatDisplayFolderPath(z.localFolderPath)}
                       </Text>
                     ) : null}
 
@@ -1028,7 +1504,7 @@ export default function App() {
                                 const updated = await activateAndroidZone(z.zoneId);
                                 setState(updated);
                                 await reloadLocalState();
-                                setZonesModalVisible(false);
+                                closeZonesModal();
                               }}
                             >
                               <Text style={styles.primaryBtnText}>Xem Vùng Này</Text>
@@ -1060,11 +1536,11 @@ export default function App() {
                               if (updated) {
                                 setState(updated);
                                 await reloadLocalState();
-                                setZonesModalVisible(false);
+                                closeZonesModal();
                                 joinedOk = true;
                               }
                             } catch (err) {
-                              setZonesModalVisible(false);
+                              closeZonesModal();
                               setStatusMessage(
                                 `❌ ${err instanceof Error ? err.message : 'Lỗi tham gia vùng'}`,
                               );
@@ -1108,11 +1584,11 @@ export default function App() {
                       setNewZoneName('');
                       setState(updated);
                       await reloadLocalState();
-                      setZonesModalVisible(false);
+                      closeZonesModal();
                       createdOk = true;
                     }
                   } catch (err) {
-                    setZonesModalVisible(false);
+                    closeZonesModal();
                     setStatusMessage(
                       `❌ ${err instanceof Error ? err.message : 'Lỗi tạo vùng mới'}`,
                     );
@@ -1129,17 +1605,28 @@ export default function App() {
 
               <TouchableOpacity
                 style={[styles.secondaryBtn, { marginTop: 14, alignItems: 'center' }]}
-                onPress={() => setZonesModalVisible(false)}
+                onPress={closeZonesModal}
               >
                 <Text style={styles.secondaryBtnText}>Đóng</Text>
               </TouchableOpacity>
+              </>
+            )}
           </ScrollView>
         </View>
       </Modal>
 
       {/* Switch Sync Folder Modal (2 Modes) */}
-      <Modal visible={switchModalVisible} transparent animationType="slide">
+      <Modal
+        visible={switchModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setSwitchModalVisible(false)}
+      >
         <View style={styles.modalBackdrop}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setSwitchModalVisible(false)}
+          />
           <View style={styles.modalCard}>
             <Text style={styles.modalTitle}>Đổi Thư Mục Đồng Bộ</Text>
             <Text style={styles.subtitle}>Chọn cách xử lý dữ liệu ở thư mục cũ:</Text>
@@ -1187,7 +1674,12 @@ export default function App() {
       </Modal>
 
       {/* Settings Modal (Google Auth & Telegram Bot) */}
-      <Modal visible={settingsModalVisible} transparent animationType="slide">
+      <Modal
+        visible={settingsModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setSettingsModalVisible(false)}
+      >
         <View style={styles.modalBackdrop}>
           <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalCard}>
             <View style={styles.modalHeaderRow}>
@@ -1332,8 +1824,21 @@ export default function App() {
       </Modal>
 
       {/* In-App File Viewer / Editor Modal */}
-      <Modal visible={previewFile !== null} transparent animationType="slide">
+      <Modal
+        visible={previewFile !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPreviewFile(null)}
+      >
         <View style={styles.modalBackdrop}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => {
+              if (previewFile?.kind !== 'TEXT') {
+                setPreviewFile(null);
+              }
+            }}
+          />
           <View style={[styles.modalCard, { maxHeight: '88%' }]}>
             <View style={styles.modalHeaderRow}>
               <Text style={[styles.modalTitle, { flex: 1, marginRight: 8 }]} numberOfLines={1}>
@@ -1399,8 +1904,23 @@ export default function App() {
       </Modal>
 
       {/* File Action Menu Modal (Open / Rename / Delete) */}
-      <Modal visible={actionFile !== null} transparent animationType="fade">
+      <Modal
+        visible={actionFile !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          setActionFile(null);
+          setConfirmDeleteFile(false);
+        }}
+      >
         <View style={styles.modalBackdrop}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => {
+              setActionFile(null);
+              setConfirmDeleteFile(false);
+            }}
+          />
           <View style={styles.modalCard}>
             <View style={styles.modalHeaderRow}>
               <Text style={[styles.modalTitle, { flex: 1, marginRight: 8 }]} numberOfLines={2}>
@@ -1492,7 +2012,12 @@ export default function App() {
       </Modal>
 
       {/* Create New File Modal */}
-      <Modal visible={createFileModalVisible} transparent animationType="slide">
+      <Modal
+        visible={createFileModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setCreateFileModalVisible(false)}
+      >
         <View style={styles.modalBackdrop}>
           <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalCard}>
             <View style={styles.modalHeaderRow}>
@@ -1543,8 +2068,17 @@ export default function App() {
       </Modal>
 
       {/* Messenger-Style Upload Media & File Picker Sheet */}
-      <Modal visible={uploadPickerVisible} transparent animationType="slide">
+      <Modal
+        visible={uploadPickerVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setUploadPickerVisible(false)}
+      >
         <View style={styles.sheetBackdrop}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setUploadPickerVisible(false)}
+          />
           <View style={styles.sheetCard}>
             <View style={styles.modalHeaderRow}>
               <Text style={styles.modalTitle}>📤 Chọn File Để Đồng Bộ</Text>
@@ -1960,6 +2494,57 @@ const styles = StyleSheet.create({
     backgroundColor: '#6366f1',
     borderRadius: 999,
   },
+  progressBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1,
+  },
+  progressBadgeWrap: {
+    backgroundColor: 'rgba(99,102,241,0.22)',
+    borderColor: 'rgba(99,102,241,0.45)',
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  progressBadgeText: {
+    color: '#c7d2fe',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  progressDivider: {
+    marginTop: 4,
+    paddingTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: '#1e293b',
+    gap: 4,
+  },
+  progressFileTitle: {
+    flex: 1,
+    color: '#cbd5e1',
+    fontSize: 11,
+    fontWeight: '500',
+  },
+  progressFilePercent: {
+    color: '#38bdf8',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  progressSubTrack: {
+    height: 6,
+    width: '100%',
+    borderRadius: 999,
+    backgroundColor: '#1e293b',
+    borderWidth: 1,
+    borderColor: '#334155',
+    overflow: 'hidden',
+  },
+  progressSubFill: {
+    height: '100%',
+    backgroundColor: '#38bdf8',
+    borderRadius: 999,
+  },
   emptyText: {
     color: '#64748b',
     fontSize: 13,
@@ -2016,14 +2601,17 @@ const styles = StyleSheet.create({
   },
   modalBackdrop: {
     flex: 1,
+    position: 'relative',
     backgroundColor: 'rgba(2,6,23,0.85)',
     justifyContent: 'center',
     padding: 16,
   },
   modalScroll: {
     maxHeight: '88%',
+    zIndex: 1,
   },
   modalCard: {
+    zIndex: 1,
     backgroundColor: '#0f172a',
     borderRadius: 22,
     padding: 20,
@@ -2185,10 +2773,12 @@ const styles = StyleSheet.create({
   },
   sheetBackdrop: {
     flex: 1,
+    position: 'relative',
     backgroundColor: 'rgba(2,6,23,0.78)',
     justifyContent: 'flex-end',
   },
   sheetCard: {
+    zIndex: 1,
     backgroundColor: '#0f172a',
     borderTopLeftRadius: 26,
     borderTopRightRadius: 26,
@@ -2237,5 +2827,102 @@ const styles = StyleSheet.create({
     color: '#94a3b8',
     fontSize: 11,
     marginTop: 2,
+  },
+  zoneFilterRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginBottom: 12,
+  },
+  zoneFilterChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: '#020617',
+    borderWidth: 1,
+    borderColor: '#1e293b',
+  },
+  zoneFilterChipActive: {
+    backgroundColor: 'rgba(99,102,241,0.2)',
+    borderColor: '#6366f1',
+  },
+  zoneFilterChipText: {
+    color: '#94a3b8',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  zoneFilterChipTextActive: {
+    color: '#e0e7ff',
+  },
+  zoneEmptyBox: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 14,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#1e293b',
+    backgroundColor: '#020617',
+    marginBottom: 12,
+  },
+  memberSummaryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginTop: 4,
+  },
+  confirmBox: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(244,63,94,0.4)',
+    backgroundColor: 'rgba(244,63,94,0.1)',
+    padding: 12,
+    marginBottom: 10,
+  },
+  confirmTitle: {
+    color: '#fecdd3',
+    fontSize: 12,
+    fontWeight: '700',
+    marginBottom: 4,
+  },
+  memberRowCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#1e293b',
+    backgroundColor: '#020617',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    marginBottom: 8,
+  },
+  memberRowSelected: {
+    borderColor: 'rgba(244,63,94,0.45)',
+    backgroundColor: 'rgba(244,63,94,0.08)',
+  },
+  selfBadgeText: {
+    color: '#a5b4fc',
+    fontSize: 10,
+    fontWeight: '700',
+    backgroundColor: 'rgba(99,102,241,0.2)',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  memberRemoveMiniBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    backgroundColor: 'rgba(244,63,94,0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(244,63,94,0.35)',
+  },
+  memberRemoveMiniText: {
+    color: '#fda4af',
+    fontSize: 11,
+    fontWeight: '700',
   },
 });

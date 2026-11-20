@@ -66,6 +66,13 @@ export const Platform = {
 };
 
 export const StyleSheet = {
+  absoluteFill: {
+    position: 'absolute' as const,
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
+  },
   create<T extends Record<string, Record<string, unknown>>>(styles: T): T {
     return styles;
   },
@@ -83,6 +90,12 @@ export const AppState = {
         document.removeEventListener('visibilitychange', listener);
       },
     };
+  },
+};
+
+export const BackHandler = {
+  addEventListener(_eventName: 'hardwareBackPress', _handler: () => boolean) {
+    return { remove() {} };
   },
 };
 
@@ -193,6 +206,31 @@ export const TouchableOpacity: React.FC<{
     {children}
   </button>
 );
+
+export const Pressable: React.FC<{
+  style?: AnyStyle | ((state: { pressed: boolean }) => AnyStyle);
+  disabled?: boolean;
+  onPress?: () => void;
+  children?: React.ReactNode;
+}> = ({ style, disabled, onPress, children }) => {
+  const resolvedStyle = typeof style === 'function' ? style({ pressed: false }) : style;
+  return (
+    <div
+      role="button"
+      tabIndex={-1}
+      onClick={() => {
+        if (!disabled && onPress) onPress();
+      }}
+      style={{
+        boxSizing: 'border-box',
+        cursor: disabled ? 'default' : 'pointer',
+        ...flattenStyle(resolvedStyle),
+      }}
+    >
+      {children}
+    </div>
+  );
+};
 
 export const TextInput: React.FC<{
   style?: AnyStyle;
@@ -343,8 +381,20 @@ export const Modal: React.FC<{
   visible?: boolean;
   transparent?: boolean;
   animationType?: string;
+  onRequestClose?: () => void;
   children?: React.ReactNode;
-}> = ({ visible, children }) => {
+}> = ({ visible, onRequestClose, children }) => {
+  React.useEffect(() => {
+    if (!visible || !onRequestClose) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onRequestClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [visible, onRequestClose]);
+
   if (!visible) return null;
   return (
     <div
