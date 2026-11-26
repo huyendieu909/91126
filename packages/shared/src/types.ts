@@ -89,6 +89,16 @@ export interface SyncZoneMetadata {
   createdBy: string;
   /** Danh sách tên các thiết bị đang tham gia (joined) vào Vùng đồng bộ này */
   memberDevices: string[];
+  /** Danh sách thiết bị đã đồng ý bỏ phiếu xóa vùng (cần >= 2/3 memberDevices) */
+  deleteVotes?: string[];
+}
+
+export interface ZoneDeleteQuorumInfo {
+  memberCount: number;
+  validVotes: string[];
+  voteCount: number;
+  requiredVotes: number;
+  reached: boolean;
 }
 
 export interface ZonesRegistryDocument {
@@ -112,6 +122,8 @@ export interface LocalZoneBinding {
   lastSyncedRevision: number;
   lastSyncedAt: string | null;
   memberDevices: string[];
+  /** Danh sách thiết bị đang đồng ý xóa vùng (từ zones-registry.json) */
+  deleteVotes?: string[];
 }
 
 export interface AppConfig {
@@ -251,6 +263,47 @@ export interface SyncProgressTrackerOptions {
   now?: () => number;
 }
 
+export type ZoneSafetyAlertKind = 'MISSING_LOCAL_FOLDER' | 'MASS_DELETE_GUARD';
+
+export type ZoneSafetyResolutionAction =
+  | 'RECREATE_AND_RESTORE'
+  | 'REBIND_FOLDER'
+  | 'LEAVE_ZONE'
+  | 'CONFIRM_REPLACE_DELETE'
+  | 'RESTORE_MISSING_KEEP_NEW';
+
+export interface MassDeleteGuardInput {
+  baselineHashes: Record<string, string>;
+  diff: ListFileDiffResult;
+  minBaselineForFullWipe?: number;
+  minBaselineForRatio?: number;
+  ratioThreshold?: number;
+}
+
+export interface MassDeleteGuardEvaluation {
+  triggered: boolean;
+  baselineCount: number;
+  missingCount: number;
+  addedCount: number;
+  missingPaths: string[];
+  addedPaths: string[];
+  ratio: number;
+}
+
+export interface ZoneSafetyAlert {
+  zoneId: string;
+  zoneName: string;
+  localFolderPath: string | null;
+  kind: ZoneSafetyAlertKind;
+  detectedAt: string;
+  message: string;
+  baselineCount: number;
+  missingCount: number;
+  addedCount: number;
+  sampleMissingPaths: string[];
+  sampleAddedPaths: string[];
+}
+
 export interface SyncStatusSnapshot {
   isSyncing: boolean;
   cloudReady: boolean;
@@ -259,4 +312,5 @@ export interface SyncStatusSnapshot {
   lastError: string | null;
   lastSummary: SyncRunSummary | null;
   progress: SyncProgress | null;
+  safetyAlerts?: ZoneSafetyAlert[];
 }

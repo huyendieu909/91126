@@ -4,6 +4,7 @@ import type {
   FileSyncStatus,
   ListFileDiffResult,
   ListFileDocument,
+  ZoneDeleteQuorumInfo,
   ZonesRegistryDocument,
 } from './types.js';
 
@@ -40,6 +41,9 @@ export function parseZonesRegistry(rawJson: string): ZonesRegistryDocument {
           createdAt: String(z.createdAt ?? new Date(0).toISOString()),
           createdBy: String(z.createdBy ?? 'unknown'),
           memberDevices: Array.isArray(z.memberDevices) ? z.memberDevices.map(String) : [],
+          deleteVotes: Array.isArray(z.deleteVotes)
+            ? Array.from(new Set(z.deleteVotes.map((v) => String(v).trim()).filter(Boolean)))
+            : [],
         }))
       : [];
     return {
@@ -49,6 +53,27 @@ export function parseZonesRegistry(rawJson: string): ZonesRegistryDocument {
   } catch {
     return { updatedAt: new Date(0).toISOString(), zones: [] };
   }
+}
+
+export function computeZoneDeleteQuorum(
+  memberDevices: string[],
+  deleteVotes?: string[],
+): ZoneDeleteQuorumInfo {
+  const members = Array.from(
+    new Set((memberDevices ?? []).map((d) => d.trim()).filter(Boolean)),
+  );
+  const memberSet = new Set(members);
+  const validVotes = Array.from(
+    new Set((deleteVotes ?? []).map((d) => d.trim()).filter((d) => memberSet.has(d))),
+  );
+  const requiredVotes = members.length === 0 ? 1 : Math.ceil((members.length * 2) / 3);
+  return {
+    memberCount: members.length,
+    validVotes,
+    voteCount: validVotes.length,
+    requiredVotes,
+    reached: members.length > 0 && validVotes.length >= requiredVotes,
+  };
 }
 
 export function serializeZonesRegistry(doc: ZonesRegistryDocument): string {
@@ -269,7 +294,25 @@ export function diffListFiles(
     // Case 1: Only exists on Remote
     if (!local && remote) {
       if (remote.status === 'ACTIVE') {
-        toDownload.push(remote);
+        if (baseHash) {
+          if (remote.sha256 === baseHash) {
+            // File từng tồn tại trong baselineHashes của máy này nhưng đã biến mất (kể cả khi list-file.md cục bộ bị xóa)
+            toMarkDeletedRemotely.push({
+              relativePath: relPath,
+              sha256: '-',
+              size: 0,
+              modifiedAt: new Date().toISOString(),
+              status: 'DELETED',
+              updatedBy: 'local',
+              driveFileId: '-',
+            });
+          } else {
+            // Bản trên Cloud đã được máy khác sửa mới hơn -> ưu tiên giữ dữ liệu bằng cách tải về
+            toDownload.push(remote);
+          }
+        } else {
+          toDownload.push(remote);
+        }
       }
       continue;
     }
