@@ -759,4 +759,190 @@ describe('Phase 4: Multi-Device SyncCoordinator (list-file.md + Cloud + Telegram
       await simNode.folderWatcher.stop();
     }
   });
+
+  it('supports zone rename and >= 2/3 member quorum zone deletion while preserving local files', async () => {
+    const noOpFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+    const nodeC = await createNode('Android-Phone', 'node-c-quorum', noOpFetch);
+    const zoneDirA = path.join(tmpRoot, 'zone-quorum-a');
+    const zoneDirB = path.join(tmpRoot, 'zone-quorum-b');
+    const zoneDirC = path.join(tmpRoot, 'zone-quorum-c');
+
+    try {
+      await fs.mkdir(zoneDirA, { recursive: true });
+      await fs.mkdir(zoneDirB, { recursive: true });
+      await fs.mkdir(zoneDirC, { recursive: true });
+
+      const created = await nodeA.coordinator.createZone({
+        zoneName: 'Du An Alpha',
+        localFolderPath: zoneDirA,
+      });
+      await fs.writeFile(path.join(zoneDirA, 'keep-me.txt'), 'Important local data', 'utf-8');
+      await nodeA.coordinator.syncZone(created.zoneId, 'UPLOAD_KEEP');
+
+      await nodeB.coordinator.joinZone({ zoneId: created.zoneId, localFolderPath: zoneDirB });
+      await nodeC.coordinator.joinZone({ zoneId: created.zoneId, localFolderPath: zoneDirC });
+
+      // 1. Rename zone propagates across devices
+      const renamed = await nodeA.coordinator.renameZone(created.zoneId, 'Du An Beta');
+      expect(renamed.zoneName).toBe('Du An Beta');
+      const zonesOnB = await nodeB.coordinator.discoverZones();
+      expect(zonesOnB.find((z) => z.zoneId === created.zoneId)?.zoneName).toBe('Du An Beta');
+
+      // 2. Blocking deletion on default-zone
+      await expect(nodeA.coordinator.voteDeleteZone('default-zone', true)).rejects.toThrow(
+        /Mặc Định/,
+      );
+
+      // 3. With 3 members, 1 vote (1/3) does not delete (needs ceil(3*2/3) = 2)
+      const v1 = await nodeA.coordinator.voteDeleteZone(created.zoneId, true);
+      expect(v1.deleted).toBe(false);
+      expect(v1.quorum.voteCount).toBe(1);
+      expect(v1.quorum.requiredVotes).toBe(2);
+
+      // Withdraw vote back to 0/2
+      const vWithdraw = await nodeA.coordinator.voteDeleteZone(created.zoneId, false);
+      expect(vWithdraw.deleted).toBe(false);
+      expect(vWithdraw.quorum.voteCount).toBe(0);
+
+      // Vote 1 (Linux-PC) + Vote 2 (Windows-PC) -> reaches 2/3 -> deletes zone!
+      await nodeA.coordinator.voteDeleteZone(created.zoneId, true);
+      const v2 = await nodeB.coordinator.voteDeleteZone(created.zoneId, true);
+      expect(v2.deleted).toBe(true);
+      expect(v2.quorum.reached).toBe(true);
+      expect(v2.zones.some((z) => z.zoneId === created.zoneId)).toBe(false);
+
+      // Cloud registry & list-file are cleaned up, while other nodes drop the deleted zone on discoverZones
+      const regAfter = await sharedCloud.readZonesRegistry();
+      expect(regAfter.zones.some((z) => z.zoneId === created.zoneId)).toBe(false);
+      expect(await sharedCloud.readRemoteListFile(created.zoneId)).toBeNull();
+
+      const zonesAfterOnC = await nodeC.coordinator.discoverZones();
+      expect(zonesAfterOnC.some((z) => z.zoneId === created.zoneId)).toBe(false);
+
+      // Critical safety guarantee: local user files remain untouched!
+      expect(await fs.readFile(path.join(zoneDirA, 'keep-me.txt'), 'utf-8')).toBe(
+        'Important local data',
+      );
+      expect(await fs.readFile(path.join(zoneDirB, 'keep-me.txt'), 'utf-8')).toBe(
+        'Important local data',
+      );
+    } finally {
+      nodeC.telegramService.stop();
+      nodeC.coordinator.dispose();
+      await nodeC.folderWatcher.stop();
+    }
+  });
+
+  it('pauses zone with MISSING_LOCAL_FOLDER when root sync directory is deleted and restores cleanly via RECREATE_AND_RESTORE', async () => {
+    await fs.writeFile(path.join(nodeA.syncDir, 'doc1.txt'), 'Alpha', 'utf-8');
+    await fs.writeFile(path.join(nodeA.syncDir, 'doc2.txt'), 'Beta', 'utf-8');
+    await fs.writeFile(path.join(nodeA.syncDir, 'doc3.txt'), 'Gamma', 'utf-8');
+
+    await nodeA.coordinator.syncNow('INIT_A');
+    await nodeB.coordinator.syncNow('INIT_B');
+
+    // Delete the entire root sync directory on Node A
+    await fs.rm(nodeA.syncDir, { recursive: true, force: true });
+
+    await nodeA.coordinator.syncNow('TEST_MISSING_FOLDER');
+
+    // Guard must NOT silently recreate the deleted root directory, and must NOT delete Node B files
+    expect(await nodeA.fileIndexer.directoryExists(nodeA.syncDir)).toBe(false);
+    const alerts = nodeA.coordinator.getSafetyAlerts();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      zoneId: 'default-zone',
+      kind: 'MISSING_LOCAL_FOLDER',
+      baselineCount: 3,
+    });
+    expect(await fs.readFile(path.join(nodeB.syncDir, 'doc1.txt'), 'utf-8')).toBe('Alpha');
+    expect(await fs.readFile(path.join(nodeB.syncDir, 'doc2.txt'), 'utf-8')).toBe('Beta');
+    expect(await fs.readFile(path.join(nodeB.syncDir, 'doc3.txt'), 'utf-8')).toBe('Gamma');
+
+    // Resolve via RECREATE_AND_RESTORE (+ relay cycle with Node B since drive blobs auto-purged)
+    await nodeA.coordinator.resolveSafetyAlert('default-zone', 'RECREATE_AND_RESTORE');
+    await nodeB.coordinator.syncNow('B_REUPLOAD');
+    await nodeA.coordinator.syncNow('A_DOWNLOAD_RESTORED');
+
+    expect(nodeA.coordinator.getSafetyAlerts()).toEqual([]);
+    expect(await fs.readFile(path.join(nodeA.syncDir, 'doc1.txt'), 'utf-8')).toBe('Alpha');
+    expect(await fs.readFile(path.join(nodeA.syncDir, 'doc2.txt'), 'utf-8')).toBe('Beta');
+    expect(await fs.readFile(path.join(nodeA.syncDir, 'doc3.txt'), 'utf-8')).toBe('Gamma');
+  });
+
+  it('triggers MASS_DELETE_GUARD when wiping all files (including list-file.md) + copying new files, supporting both RESTORE_MISSING_KEEP_NEW and CONFIRM_REPLACE_DELETE', async () => {
+    for (const i of [1, 2, 3, 4]) {
+      await fs.writeFile(path.join(nodeA.syncDir, `old-${i}.txt`), `Old ${i}`, 'utf-8');
+    }
+    await nodeA.coordinator.syncNow('INIT_A');
+    await nodeB.coordinator.syncNow('INIT_B');
+
+    // Wipe EVERY entry inside Node A's syncDir (including list-file.md) and copy 2 new files in
+    for (const entry of await fs.readdir(nodeA.syncDir)) {
+      await fs.rm(path.join(nodeA.syncDir, entry), { recursive: true, force: true });
+    }
+    await fs.writeFile(path.join(nodeA.syncDir, 'new-1.txt'), 'New 1', 'utf-8');
+    await fs.writeFile(path.join(nodeA.syncDir, 'new-2.txt'), 'New 2', 'utf-8');
+
+    await nodeA.coordinator.syncNow('TEST_WIPE_AND_COPY');
+
+    const alerts = nodeA.coordinator.getSafetyAlerts();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      zoneId: 'default-zone',
+      kind: 'MASS_DELETE_GUARD',
+      baselineCount: 4,
+      missingCount: 4,
+      addedCount: 2,
+    });
+
+    // Node B must still retain all 4 old files untouched
+    for (const i of [1, 2, 3, 4]) {
+      expect(await fs.readFile(path.join(nodeB.syncDir, `old-${i}.txt`), 'utf-8')).toBe(
+        `Old ${i}`,
+      );
+    }
+
+    // Branch A: Restore missing old files while keeping newly copied files
+    await nodeA.coordinator.resolveSafetyAlert('default-zone', 'RESTORE_MISSING_KEEP_NEW');
+    await nodeB.coordinator.syncNow('B_RELAY');
+    await nodeA.coordinator.syncNow('A_RESTORE');
+
+    expect(nodeA.coordinator.getSafetyAlerts()).toEqual([]);
+    for (const dir of [nodeA.syncDir, nodeB.syncDir]) {
+      for (const i of [1, 2, 3, 4]) {
+        expect(await fs.readFile(path.join(dir, `old-${i}.txt`), 'utf-8')).toBe(`Old ${i}`);
+      }
+      expect(await fs.readFile(path.join(dir, 'new-1.txt'), 'utf-8')).toBe('New 1');
+      expect(await fs.readFile(path.join(dir, 'new-2.txt'), 'utf-8')).toBe('New 2');
+    }
+
+    // Branch B: Wipe all 6 files (including list-file.md) + copy 1 new file -> Confirm Replace Delete
+    for (const entry of await fs.readdir(nodeA.syncDir)) {
+      await fs.rm(path.join(nodeA.syncDir, entry), { recursive: true, force: true });
+    }
+    await fs.writeFile(path.join(nodeA.syncDir, 'only-new.txt'), 'Fresh Set', 'utf-8');
+
+    await nodeA.coordinator.syncNow('TEST_WIPE_REPLACE');
+    const alerts2 = nodeA.coordinator.getSafetyAlerts();
+    expect(alerts2).toHaveLength(1);
+    expect(alerts2[0]).toMatchObject({
+      kind: 'MASS_DELETE_GUARD',
+      baselineCount: 6,
+      missingCount: 6,
+      addedCount: 1,
+    });
+
+    await nodeA.coordinator.resolveSafetyAlert('default-zone', 'CONFIRM_REPLACE_DELETE');
+    await nodeB.coordinator.syncNow('B_APPLY_REPLACE');
+
+    expect(nodeA.coordinator.getSafetyAlerts()).toEqual([]);
+    for (const i of [1, 2, 3, 4]) {
+      await expect(fs.stat(path.join(nodeB.syncDir, `old-${i}.txt`))).rejects.toThrow();
+    }
+    await expect(fs.stat(path.join(nodeB.syncDir, 'new-1.txt'))).rejects.toThrow();
+    await expect(fs.stat(path.join(nodeB.syncDir, 'new-2.txt'))).rejects.toThrow();
+    expect(await fs.readFile(path.join(nodeB.syncDir, 'only-new.txt'), 'utf-8')).toBe('Fresh Set');
+  });
 });

@@ -12,6 +12,11 @@ export interface IndexUpdatedEvent {
   document: ListFileDocument;
 }
 
+export interface FolderMissingEvent {
+  folderPath: string;
+  zoneId?: string;
+}
+
 export interface FolderWatcherOptions {
   debounceMs?: number;
   lockHoldMs?: number;
@@ -28,6 +33,7 @@ export class FolderWatcher extends EventEmitter {
     string,
     { zoneId: string; watcher: FSWatcher; timer: NodeJS.Timeout | null }
   >();
+  private readonly reportedMissingFolders = new Set<string>();
   private switchQueue: Promise<ListFileDocument> = Promise.resolve({
     lastUpdatedAt: new Date(0).toISOString(),
     updatedByDevice: 'None',
@@ -110,6 +116,25 @@ export class FolderWatcher extends EventEmitter {
 
     // Start new extra watchers for joined zones
     for (const [resPath, zoneId] of desiredExtra.entries()) {
+      const exists = await this.fileIndexer.directoryExists(resPath);
+      if (!exists) {
+        const stale = this.extraZoneWatchers.get(resPath);
+        if (stale) {
+          if (stale.timer) clearTimeout(stale.timer);
+          this.extraZoneWatchers.delete(resPath);
+          await stale.watcher.close().catch(() => undefined);
+        }
+        if (!this.reportedMissingFolders.has(resPath)) {
+          this.reportedMissingFolders.add(resPath);
+          this.emit('folderMissing', {
+            folderPath: resPath,
+            zoneId,
+          } satisfies FolderMissingEvent);
+        }
+        continue;
+      }
+      this.reportedMissingFolders.delete(resPath);
+
       if (this.extraZoneWatchers.has(resPath)) {
         this.extraZoneWatchers.get(resPath)!.zoneId = zoneId;
         continue;
@@ -133,25 +158,56 @@ export class FolderWatcher extends EventEmitter {
       this.extraZoneWatchers.set(resPath, holder);
 
       const onExtraFsEvent = (affectedPath: string) => {
-        const rel = path.relative(resPath, affectedPath).replace(/\\/g, '/');
-        if (this.fileIndexer.shouldIgnoreRelativePath(rel)) return;
-        if (this.isPathLocked(rel)) return;
+        const isRoot = path.resolve(affectedPath) === resPath;
+        if (!isRoot) {
+          const rel = path.relative(resPath, affectedPath).replace(/\\/g, '/');
+          if (this.fileIndexer.shouldIgnoreRelativePath(rel)) return;
+          if (this.isPathLocked(rel)) return;
+        }
 
         if (holder.timer) clearTimeout(holder.timer);
         holder.timer = setTimeout(() => {
           holder.timer = null;
           void (async () => {
+            if (!(await this.fileIndexer.directoryExists(resPath))) {
+              if (holder.timer) clearTimeout(holder.timer);
+              this.extraZoneWatchers.delete(resPath);
+              await holder.watcher.close().catch(() => undefined);
+              if (!this.reportedMissingFolders.has(resPath)) {
+                this.reportedMissingFolders.add(resPath);
+                this.emit('folderMissing', {
+                  folderPath: resPath,
+                  zoneId: holder.zoneId,
+                } satisfies FolderMissingEvent);
+              }
+              return;
+            }
             const latestCfg = await this.configService.loadConfig();
-            const { doc, changed } = await this.fileIndexer.scanAndSyncLocalListFile(
-              resPath,
-              latestCfg.deviceName,
-            );
-            if (changed) {
-              this.emit('indexUpdated', {
-                folderPath: resPath,
-                zoneId: holder.zoneId,
-                document: doc,
-              } satisfies IndexUpdatedEvent);
+            try {
+              const { doc, changed } = await this.fileIndexer.scanAndSyncLocalListFile(
+                resPath,
+                latestCfg.deviceName,
+                { createIfMissing: false },
+              );
+              if (changed) {
+                this.emit('indexUpdated', {
+                  folderPath: resPath,
+                  zoneId: holder.zoneId,
+                  document: doc,
+                } satisfies IndexUpdatedEvent);
+              }
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code === 'MISSING_LOCAL_FOLDER') {
+                this.extraZoneWatchers.delete(resPath);
+                await holder.watcher.close().catch(() => undefined);
+                if (!this.reportedMissingFolders.has(resPath)) {
+                  this.reportedMissingFolders.add(resPath);
+                  this.emit('folderMissing', {
+                    folderPath: resPath,
+                    zoneId: holder.zoneId,
+                  } satisfies FolderMissingEvent);
+                }
+              }
             }
           })();
         }, this.debounceMs);
@@ -160,11 +216,35 @@ export class FolderWatcher extends EventEmitter {
       watcher.on('add', onExtraFsEvent);
       watcher.on('change', onExtraFsEvent);
       watcher.on('unlink', onExtraFsEvent);
+      watcher.on('unlinkDir', onExtraFsEvent);
 
       await new Promise<void>((resolve) => {
         watcher.once('ready', () => resolve());
       });
     }
+  }
+
+  public async reattachZoneWatcher(zoneId: string, folderPath: string): Promise<void> {
+    const resolved = path.resolve(folderPath);
+    this.reportedMissingFolders.delete(resolved);
+
+    const existingExtra = this.extraZoneWatchers.get(resolved);
+    if (existingExtra) {
+      if (existingExtra.timer) clearTimeout(existingExtra.timer);
+      this.extraZoneWatchers.delete(resolved);
+      await existingExtra.watcher.close().catch(() => undefined);
+    }
+
+    const cfg = await this.configService.loadConfig();
+    const activeZoneId = cfg.activeZoneId || 'default-zone';
+    const isActiveFolder =
+      (this.currentWatchedFolder && path.resolve(this.currentWatchedFolder) === resolved) ||
+      activeZoneId === zoneId;
+
+    if (isActiveFolder) {
+      await this.switchWatchedFolder(resolved);
+    }
+    await this.syncWatchedZones();
   }
 
   public switchWatchedFolder(newFolderPath: string): Promise<ListFileDocument> {
@@ -181,6 +261,10 @@ export class FolderWatcher extends EventEmitter {
 
     this.currentWatchedFolder = resolved;
     const doc = await this.triggerScanNow();
+    if (!(await this.fileIndexer.directoryExists(resolved))) {
+      return doc;
+    }
+    this.reportedMissingFolders.delete(resolved);
 
     const watcher = chokidar.watch(resolved, {
       ignoreInitial: true,
@@ -196,9 +280,12 @@ export class FolderWatcher extends EventEmitter {
 
     const handleFsEvent = (affectedPath: string) => {
       if (!this.currentWatchedFolder) return;
-      const rel = path.relative(this.currentWatchedFolder, affectedPath).replace(/\\/g, '/');
-      if (this.fileIndexer.shouldIgnoreRelativePath(rel)) return;
-      if (this.isPathLocked(rel)) return;
+      const isRoot = path.resolve(affectedPath) === path.resolve(this.currentWatchedFolder);
+      if (!isRoot) {
+        const rel = path.relative(this.currentWatchedFolder, affectedPath).replace(/\\/g, '/');
+        if (this.fileIndexer.shouldIgnoreRelativePath(rel)) return;
+        if (this.isPathLocked(rel)) return;
+      }
 
       this.scheduleDebouncedScan();
     };
@@ -206,6 +293,7 @@ export class FolderWatcher extends EventEmitter {
     watcher.on('add', handleFsEvent);
     watcher.on('change', handleFsEvent);
     watcher.on('unlink', handleFsEvent);
+    watcher.on('unlinkDir', handleFsEvent);
 
     await new Promise<void>((resolve) => {
       watcher.once('ready', () => resolve());
@@ -263,9 +351,26 @@ export class FolderWatcher extends EventEmitter {
     try {
       const cfg = await this.configService.loadConfig();
       const folderPath = this.currentWatchedFolder;
+      const exists = await this.fileIndexer.directoryExists(folderPath);
+      if (!exists) {
+        await this.closeCurrentWatcher();
+        if (!this.reportedMissingFolders.has(folderPath)) {
+          this.reportedMissingFolders.add(folderPath);
+          this.emit('folderMissing', { folderPath } satisfies FolderMissingEvent);
+        }
+        return {
+          lastUpdatedAt: new Date(0).toISOString(),
+          updatedByDevice: cfg.deviceName,
+          revision: 0,
+          entries: [],
+        };
+      }
+      this.reportedMissingFolders.delete(folderPath);
+
       const { doc, changed } = await this.fileIndexer.scanAndSyncLocalListFile(
         folderPath,
         cfg.deviceName,
+        { createIfMissing: false },
       );
 
       if (changed) {
@@ -276,6 +381,23 @@ export class FolderWatcher extends EventEmitter {
       }
 
       return doc;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'MISSING_LOCAL_FOLDER') {
+        const cfg = await this.configService.loadConfig();
+        const folderPath = this.currentWatchedFolder;
+        await this.closeCurrentWatcher();
+        if (folderPath && !this.reportedMissingFolders.has(folderPath)) {
+          this.reportedMissingFolders.add(folderPath);
+          this.emit('folderMissing', { folderPath } satisfies FolderMissingEvent);
+        }
+        return {
+          lastUpdatedAt: new Date(0).toISOString(),
+          updatedByDevice: cfg.deviceName,
+          revision: 0,
+          entries: [],
+        };
+      }
+      throw err;
     } finally {
       this.isScanning = false;
       if (this.pendingRescan) {

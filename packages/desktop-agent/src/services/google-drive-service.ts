@@ -298,6 +298,30 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     return created.id;
   }
 
+  public async deleteZoneData(zoneId: string, driveFolderId?: string | null): Promise<void> {
+    if (!zoneId || zoneId === DEFAULT_ZONE_ID) {
+      return;
+    }
+    const rootFolderId = await this.ensureWorkspaceFolder();
+    let targetFolderId = driveFolderId && driveFolderId !== rootFolderId ? driveFolderId : null;
+    if (!targetFolderId) {
+      const token = await this.oauthService.getValidAccessToken();
+      const folderDisplayName = `Zone_${zoneId}`;
+      const query = `name = '${folderDisplayName}' and '${rootFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
+      const searchUrl = `${DRIVE_FILES_API}?q=${encodeURIComponent(query)}&fields=files(id,name)&spaces=drive`;
+      const searchRes = await fetch(searchUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (searchRes.ok) {
+        const searchData = (await searchRes.json()) as { files?: Array<{ id: string }> };
+        targetFolderId = searchData.files?.[0]?.id ?? null;
+      }
+    }
+    if (targetFolderId && targetFolderId !== rootFolderId) {
+      await this.deleteRemoteFile(targetFolderId);
+    }
+  }
+
   public async readZonesRegistry(): Promise<ZonesRegistryDocument> {
     const token = await this.oauthService.getValidAccessToken();
     const rootFolderId = await this.ensureWorkspaceFolder();

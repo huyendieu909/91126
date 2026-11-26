@@ -6,6 +6,10 @@ import {
   Laptop,
   CheckCircle2,
   AlertCircle,
+  ShieldAlert,
+  RotateCcw,
+  LogOut,
+  Trash2,
 } from 'lucide-react';
 import {
   formatSyncBytes,
@@ -16,6 +20,8 @@ import {
   type SyncLogEntry,
   type SyncProgress,
   type SyncStatusSnapshot,
+  type ZoneSafetyAlert,
+  type ZoneSafetyResolutionAction,
 } from '@foldersync/shared';
 import { api, subscribeAgentEvents } from './services/api';
 import { OnboardingView } from './components/OnboardingView';
@@ -36,6 +42,8 @@ export const App: React.FC = () => {
   const [folderModalOpen, setFolderModalOpen] = useState(false);
   const [triggeringSync, setTriggeringSync] = useState(false);
   const [viewedZoneId, setViewedZoneId] = useState<string | null>(null);
+  const [resolvingAlertZoneId, setResolvingAlertZoneId] = useState<string | null>(null);
+  const [rebindAlertZoneId, setRebindAlertZoneId] = useState<string | null>(null);
   const lastActiveZoneRef = React.useRef<string | null>(null);
 
   const refreshAll = useCallback(async (overrideZoneId?: string | null) => {
@@ -83,6 +91,9 @@ export const App: React.FC = () => {
         setLogs((prev) => [entry, ...prev.slice(0, 149)]);
       } else if (msg.type === 'syncProgress') {
         setSyncProgress((msg.payload as SyncProgress | null) ?? null);
+      } else if (msg.type === 'safetyAlertChanged') {
+        const nextAlerts = (msg.payload as ZoneSafetyAlert[] | undefined) ?? [];
+        setSyncStatus((prev) => (prev ? { ...prev, safetyAlerts: nextAlerts } : prev));
       } else if (msg.type === 'syncStarted') {
         setSyncStatus((prev) => (prev ? { ...prev, isSyncing: true } : prev));
       } else if (msg.type === 'syncCompleted' || msg.type === 'syncError') {
@@ -116,6 +127,44 @@ export const App: React.FC = () => {
       await refreshAll();
     } finally {
       setTriggeringSync(false);
+    }
+  };
+
+  const handleResolveSafetyAlert = async (
+    alert: ZoneSafetyAlert,
+    action: ZoneSafetyResolutionAction,
+    extra?: { newFolderPath?: string; existingDataStrategy?: ExistingDataStrategy },
+  ) => {
+    if (action === 'CONFIRM_REPLACE_DELETE') {
+      const ok = window.confirm(
+        `Xác nhận đồng bộ XÓA ${alert.missingCount}/${alert.baselineCount} file cũ trên Google Drive và TẤT CẢ các thiết bị khác trong vùng "${alert.zoneName}"?\n` +
+          (alert.addedCount > 0
+            ? `Đồng thời đẩy ${alert.addedCount} file mới lên thay thế.`
+            : '(Hành động này sẽ xóa các file cũ khỏi mọi máy khác theo đúng trạng thái hiện tại trên máy này).'),
+      );
+      if (!ok) return;
+    } else if (action === 'LEAVE_ZONE') {
+      const ok = window.confirm(
+        `Bạn có chắc muốn rời khỏi vùng "${alert.zoneName}"? Máy sẽ ngừng đồng bộ vùng này.`,
+      );
+      if (!ok) return;
+    }
+
+    setResolvingAlertZoneId(alert.zoneId);
+    try {
+      const res = await api.resolveZoneSafety({
+        zoneId: alert.zoneId,
+        action,
+        newFolderPath: extra?.newFolderPath,
+        existingDataStrategy: extra?.existingDataStrategy,
+      });
+      setConfig(res.config);
+      setSyncStatus(res.status);
+      await refreshAll();
+    } catch (err) {
+      window.alert(err instanceof Error ? err.message : 'Không thể xử lý cảnh báo an toàn.');
+    } finally {
+      setResolvingAlertZoneId(null);
     }
   };
 
@@ -312,8 +361,129 @@ export const App: React.FC = () => {
             );
           })()}
 
+        {/* Safety Guard Alerts Banner */}
+        {(syncStatus?.safetyAlerts?.length ?? 0) > 0 && (
+          <div className="space-y-3">
+            {syncStatus!.safetyAlerts!.map((alert) => {
+              const busy = resolvingAlertZoneId === alert.zoneId;
+              const isMissing = alert.kind === 'MISSING_LOCAL_FOLDER';
+              return (
+                <div
+                  key={alert.zoneId}
+                  className="rounded-2xl border border-amber-500/45 bg-amber-950/25 backdrop-blur-md p-5 space-y-3 shadow-lg shadow-amber-950/20"
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="p-2.5 rounded-xl bg-amber-500/15 text-amber-300 shrink-0">
+                      <ShieldAlert className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-bold text-amber-200">
+                          {isMissing
+                            ? `⚠️ Mất thư mục đồng bộ — Vùng "${alert.zoneName}" đã tạm dừng`
+                            : `🛡️ Chặn xóa hàng loạt — Vùng "${alert.zoneName}" đã tạm dừng`}
+                        </h3>
+                        <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          {alert.zoneId}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-200 leading-relaxed">{alert.message}</p>
+                      {alert.localFolderPath && (
+                        <p className="text-[11px] font-mono text-slate-400 break-all">
+                          📂 {alert.localFolderPath}
+                        </p>
+                      )}
+                      {alert.sampleMissingPaths.length > 0 && (
+                        <p className="text-[11px] text-amber-300/90">
+                          File cũ vừa biến mất ({alert.missingCount}):{' '}
+                          <span className="font-mono">
+                            {alert.sampleMissingPaths.slice(0, 4).join(', ')}
+                            {alert.missingCount > 4 ? ` (+${alert.missingCount - 4} khác)` : ''}
+                          </span>
+                        </p>
+                      )}
+                      {alert.sampleAddedPaths.length > 0 && (
+                        <p className="text-[11px] text-emerald-300/90">
+                          File mới vừa thêm ({alert.addedCount}):{' '}
+                          <span className="font-mono">
+                            {alert.sampleAddedPaths.slice(0, 4).join(', ')}
+                            {alert.addedCount > 4 ? ` (+${alert.addedCount - 4} khác)` : ''}
+                          </span>
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    {isMissing ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleResolveSafetyAlert(alert, 'RECREATE_AND_RESTORE')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white transition"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          {busy ? 'Đang xử lý...' : 'Tạo lại & Khôi phục'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setRebindAlertZoneId(alert.zoneId)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-semibold text-slate-100 border border-slate-700 transition"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          Chọn lại thư mục
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleResolveSafetyAlert(alert, 'LEAVE_ZONE')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600/20 hover:bg-rose-600/35 disabled:opacity-50 text-xs font-semibold text-rose-200 border border-rose-500/35 transition"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          Rời vùng
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void handleResolveSafetyAlert(alert, 'RESTORE_MISSING_KEEP_NEW')
+                          }
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white transition"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          {busy ? 'Đang xử lý...' : 'Khôi phục file cũ & Giữ file mới'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void handleResolveSafetyAlert(alert, 'CONFIRM_REPLACE_DELETE')
+                          }
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-semibold text-white transition"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Xác nhận thay thế / Đồng bộ xóa
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         {/* Multi-Zone Sync Network Panel */}
-        <SyncZonesPanel config={config} onZonesUpdated={refreshAll} />
+        <SyncZonesPanel
+          config={config}
+          safetyAlerts={syncStatus?.safetyAlerts}
+          onZonesUpdated={refreshAll}
+        />
 
         {/* Current Sync Folder Card */}
         <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 backdrop-blur-md p-6 flex flex-wrap items-center justify-between gap-4">
@@ -391,6 +561,36 @@ export const App: React.FC = () => {
           const res = await api.switchFolder(newPath, mode, strategy);
           setConfig(res.config);
           await refreshAll();
+        }}
+      />
+
+      <FolderBrowserModal
+        isOpen={Boolean(rebindAlertZoneId)}
+        isSwitchingExisting={false}
+        currentSyncPath={null}
+        onClose={() => setRebindAlertZoneId(null)}
+        onConfirm={async (
+          newPath: string,
+          _mode: SwitchFolderMode,
+          strategy: ExistingDataStrategy,
+        ) => {
+          if (!rebindAlertZoneId) return;
+          const targetAlert = syncStatus?.safetyAlerts?.find((a) => a.zoneId === rebindAlertZoneId);
+          setRebindAlertZoneId(null);
+          if (targetAlert) {
+            await handleResolveSafetyAlert(targetAlert, 'REBIND_FOLDER', {
+              newFolderPath: newPath,
+              existingDataStrategy: strategy,
+            });
+          } else {
+            await api.resolveZoneSafety({
+              zoneId: rebindAlertZoneId,
+              action: 'REBIND_FOLDER',
+              newFolderPath: newPath,
+              existingDataStrategy: strategy,
+            });
+            await refreshAll();
+          }
         }}
       />
     </div>

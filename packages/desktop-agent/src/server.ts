@@ -7,6 +7,7 @@ import {
   serializeListFile,
   type ExistingDataStrategy,
   type SwitchFolderMode,
+  type ZoneSafetyResolutionAction,
 } from '@foldersync/shared';
 import { ConfigService } from './services/config-service.js';
 import { FolderService } from './services/folder-service.js';
@@ -149,6 +150,7 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         if (!targetFolderPath) {
           sendJson(res, 200, {
             configured: false,
+            folderMissing: false,
             document: null,
             markdown: '',
             zoneId: requestedZoneId || activeZoneId,
@@ -156,9 +158,22 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
           });
           return;
         }
+        const dirExists = await indexer.directoryExists(targetFolderPath);
+        if (!dirExists) {
+          sendJson(res, 200, {
+            configured: true,
+            folderMissing: true,
+            document: null,
+            markdown: '',
+            zoneId: targetZone?.zoneId ?? activeZoneId,
+            zoneName: targetZone?.zoneName ?? null,
+          });
+          return;
+        }
         const doc = await indexer.readLocalListFile(targetFolderPath);
         sendJson(res, 200, {
           configured: true,
+          folderMissing: false,
           document: doc,
           markdown: serializeListFile(doc),
           zoneId: targetZone?.zoneId ?? activeZoneId,
@@ -180,10 +195,21 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
           sendJson(res, 400, { error: 'Chưa chọn thư mục đồng bộ.' });
           return;
         }
+        if (!(await indexer.directoryExists(targetFolderPath))) {
+          sendJson(res, 400, {
+            error:
+              'Thư mục đồng bộ không còn tồn tại trên máy. Vui lòng dùng bảng cảnh báo an toàn để khôi phục hoặc chọn lại thư mục.',
+          });
+          return;
+        }
         const doc =
           ctx.folderWatcher && targetFolderPath === cfg.syncFolderPath
             ? await ctx.folderWatcher.triggerScanNow()
-            : (await indexer.scanAndSyncLocalListFile(targetFolderPath, cfg.deviceName)).doc;
+            : (
+                await indexer.scanAndSyncLocalListFile(targetFolderPath, cfg.deviceName, {
+                  createIfMissing: false,
+                })
+              ).doc;
 
         sendJson(res, 200, {
           document: doc,
@@ -361,6 +387,43 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
+      // POST /api/zones/rename
+      if (req.method === 'POST' && pathname === '/api/zones/rename') {
+        if (!ctx.syncCoordinator) {
+          sendJson(res, 400, { error: 'SyncCoordinator chưa được khởi tạo.' });
+          return;
+        }
+        const body = await readJsonBody<{ zoneId: string; zoneName: string }>(req);
+        if (!body.zoneId || !body.zoneName?.trim()) {
+          sendJson(res, 400, { error: 'Thiếu zoneId hoặc tên vùng mới.' });
+          return;
+        }
+        const zone = await ctx.syncCoordinator.renameZone(body.zoneId, body.zoneName);
+        const config = await ctx.configService.getPublicConfig();
+        sendJson(res, 200, { zone, config });
+        return;
+      }
+
+      // POST /api/zones/vote-delete
+      if (req.method === 'POST' && pathname === '/api/zones/vote-delete') {
+        if (!ctx.syncCoordinator) {
+          sendJson(res, 400, { error: 'SyncCoordinator chưa được khởi tạo.' });
+          return;
+        }
+        const body = await readJsonBody<{ zoneId: string; approve?: boolean }>(req);
+        if (!body.zoneId) {
+          sendJson(res, 400, { error: 'Thiếu zoneId.' });
+          return;
+        }
+        const result = await ctx.syncCoordinator.voteDeleteZone(
+          body.zoneId,
+          body.approve !== false,
+        );
+        const config = await ctx.configService.getPublicConfig();
+        sendJson(res, 200, { ...result, config });
+        return;
+      }
+
       // POST /api/zones/activate
       if (req.method === 'POST' && pathname === '/api/zones/activate') {
         if (!ctx.syncCoordinator) {
@@ -385,6 +448,32 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         const status = await ctx.syncCoordinator.getStatus();
         const config = await ctx.configService.getPublicConfig();
         sendJson(res, 200, { summary, status, config });
+        return;
+      }
+
+      // POST /api/zones/resolve-safety
+      if (req.method === 'POST' && pathname === '/api/zones/resolve-safety') {
+        if (!ctx.syncCoordinator) {
+          sendJson(res, 400, { error: 'SyncCoordinator chưa được khởi tạo.' });
+          return;
+        }
+        const body = await readJsonBody<{
+          zoneId: string;
+          action: ZoneSafetyResolutionAction;
+          newFolderPath?: string;
+          existingDataStrategy?: ExistingDataStrategy;
+        }>(req);
+        if (!body.zoneId || !body.action) {
+          sendJson(res, 400, { error: 'Thiếu zoneId hoặc action xử lý an toàn.' });
+          return;
+        }
+        const result = await ctx.syncCoordinator.resolveSafetyAlert(body.zoneId, body.action, {
+          newFolderPath: body.newFolderPath,
+          existingDataStrategy: body.existingDataStrategy,
+        });
+        const status = await ctx.syncCoordinator.getStatus();
+        const config = await ctx.configService.getPublicConfig();
+        sendJson(res, 200, { ...result, status, config });
         return;
       }
 
@@ -525,6 +614,7 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
     ctx.syncCoordinator.on('syncCompleted', (evt) => broadcast('syncCompleted', evt));
     ctx.syncCoordinator.on('syncError', (evt) => broadcast('syncError', evt));
     ctx.syncCoordinator.on('syncProgress', (evt) => broadcast('syncProgress', evt));
+    ctx.syncCoordinator.on('safetyAlertChanged', (evt) => broadcast('safetyAlertChanged', evt));
     ctx.syncCoordinator.on('logAdded', (evt) => broadcast('logAdded', evt));
   }
 

@@ -12,6 +12,8 @@ import type {
   SyncStatusSnapshot,
   TelegramChatCandidate,
   TelegramPairingSession,
+  ZoneSafetyAlert,
+  ZoneSafetyResolutionAction,
 } from '@foldersync/shared';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -232,6 +234,7 @@ export const api = {
     removedDevices: string[];
     purgedRelayCount: number;
     purgedTombstoneCount: number;
+    zoneDeleted?: boolean;
     config: PublicAppConfig;
   }> {
     return requestJson<{
@@ -239,10 +242,55 @@ export const api = {
       removedDevices: string[];
       purgedRelayCount: number;
       purgedTombstoneCount: number;
+      zoneDeleted?: boolean;
       config: PublicAppConfig;
     }>('/api/zones/remove-devices', {
       method: 'POST',
       body: JSON.stringify({ zoneId, deviceNames }),
+    });
+  },
+
+  renameZone(
+    zoneId: string,
+    zoneName: string,
+  ): Promise<{ zone: LocalZoneBinding; config: PublicAppConfig }> {
+    return requestJson<{ zone: LocalZoneBinding; config: PublicAppConfig }>('/api/zones/rename', {
+      method: 'POST',
+      body: JSON.stringify({ zoneId, zoneName }),
+    });
+  },
+
+  voteDeleteZone(
+    zoneId: string,
+    approve = true,
+  ): Promise<{
+    deleted: boolean;
+    zone: LocalZoneBinding | null;
+    zones: LocalZoneBinding[];
+    quorum: {
+      memberCount: number;
+      validVotes: string[];
+      voteCount: number;
+      requiredVotes: number;
+      reached: boolean;
+    };
+    config: PublicAppConfig;
+  }> {
+    return requestJson<{
+      deleted: boolean;
+      zone: LocalZoneBinding | null;
+      zones: LocalZoneBinding[];
+      quorum: {
+        memberCount: number;
+        validVotes: string[];
+        voteCount: number;
+        requiredVotes: number;
+        reached: boolean;
+      };
+      config: PublicAppConfig;
+    }>('/api/zones/vote-delete', {
+      method: 'POST',
+      body: JSON.stringify({ zoneId, approve }),
     });
   },
 
@@ -270,6 +318,32 @@ export const api = {
       body: JSON.stringify({ zoneId }),
     });
   },
+
+  resolveZoneSafety(payload: {
+    zoneId: string;
+    action: ZoneSafetyResolutionAction;
+    newFolderPath?: string;
+    existingDataStrategy?: ExistingDataStrategy;
+  }): Promise<{
+    alertCleared: boolean;
+    zones: LocalZoneBinding[];
+    summary: SyncRunSummary | null;
+    safetyAlerts: ZoneSafetyAlert[];
+    status: SyncStatusSnapshot;
+    config: PublicAppConfig;
+  }> {
+    return requestJson<{
+      alertCleared: boolean;
+      zones: LocalZoneBinding[];
+      summary: SyncRunSummary | null;
+      safetyAlerts: ZoneSafetyAlert[];
+      status: SyncStatusSnapshot;
+      config: PublicAppConfig;
+    }>('/api/zones/resolve-safety', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
 };
 
 export interface RealtimeWsMessage {
@@ -279,6 +353,7 @@ export interface RealtimeWsMessage {
     | 'syncCompleted'
     | 'syncError'
     | 'syncProgress'
+    | 'safetyAlertChanged'
     | 'logAdded'
     | 'telegramPaired';
   payload: unknown;

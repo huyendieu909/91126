@@ -7,7 +7,10 @@ import {
   DEFAULT_ZONE_NAME,
   SYNC_TMP_DIR_NAME,
   SyncProgressTracker,
+  buildZoneSafetyAlertMessage,
+  computeZoneDeleteQuorum,
   diffListFiles,
+  evaluateMassDeleteGuard,
   slugifyZoneId,
   type ExistingDataStrategy,
   type FileIndexEntry,
@@ -20,11 +23,15 @@ import {
   type SyncRunSummary,
   type SyncStatusSnapshot,
   type SyncZoneMetadata,
+  type ZoneDeleteQuorumInfo,
+  type ZoneSafetyAlert,
+  type ZoneSafetyResolutionAction,
+  type ZonesRegistryDocument,
 } from '@foldersync/shared';
 import type { ConfigService } from './config-service.js';
 import type { FolderChangedEvent, FolderService } from './folder-service.js';
 import type { FileIndexer } from './file-indexer.js';
-import type { FolderWatcher, IndexUpdatedEvent } from './folder-watcher.js';
+import type { FolderMissingEvent, FolderWatcher, IndexUpdatedEvent } from './folder-watcher.js';
 import type { CloudStorageProvider, TransferProgressCallback } from './cloud-storage.js';
 import type {
   TelegramNotificationErrorEvent,
@@ -60,8 +67,10 @@ export class SyncCoordinator extends EventEmitter {
   private readonly maxLogs = 150;
   private readonly stateFilePath: string;
   private readonly transferConcurrency = 8;
+  private readonly safetyAlerts = new Map<string, ZoneSafetyAlert>();
 
   private readonly onIndexUpdatedBound: (evt: IndexUpdatedEvent) => void;
+  private readonly onFolderMissingBound: (evt: FolderMissingEvent) => void;
   private readonly onFolderChangedBound: (evt: FolderChangedEvent) => void;
   private readonly onTelegramTriggerBound: (evt: TelegramRemoteTriggerEvent) => void;
   private readonly onTelegramSentBound: (evt: TelegramNotificationSentEvent) => void;
@@ -91,6 +100,10 @@ export class SyncCoordinator extends EventEmitter {
       }
     };
 
+    this.onFolderMissingBound = (evt: FolderMissingEvent) => {
+      void this.handleWatcherFolderMissing(evt).catch(() => undefined);
+    };
+
     this.onFolderChangedBound = (evt: FolderChangedEvent) => {
       void this.handleFolderSwitched(evt).catch(() => undefined);
     };
@@ -116,6 +129,7 @@ export class SyncCoordinator extends EventEmitter {
     };
 
     this.folderWatcher.on('indexUpdated', this.onIndexUpdatedBound);
+    this.folderWatcher.on('folderMissing', this.onFolderMissingBound);
     this.folderService.on('folderChanged', this.onFolderChangedBound);
     if (this.telegramService) {
       this.telegramService.on('remoteTrigger', this.onTelegramTriggerBound);
@@ -127,6 +141,7 @@ export class SyncCoordinator extends EventEmitter {
   public dispose(): void {
     this.stopBackgroundSync();
     this.folderWatcher.off('indexUpdated', this.onIndexUpdatedBound);
+    this.folderWatcher.off('folderMissing', this.onFolderMissingBound);
     this.folderService.off('folderChanged', this.onFolderChangedBound);
     if (this.telegramService) {
       this.telegramService.off('remoteTrigger', this.onTelegramTriggerBound);
@@ -153,6 +168,98 @@ export class SyncCoordinator extends EventEmitter {
     }
   }
 
+  public getSafetyAlerts(): ZoneSafetyAlert[] {
+    return [...this.safetyAlerts.values()];
+  }
+
+  private getZoneBaselineHashes(
+    persistedState: PersistedSyncState,
+    zoneId: string,
+    syncFolderPath: string | null,
+  ): Record<string, string> {
+    const zoneRecord = persistedState.zoneBaselines?.[zoneId];
+    if (
+      zoneRecord &&
+      zoneRecord.folderPath &&
+      syncFolderPath &&
+      (zoneRecord.folderPath === syncFolderPath ||
+        path.resolve(zoneRecord.folderPath) === path.resolve(syncFolderPath))
+    ) {
+      return zoneRecord.baselineHashes ?? {};
+    }
+    if (
+      persistedState.folderPath &&
+      syncFolderPath &&
+      (persistedState.folderPath === syncFolderPath ||
+        path.resolve(persistedState.folderPath) === path.resolve(syncFolderPath))
+    ) {
+      return persistedState.baselineHashes ?? {};
+    }
+    return {};
+  }
+
+  private setSafetyAlert(alert: ZoneSafetyAlert): void {
+    const prev = this.safetyAlerts.get(alert.zoneId);
+    const changed =
+      !prev ||
+      prev.kind !== alert.kind ||
+      prev.missingCount !== alert.missingCount ||
+      prev.addedCount !== alert.addedCount ||
+      prev.baselineCount !== alert.baselineCount;
+    this.safetyAlerts.set(alert.zoneId, alert);
+    if (changed) {
+      this.appendLog('WARN', 'SAFETY_GUARD_PAUSED', `🛡️ ${alert.message}`);
+    }
+    this.emit('safetyAlertChanged', this.getSafetyAlerts());
+  }
+
+  private clearSafetyAlert(zoneId: string): void {
+    if (this.safetyAlerts.delete(zoneId)) {
+      this.emit('safetyAlertChanged', this.getSafetyAlerts());
+    }
+  }
+
+  private async handleWatcherFolderMissing(evt: FolderMissingEvent): Promise<void> {
+    const cfg = await this.configService.loadConfig();
+    const resolvedEvt = path.resolve(evt.folderPath);
+    const zones = cfg.zones ?? [];
+    const matchedZone =
+      (evt.zoneId ? zones.find((z) => z.zoneId === evt.zoneId) : undefined) ??
+      zones.find(
+        (z) => z.joined && z.localFolderPath && path.resolve(z.localFolderPath) === resolvedEvt,
+      );
+    const zoneId = matchedZone?.zoneId ?? evt.zoneId ?? (cfg.activeZoneId || DEFAULT_ZONE_ID);
+    const zoneName = matchedZone?.zoneName || zoneId;
+    const targetPath = matchedZone?.localFolderPath ?? cfg.syncFolderPath ?? resolvedEvt;
+
+    const persistedState = await this.loadSyncState();
+    const baselineHashes = this.getZoneBaselineHashes(persistedState, zoneId, targetPath);
+    const baselineCount = Object.keys(baselineHashes).length;
+    const hasSyncedHistory =
+      baselineCount > 0 || (matchedZone?.lastSyncedRevision ?? cfg.lastSyncedRevision ?? 0) > 0;
+    if (!hasSyncedHistory) return;
+
+    this.setSafetyAlert({
+      zoneId,
+      zoneName,
+      localFolderPath: matchedZone?.localFolderPath ?? evt.folderPath,
+      kind: 'MISSING_LOCAL_FOLDER',
+      detectedAt: new Date().toISOString(),
+      message: buildZoneSafetyAlertMessage(
+        'MISSING_LOCAL_FOLDER',
+        zoneName,
+        baselineCount,
+        baselineCount,
+        0,
+      ),
+      baselineCount,
+      missingCount: baselineCount,
+      addedCount: 0,
+      sampleMissingPaths: Object.keys(baselineHashes).slice(0, 10),
+      sampleAddedPaths: [],
+    });
+  }
+
   public async pollRemoteChangesOnce(): Promise<boolean> {
     if (this.isSyncing || this.isPollingBg) return false;
     this.isPollingBg = true;
@@ -160,30 +267,85 @@ export class SyncCoordinator extends EventEmitter {
 
     try {
       await this.folderWatcher.syncWatchedZones();
-      const cloudReady = await this.cloudProvider.isReady();
-      if (!cloudReady) return false;
 
       const cfg = await this.configService.loadConfig();
-      const targets: Array<{ zoneId: string; localFolderPath: string; lastRev: number }> = [];
+      const targets: Array<{
+        zoneId: string;
+        zoneName: string;
+        localFolderPath: string;
+        lastRev: number;
+      }> = [];
 
       const joinedZones = (cfg.zones ?? []).filter((z) => z.joined && z.localFolderPath);
       if (joinedZones.length > 0) {
         for (const z of joinedZones) {
           targets.push({
             zoneId: z.zoneId,
+            zoneName: z.zoneName || z.zoneId,
             localFolderPath: z.localFolderPath!,
             lastRev: z.lastSyncedRevision ?? 0,
           });
         }
       } else if (cfg.syncFolderPath) {
+        const activeId = cfg.activeZoneId || DEFAULT_ZONE_ID;
         targets.push({
-          zoneId: cfg.activeZoneId || DEFAULT_ZONE_ID,
+          zoneId: activeId,
+          zoneName: DEFAULT_ZONE_NAME,
           localFolderPath: cfg.syncFolderPath,
           lastRev: cfg.lastSyncedRevision ?? 0,
         });
       }
 
+      const persistedState = await this.loadSyncState();
       for (const target of targets) {
+        const dirExists = await this.fileIndexer.directoryExists(target.localFolderPath);
+        const baselineHashes = this.getZoneBaselineHashes(
+          persistedState,
+          target.zoneId,
+          target.localFolderPath,
+        );
+        const baselineCount = Object.keys(baselineHashes).length;
+        const hasSyncedHistory = baselineCount > 0 || target.lastRev > 0;
+
+        if (!dirExists) {
+          if (hasSyncedHistory) {
+            this.setSafetyAlert({
+              zoneId: target.zoneId,
+              zoneName: target.zoneName,
+              localFolderPath: target.localFolderPath,
+              kind: 'MISSING_LOCAL_FOLDER',
+              detectedAt: new Date().toISOString(),
+              message: buildZoneSafetyAlertMessage(
+                'MISSING_LOCAL_FOLDER',
+                target.zoneName,
+                baselineCount,
+                baselineCount,
+                0,
+              ),
+              baselineCount,
+              missingCount: baselineCount,
+              addedCount: 0,
+              sampleMissingPaths: Object.keys(baselineHashes).slice(0, 10),
+              sampleAddedPaths: [],
+            });
+          }
+          continue;
+        }
+
+        const existingAlert = this.safetyAlerts.get(target.zoneId);
+        if (existingAlert?.kind === 'MISSING_LOCAL_FOLDER') {
+          this.clearSafetyAlert(target.zoneId);
+          await this.folderWatcher.reattachZoneWatcher(target.zoneId, target.localFolderPath);
+        }
+      }
+
+      const cloudReady = await this.cloudProvider.isReady();
+      if (!cloudReady) return false;
+
+      for (const target of targets) {
+        if (this.safetyAlerts.has(target.zoneId)) {
+          continue;
+        }
         const remoteDoc = await this.cloudProvider.readRemoteListFile(target.zoneId);
         if (!remoteDoc) continue;
 
@@ -233,6 +395,7 @@ export class SyncCoordinator extends EventEmitter {
       lastError: this.lastError,
       lastSummary: this.lastSummary,
       progress: this.currentProgress,
+      safetyAlerts: this.getSafetyAlerts(),
     };
   }
 
@@ -398,6 +561,10 @@ export class SyncCoordinator extends EventEmitter {
     }
 
     const cloudReady = await this.cloudProvider.isReady();
+    let nextActiveZoneId = cfg.activeZoneId;
+    let nextSyncFolderPath = cfg.syncFolderPath;
+    let activeChanged = false;
+
     if (cloudReady && this.cloudProvider.readZonesRegistry) {
       try {
         const reg = await this.cloudProvider.readZonesRegistry();
@@ -420,9 +587,13 @@ export class SyncCoordinator extends EventEmitter {
             createdAt: new Date().toISOString(),
             createdBy: cfg.deviceName,
             memberDevices: Array.from(new Set([...(defLocal.memberDevices ?? []), cfg.deviceName])),
+            deleteVotes: [],
           });
           registryChanged = true;
         }
+
+        const remoteIds = new Set(reg.zones.map((rz) => rz.zoneId));
+        const hasRemoteRegistry = reg.updatedAt !== new Date(0).toISOString();
 
         for (const rz of reg.zones) {
           const existingLocal = localMap.get(rz.zoneId);
@@ -434,6 +605,7 @@ export class SyncCoordinator extends EventEmitter {
               driveFolderId: rz.driveFolderId || existingLocal.driveFolderId,
               listFileDriveId: rz.listFileDriveId ?? existingLocal.listFileDriveId,
               memberDevices: rz.memberDevices,
+              deleteVotes: rz.deleteVotes ?? [],
             });
           } else {
             localMap.set(rz.zoneId, {
@@ -447,7 +619,21 @@ export class SyncCoordinator extends EventEmitter {
               lastSyncedRevision: 0,
               lastSyncedAt: null,
               memberDevices: rz.memberDevices,
+              deleteVotes: rz.deleteVotes ?? [],
             });
+          }
+        }
+
+        // Nếu registry trên Cloud đã tồn tại nhưng không còn vùng non-default nào đó -> vùng đã bị >=2/3 thành viên xóa
+        if (hasRemoteRegistry) {
+          for (const zId of [...localMap.keys()]) {
+            if (zId !== DEFAULT_ZONE_ID && !remoteIds.has(zId)) {
+              localMap.delete(zId);
+              this.clearSafetyAlert(zId);
+              if (nextActiveZoneId === zId) {
+                activeChanged = true;
+              }
+            }
           }
         }
 
@@ -461,7 +647,20 @@ export class SyncCoordinator extends EventEmitter {
     }
 
     const mergedZones = [...localMap.values()];
-    await this.configService.saveConfig({ zones: mergedZones });
+    if (activeChanged) {
+      const fallback = mergedZones.find((z) => z.joined && z.localFolderPath);
+      nextActiveZoneId = fallback?.zoneId ?? DEFAULT_ZONE_ID;
+      nextSyncFolderPath = fallback?.localFolderPath ?? null;
+    }
+
+    await this.configService.saveConfig({
+      activeZoneId: nextActiveZoneId,
+      syncFolderPath: nextSyncFolderPath,
+      zones: mergedZones,
+    });
+    if (activeChanged) {
+      await this.folderWatcher.syncWatchedZones();
+    }
     return mergedZones;
   }
 
@@ -752,45 +951,70 @@ export class SyncCoordinator extends EventEmitter {
 
   public async leaveZone(zoneId: string): Promise<LocalZoneBinding[]> {
     const cfg = await this.configService.loadConfig();
-    const zones = [...(cfg.zones ?? [])];
+    let zones = [...(cfg.zones ?? [])];
     const idx = zones.findIndex((z) => z.zoneId === zoneId);
     if (idx >= 0) {
       zones[idx] = {
         ...zones[idx],
         joined: false,
         memberDevices: (zones[idx].memberDevices ?? []).filter((d) => d !== cfg.deviceName),
+        deleteVotes: (zones[idx].deleteVotes ?? []).filter((d) => d !== cfg.deviceName),
       };
     }
 
     // Remove this device from remote zones-registry.json and remote list-file.md knownDevices
     const cloudReady = await this.cloudProvider.isReady();
+    let zoneDeletedByQuorum = false;
     if (cloudReady) {
+      let regAfterUpdate: ZonesRegistryDocument | null = null;
       if (this.cloudProvider.readZonesRegistry && this.cloudProvider.writeZonesRegistry) {
         const reg = await this.cloudProvider.readZonesRegistry();
         const rIdx = reg.zones.findIndex((z) => z.zoneId === zoneId);
         if (rIdx >= 0) {
-          reg.zones[rIdx].memberDevices = reg.zones[rIdx].memberDevices.filter(
+          const nextMembers = (reg.zones[rIdx].memberDevices ?? []).filter(
             (d) => d !== cfg.deviceName,
           );
+          const nextVotes = (reg.zones[rIdx].deleteVotes ?? []).filter(
+            (d) => d !== cfg.deviceName,
+          );
+          reg.zones[rIdx].memberDevices = nextMembers;
+          reg.zones[rIdx].deleteVotes = nextVotes;
           reg.updatedAt = new Date().toISOString();
-          await this.cloudProvider.writeZonesRegistry(reg);
+
+          const quorum = computeZoneDeleteQuorum(nextMembers, nextVotes);
+          if (zoneId !== DEFAULT_ZONE_ID && nextVotes.length > 0 && quorum.reached) {
+            await this.executeZoneDeletion(zoneId, reg);
+            zoneDeletedByQuorum = true;
+          } else {
+            await this.cloudProvider.writeZonesRegistry(reg);
+            regAfterUpdate = reg;
+          }
         }
       }
 
-      const remoteDoc = await this.cloudProvider.readRemoteListFile(zoneId);
-      if (remoteDoc) {
-        const nextKnown = (remoteDoc.knownDevices ?? []).filter((d) => d !== cfg.deviceName);
-        const filteredEntries = remoteDoc.entries.map((e) => ({
-          ...e,
-          syncedDevices: (e.syncedDevices ?? []).filter((d) => d !== cfg.deviceName),
-        }));
-        const purged = await this.purgeReadyEntriesOnCloud({
-          ...remoteDoc,
-          knownDevices: nextKnown,
-          entries: filteredEntries,
-        });
-        await this.cloudProvider.writeRemoteListFile(purged.doc, zoneId);
+      if (!zoneDeletedByQuorum) {
+        const remoteDoc = await this.cloudProvider.readRemoteListFile(zoneId);
+        if (remoteDoc) {
+          const nextKnown = (remoteDoc.knownDevices ?? []).filter((d) => d !== cfg.deviceName);
+          const filteredEntries = remoteDoc.entries.map((e) => ({
+            ...e,
+            syncedDevices: (e.syncedDevices ?? []).filter((d) => d !== cfg.deviceName),
+          }));
+          const purged = await this.purgeReadyEntriesOnCloud({
+            ...remoteDoc,
+            knownDevices: nextKnown,
+            entries: filteredEntries,
+          });
+          await this.cloudProvider.writeRemoteListFile(purged.doc, zoneId);
+        }
+      } else {
+        void regAfterUpdate;
       }
+    }
+
+    if (zoneDeletedByQuorum) {
+      const latestAfterDel = await this.configService.loadConfig();
+      return latestAfterDel.zones ?? [];
     }
 
     const anotherJoined = zones.find((z) => z.joined && z.localFolderPath);
@@ -804,6 +1028,7 @@ export class SyncCoordinator extends EventEmitter {
       syncFolderPath: nextFolderPath,
       zones,
     });
+    this.clearSafetyAlert(zoneId);
     await this.folderWatcher.syncWatchedZones();
 
     this.appendLog('INFO', 'ZONE_LEFT', `👋 Đã rời khỏi vùng đồng bộ "${zoneId}".`);
@@ -818,6 +1043,7 @@ export class SyncCoordinator extends EventEmitter {
     removedDevices: string[];
     purgedRelayCount: number;
     purgedTombstoneCount: number;
+    zoneDeleted?: boolean;
   }> {
     const cfg = await this.configService.loadConfig();
     const removedDevices = Array.from(
@@ -840,12 +1066,14 @@ export class SyncCoordinator extends EventEmitter {
     const removedSet = new Set(removedDevices);
     let purgedRelayCount = 0;
     let purgedTombstoneCount = 0;
+    let zoneDeleted = false;
 
     const zones = (cfg.zones ?? []).map((z) =>
       z.zoneId === zoneId
         ? {
             ...z,
             memberDevices: (z.memberDevices ?? []).filter((d) => !removedSet.has(d)),
+            deleteVotes: (z.deleteVotes ?? []).filter((d) => !removedSet.has(d)),
           }
         : z,
     );
@@ -856,37 +1084,62 @@ export class SyncCoordinator extends EventEmitter {
         const reg = await this.cloudProvider.readZonesRegistry();
         const rIdx = reg.zones.findIndex((z) => z.zoneId === zoneId);
         if (rIdx >= 0) {
-          reg.zones[rIdx].memberDevices = (reg.zones[rIdx].memberDevices ?? []).filter(
+          const nextMembers = (reg.zones[rIdx].memberDevices ?? []).filter(
             (d) => !removedSet.has(d),
           );
+          const nextVotes = (reg.zones[rIdx].deleteVotes ?? []).filter(
+            (d) => !removedSet.has(d),
+          );
+          reg.zones[rIdx].memberDevices = nextMembers;
+          reg.zones[rIdx].deleteVotes = nextVotes;
           reg.updatedAt = new Date().toISOString();
-          await this.cloudProvider.writeZonesRegistry(reg);
+
+          const quorum = computeZoneDeleteQuorum(nextMembers, nextVotes);
+          if (zoneId !== DEFAULT_ZONE_ID && nextVotes.length > 0 && quorum.reached) {
+            await this.executeZoneDeletion(zoneId, reg);
+            zoneDeleted = true;
+          } else {
+            await this.cloudProvider.writeZonesRegistry(reg);
+          }
         }
       }
 
-      const remoteDoc = await this.cloudProvider.readRemoteListFile(zoneId);
-      if (remoteDoc) {
-        const nextKnown = (remoteDoc.knownDevices ?? []).filter((d) => !removedSet.has(d));
-        const filteredEntries = remoteDoc.entries.map((e) => ({
-          ...e,
-          syncedDevices: (e.syncedDevices ?? [e.updatedBy]).filter((d) => !removedSet.has(d)),
-        }));
-        const purged = await this.purgeReadyEntriesOnCloud({
-          ...remoteDoc,
-          knownDevices: nextKnown,
-          entries: filteredEntries,
-        });
-        purgedRelayCount = purged.purgedRelayCount;
-        purgedTombstoneCount = purged.purgedTombstoneCount;
-        await this.cloudProvider.writeRemoteListFile(purged.doc, zoneId);
+      if (!zoneDeleted) {
+        const remoteDoc = await this.cloudProvider.readRemoteListFile(zoneId);
+        if (remoteDoc) {
+          const nextKnown = (remoteDoc.knownDevices ?? []).filter((d) => !removedSet.has(d));
+          const filteredEntries = remoteDoc.entries.map((e) => ({
+            ...e,
+            syncedDevices: (e.syncedDevices ?? [e.updatedBy]).filter((d) => !removedSet.has(d)),
+          }));
+          const purged = await this.purgeReadyEntriesOnCloud({
+            ...remoteDoc,
+            knownDevices: nextKnown,
+            entries: filteredEntries,
+          });
+          purgedRelayCount = purged.purgedRelayCount;
+          purgedTombstoneCount = purged.purgedTombstoneCount;
+          await this.cloudProvider.writeRemoteListFile(purged.doc, zoneId);
 
-        const localZone = zones.find((z) => z.zoneId === zoneId);
-        if (localZone?.joined && localZone.localFolderPath) {
-          await this.fileIndexer
-            .writeLocalListFile(localZone.localFolderPath, purged.doc)
-            .catch(() => undefined);
+          const localZone = zones.find((z) => z.zoneId === zoneId);
+          if (localZone?.joined && localZone.localFolderPath) {
+            await this.fileIndexer
+              .writeLocalListFile(localZone.localFolderPath, purged.doc)
+              .catch(() => undefined);
+          }
         }
       }
+    }
+
+    if (zoneDeleted) {
+      const latestAfterDel = await this.configService.loadConfig();
+      return {
+        zones: latestAfterDel.zones ?? [],
+        removedDevices,
+        purgedRelayCount,
+        purgedTombstoneCount,
+        zoneDeleted: true,
+      };
     }
 
     await this.configService.saveConfig({ zones });
@@ -901,6 +1154,191 @@ export class SyncCoordinator extends EventEmitter {
       removedDevices,
       purgedRelayCount,
       purgedTombstoneCount,
+      zoneDeleted: false,
+    };
+  }
+
+  private async executeZoneDeletion(
+    zoneId: string,
+    existingReg: ZonesRegistryDocument | null,
+  ): Promise<LocalZoneBinding[]> {
+    if (!zoneId || zoneId === DEFAULT_ZONE_ID) {
+      throw new Error('Không thể xóa Vùng Mặc Định (Default).');
+    }
+
+    const cfg = await this.configService.loadConfig();
+    const localTarget = (cfg.zones ?? []).find((z) => z.zoneId === zoneId);
+    const regTarget = existingReg?.zones.find((z) => z.zoneId === zoneId);
+    const driveFolderId = regTarget?.driveFolderId || localTarget?.driveFolderId || null;
+
+    if (await this.cloudProvider.isReady()) {
+      if (this.cloudProvider.deleteZoneData) {
+        await this.cloudProvider.deleteZoneData(zoneId, driveFolderId).catch(() => undefined);
+      } else if (driveFolderId) {
+        await this.cloudProvider.deleteRemoteFile(driveFolderId).catch(() => undefined);
+      }
+
+      if (this.cloudProvider.writeZonesRegistry) {
+        const regToUpdate =
+          existingReg ??
+          (this.cloudProvider.readZonesRegistry
+            ? await this.cloudProvider.readZonesRegistry()
+            : { updatedAt: new Date().toISOString(), zones: [] });
+        regToUpdate.zones = regToUpdate.zones.filter((z) => z.zoneId !== zoneId);
+        regToUpdate.updatedAt = new Date().toISOString();
+        await this.cloudProvider.writeZonesRegistry(regToUpdate);
+      }
+    }
+
+    // Chỉ gỡ liên kết vùng và ngừng theo dõi; giữ nguyên toàn bộ dữ liệu trên ổ cứng máy
+    const remainingZones = (cfg.zones ?? []).filter((z) => z.zoneId !== zoneId);
+    const anotherJoined = remainingZones.find((z) => z.joined && z.localFolderPath);
+    const nextActiveId =
+      cfg.activeZoneId === zoneId ? (anotherJoined?.zoneId ?? DEFAULT_ZONE_ID) : cfg.activeZoneId;
+    const nextFolderPath =
+      cfg.activeZoneId === zoneId ? (anotherJoined?.localFolderPath ?? null) : cfg.syncFolderPath;
+
+    await this.configService.saveConfig({
+      activeZoneId: nextActiveId,
+      syncFolderPath: nextFolderPath,
+      zones: remainingZones,
+    });
+    this.clearSafetyAlert(zoneId);
+    await this.folderWatcher.syncWatchedZones();
+
+    this.appendLog(
+      'WARN',
+      'ZONE_DELETED',
+      `🗑️ Vùng "${localTarget?.zoneName || regTarget?.zoneName || zoneId}" (${zoneId}) đã đạt đủ đồng thuận >= 2/3 và được xóa khỏi Cloud (dữ liệu trên máy vẫn được giữ nguyên).`,
+    );
+
+    return remainingZones;
+  }
+
+  public async renameZone(zoneId: string, newZoneName: string): Promise<LocalZoneBinding> {
+    const trimmed = newZoneName.trim();
+    if (!trimmed) {
+      throw new Error('Tên vùng mới không được để trống.');
+    }
+
+    const cfg = await this.configService.loadConfig();
+    const existsLocal = (cfg.zones ?? []).some((z) => z.zoneId === zoneId);
+    if (!existsLocal) {
+      throw new Error(`Không tìm thấy vùng "${zoneId}".`);
+    }
+
+    if ((await this.cloudProvider.isReady()) && this.cloudProvider.readZonesRegistry && this.cloudProvider.writeZonesRegistry) {
+      const reg = await this.cloudProvider.readZonesRegistry();
+      const rIdx = reg.zones.findIndex((z) => z.zoneId === zoneId);
+      if (rIdx >= 0) {
+        reg.zones[rIdx].zoneName = trimmed;
+        reg.updatedAt = new Date().toISOString();
+        await this.cloudProvider.writeZonesRegistry(reg);
+      }
+    }
+
+    const updatedZones = (cfg.zones ?? []).map((z) =>
+      z.zoneId === zoneId ? { ...z, zoneName: trimmed } : z,
+    );
+    await this.configService.saveConfig({ zones: updatedZones });
+    const updatedZone = updatedZones.find((z) => z.zoneId === zoneId)!;
+
+    this.appendLog('INFO', 'ZONE_RENAMED', `✏️ Đã đổi tên vùng "${zoneId}" thành "${trimmed}".`);
+    return updatedZone;
+  }
+
+  public async voteDeleteZone(
+    zoneId: string,
+    approve = true,
+  ): Promise<{
+    deleted: boolean;
+    zone: LocalZoneBinding | null;
+    zones: LocalZoneBinding[];
+    quorum: ZoneDeleteQuorumInfo;
+  }> {
+    if (!zoneId || zoneId === DEFAULT_ZONE_ID) {
+      throw new Error('Không thể xóa Vùng Mặc Định (Default) vì đang chứa cấu hình gốc.');
+    }
+
+    const cfg = await this.configService.loadConfig();
+    const localZone = (cfg.zones ?? []).find((z) => z.zoneId === zoneId);
+    if (!localZone) {
+      throw new Error(`Không tìm thấy vùng "${zoneId}".`);
+    }
+
+    let reg: ZonesRegistryDocument | null = null;
+    let memberDevices = [...(localZone.memberDevices ?? [])];
+    let currentVotes = [...(localZone.deleteVotes ?? [])];
+
+    const cloudReady = await this.cloudProvider.isReady();
+    if (cloudReady && this.cloudProvider.readZonesRegistry) {
+      reg = await this.cloudProvider.readZonesRegistry();
+      const regZone = reg.zones.find((z) => z.zoneId === zoneId);
+      if (regZone) {
+        memberDevices = [...(regZone.memberDevices ?? memberDevices)];
+        currentVotes = [...(regZone.deleteVotes ?? currentVotes)];
+      }
+    }
+
+    const voteSet = new Set(currentVotes.map((v) => v.trim()).filter(Boolean));
+    if (approve) {
+      voteSet.add(cfg.deviceName);
+    } else {
+      voteSet.delete(cfg.deviceName);
+    }
+    const nextVotes = [...voteSet];
+
+    const quorum = computeZoneDeleteQuorum(memberDevices, nextVotes);
+    if (quorum.reached) {
+      if (reg) {
+        const rIdx = reg.zones.findIndex((z) => z.zoneId === zoneId);
+        if (rIdx >= 0) {
+          reg.zones[rIdx].deleteVotes = quorum.validVotes;
+        }
+      }
+      const remainingZones = await this.executeZoneDeletion(zoneId, reg);
+      return {
+        deleted: true,
+        zone: null,
+        zones: remainingZones,
+        quorum,
+      };
+    }
+
+    if (cloudReady && reg && this.cloudProvider.writeZonesRegistry) {
+      const rIdx = reg.zones.findIndex((z) => z.zoneId === zoneId);
+      if (rIdx >= 0) {
+        reg.zones[rIdx].deleteVotes = quorum.validVotes;
+        reg.updatedAt = new Date().toISOString();
+        await this.cloudProvider.writeZonesRegistry(reg);
+      }
+    }
+
+    const nextZones = (cfg.zones ?? []).map((z) =>
+      z.zoneId === zoneId
+        ? {
+            ...z,
+            memberDevices,
+            deleteVotes: quorum.validVotes,
+          }
+        : z,
+    );
+    await this.configService.saveConfig({ zones: nextZones });
+    const updatedZone = nextZones.find((z) => z.zoneId === zoneId) ?? null;
+
+    this.appendLog(
+      'INFO',
+      'ZONE_DELETE_VOTE',
+      approve
+        ? `🗳️ ${cfg.deviceName} đã bỏ phiếu xóa vùng "${localZone.zoneName}" (${quorum.voteCount}/${quorum.requiredVotes} phiếu đồng thuận cần thiết).`
+        : `↩️ ${cfg.deviceName} đã rút phiếu xóa vùng "${localZone.zoneName}" (${quorum.voteCount}/${quorum.requiredVotes}).`,
+    );
+
+    return {
+      deleted: false,
+      zone: updatedZone,
+      zones: nextZones,
+      quorum,
     };
   }
 
@@ -922,7 +1360,231 @@ export class SyncCoordinator extends EventEmitter {
     return target;
   }
 
-  public async syncZone(zoneId: string, reason = 'MANUAL_ZONE'): Promise<SyncRunSummary | null> {
+  public async resolveSafetyAlert(
+    zoneId: string,
+    action: ZoneSafetyResolutionAction,
+    options?: {
+      newFolderPath?: string;
+      existingDataStrategy?: ExistingDataStrategy;
+    },
+  ): Promise<{
+    alertCleared: boolean;
+    zones: LocalZoneBinding[];
+    summary: SyncRunSummary | null;
+    safetyAlerts: ZoneSafetyAlert[];
+  }> {
+    const cfg = await this.configService.loadConfig();
+    const zone = (cfg.zones ?? []).find((z) => z.zoneId === zoneId);
+    const activeZoneId = cfg.activeZoneId || DEFAULT_ZONE_ID;
+    const localFolderPath =
+      zone?.localFolderPath ?? (zoneId === activeZoneId ? cfg.syncFolderPath : null);
+
+    if (action === 'LEAVE_ZONE') {
+      this.clearSafetyAlert(zoneId);
+      const zones = await this.leaveZone(zoneId);
+      return {
+        alertCleared: true,
+        zones,
+        summary: null,
+        safetyAlerts: this.getSafetyAlerts(),
+      };
+    }
+
+    if (action === 'RECREATE_AND_RESTORE') {
+      if (!localFolderPath) {
+        throw new Error(`Vùng "${zoneId}" chưa có đường dẫn thư mục để khôi phục.`);
+      }
+      await fs.mkdir(localFolderPath, { recursive: true });
+      const persisted = await this.loadSyncState();
+      const nextZoneBaselines = {
+        ...(persisted.zoneBaselines ?? {}),
+        [zoneId]: {
+          folderPath: localFolderPath,
+          baselineHashes: {},
+          lastSyncedAt: persisted.zoneBaselines?.[zoneId]?.lastSyncedAt ?? null,
+        },
+      };
+      const matchesTopLevel =
+        persisted.folderPath && path.resolve(persisted.folderPath) === path.resolve(localFolderPath);
+      await this.saveSyncState({
+        folderPath: persisted.folderPath,
+        baselineHashes: matchesTopLevel ? {} : persisted.baselineHashes,
+        lastSyncedAt: persisted.lastSyncedAt,
+        zoneBaselines: nextZoneBaselines,
+      });
+      this.clearSafetyAlert(zoneId);
+      await this.folderWatcher.reattachZoneWatcher(zoneId, localFolderPath);
+      const summary = await this.syncZone(zoneId, 'SAFETY_RESTORE_FOLDER');
+      const latestCfg = await this.configService.loadConfig();
+      return {
+        alertCleared: true,
+        zones: latestCfg.zones ?? [],
+        summary,
+        safetyAlerts: this.getSafetyAlerts(),
+      };
+    }
+
+    if (action === 'REBIND_FOLDER') {
+      const rawNewPath = options?.newFolderPath?.trim();
+      if (!rawNewPath) {
+        throw new Error('Vui lòng chọn đường dẫn thư mục mới.');
+      }
+      const strategy = options?.existingDataStrategy ?? 'MERGE_ALL';
+      this.assertFolderNotBoundToOtherZone(rawNewPath, strategy, zoneId, cfg.zones ?? []);
+
+      this.suppressFolderSwitchEvent = true;
+      let resolvedNewPath: string;
+      try {
+        const switchRes = await this.folderService.switchSyncFolder(
+          rawNewPath,
+          'POINT_ONLY',
+          strategy,
+          { skipConfigSave: true },
+        );
+        resolvedNewPath = switchRes.newPath;
+
+        const latestCfg = await this.configService.loadConfig();
+        const updatedZones = (latestCfg.zones ?? []).map((z) =>
+          z.zoneId === zoneId
+            ? {
+                ...z,
+                joined: true,
+                localFolderPath: resolvedNewPath,
+                lastSyncedRevision: 0,
+              }
+            : z,
+        );
+        await this.configService.saveConfig({
+          syncFolderPath: activeZoneId === zoneId ? resolvedNewPath : latestCfg.syncFolderPath,
+          lastSyncedRevision: activeZoneId === zoneId ? 0 : latestCfg.lastSyncedRevision,
+          zones: updatedZones,
+        });
+      } finally {
+        this.suppressFolderSwitchEvent = false;
+      }
+
+      const persisted = await this.loadSyncState();
+      const nextZoneBaselines = {
+        ...(persisted.zoneBaselines ?? {}),
+        [zoneId]: {
+          folderPath: resolvedNewPath,
+          baselineHashes: {},
+          lastSyncedAt: null,
+        },
+      };
+      await this.saveSyncState({
+        folderPath: activeZoneId === zoneId ? resolvedNewPath : persisted.folderPath,
+        baselineHashes: activeZoneId === zoneId ? {} : persisted.baselineHashes,
+        lastSyncedAt: persisted.lastSyncedAt,
+        zoneBaselines: nextZoneBaselines,
+      });
+
+      this.clearSafetyAlert(zoneId);
+      await this.folderWatcher.reattachZoneWatcher(zoneId, resolvedNewPath);
+      const summary = await this.syncZone(zoneId, 'SAFETY_REBIND_FOLDER');
+      const finalCfg = await this.configService.loadConfig();
+      return {
+        alertCleared: true,
+        zones: finalCfg.zones ?? [],
+        summary,
+        safetyAlerts: this.getSafetyAlerts(),
+      };
+    }
+
+    if (action === 'CONFIRM_REPLACE_DELETE') {
+      this.clearSafetyAlert(zoneId);
+      const summary = await this.syncZone(zoneId, 'SAFETY_CONFIRM_REPLACE', {
+        bypassMassDeleteGuard: true,
+      });
+      const finalCfg = await this.configService.loadConfig();
+      return {
+        alertCleared: true,
+        zones: finalCfg.zones ?? [],
+        summary,
+        safetyAlerts: this.getSafetyAlerts(),
+      };
+    }
+
+    if (action === 'RESTORE_MISSING_KEEP_NEW') {
+      if (!localFolderPath) {
+        throw new Error(`Vùng "${zoneId}" chưa có đường dẫn thư mục để khôi phục.`);
+      }
+      await fs.mkdir(localFolderPath, { recursive: true });
+      const { doc: currentDiskDoc } = await this.fileIndexer.scanAndSyncLocalListFile(
+        localFolderPath,
+        cfg.deviceName,
+        { createIfMissing: false, writeLocalList: false },
+      );
+      const activeSet = new Set(
+        currentDiskDoc.entries.filter((e) => e.status === 'ACTIVE').map((e) => e.relativePath),
+      );
+
+      const persisted = await this.loadSyncState();
+      const prevBaseline = this.getZoneBaselineHashes(persisted, zoneId, localFolderPath);
+      const missingKeys = Object.keys(prevBaseline).filter((k) => !activeSet.has(k));
+      const nextZoneBaseline: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prevBaseline)) {
+        if (activeSet.has(k)) {
+          nextZoneBaseline[k] = v;
+        }
+      }
+
+      const missingSet = new Set(missingKeys);
+      const nextTopBaseline: Record<string, string> = {};
+      const matchesTopLevel =
+        persisted.folderPath && path.resolve(persisted.folderPath) === path.resolve(localFolderPath);
+      for (const [k, v] of Object.entries(persisted.baselineHashes ?? {})) {
+        if (!matchesTopLevel || !missingSet.has(k)) {
+          nextTopBaseline[k] = v;
+        }
+      }
+
+      await this.saveSyncState({
+        folderPath: persisted.folderPath,
+        baselineHashes: nextTopBaseline,
+        lastSyncedAt: persisted.lastSyncedAt,
+        zoneBaselines: {
+          ...(persisted.zoneBaselines ?? {}),
+          [zoneId]: {
+            folderPath: localFolderPath,
+            baselineHashes: nextZoneBaseline,
+            lastSyncedAt: persisted.zoneBaselines?.[zoneId]?.lastSyncedAt ?? persisted.lastSyncedAt,
+          },
+        },
+      });
+
+      const localList = await this.fileIndexer.readLocalListFile(localFolderPath);
+      if (localList.entries.length > 0) {
+        const cleanedEntries = localList.entries.filter(
+          (e) => !(e.status === 'DELETED' && missingSet.has(e.relativePath)),
+        );
+        if (cleanedEntries.length !== localList.entries.length) {
+          await this.fileIndexer.writeLocalListFile(localFolderPath, {
+            ...localList,
+            entries: cleanedEntries,
+          });
+        }
+      }
+
+      this.clearSafetyAlert(zoneId);
+      const summary = await this.syncZone(zoneId, 'SAFETY_RESTORE_KEEP_NEW');
+      const finalCfg = await this.configService.loadConfig();
+      return {
+        alertCleared: true,
+        zones: finalCfg.zones ?? [],
+        summary,
+        safetyAlerts: this.getSafetyAlerts(),
+      };
+    }
+
+    throw new Error(`Hành động xử lý an toàn không hợp lệ: ${String(action)}`);
+  }
+
+  public async syncZone(
+    zoneId: string,
+    reason = 'MANUAL_ZONE',
+    options?: { bypassMassDeleteGuard?: boolean },
+  ): Promise<SyncRunSummary | null> {
     if (this.isSyncing) {
       this.pendingSyncReason = `${reason}_${zoneId}`;
       return this.lastSummary;
@@ -949,6 +1611,7 @@ export class SyncCoordinator extends EventEmitter {
         cfg.deviceName,
         reason,
         zoneId,
+        options,
       );
       this.lastSummary = summary;
       this.lastSyncedAt = summary.completedAt;
@@ -976,21 +1639,56 @@ export class SyncCoordinator extends EventEmitter {
     deviceName: string,
     reason: string,
     zoneId = DEFAULT_ZONE_ID,
+    options?: { bypassMassDeleteGuard?: boolean },
   ): Promise<SyncRunSummary> {
     const persistedState = await this.loadSyncState();
-    const zoneRecord = persistedState.zoneBaselines?.[zoneId];
-    const baselineHashes =
-      zoneRecord && zoneRecord.folderPath === syncFolderPath
-        ? zoneRecord.baselineHashes
-        : persistedState.folderPath === syncFolderPath
-          ? persistedState.baselineHashes
-          : {};
+    const baselineHashes = this.getZoneBaselineHashes(persistedState, zoneId, syncFolderPath);
+    const cfgForGuard = await this.configService.loadConfig();
+    const zoneForGuard = (cfgForGuard.zones ?? []).find((z) => z.zoneId === zoneId);
+    const zoneNameForGuard = zoneForGuard?.zoneName || zoneId;
+    const baselineCount = Object.keys(baselineHashes).length;
+    const hasSyncedHistory =
+      baselineCount > 0 || (zoneForGuard?.lastSyncedRevision ?? cfgForGuard.lastSyncedRevision ?? 0) > 0;
+
+    const dirExists = await this.fileIndexer.directoryExists(syncFolderPath);
+    if (!dirExists && hasSyncedHistory) {
+      this.setSafetyAlert({
+        zoneId,
+        zoneName: zoneNameForGuard,
+        localFolderPath: syncFolderPath,
+        kind: 'MISSING_LOCAL_FOLDER',
+        detectedAt: new Date().toISOString(),
+        message: buildZoneSafetyAlertMessage(
+          'MISSING_LOCAL_FOLDER',
+          zoneNameForGuard,
+          baselineCount,
+          baselineCount,
+          0,
+        ),
+        baselineCount,
+        missingCount: baselineCount,
+        addedCount: 0,
+        sampleMissingPaths: Object.keys(baselineHashes).slice(0, 10),
+        sampleAddedPaths: [],
+      });
+      return {
+        reason: `${reason}_PAUSED_MISSING_FOLDER`,
+        uploadedCount: 0,
+        downloadedCount: 0,
+        deletedLocallyCount: 0,
+        markedDeletedRemotelyCount: 0,
+        conflictsCount: 0,
+        revision: zoneForGuard?.lastSyncedRevision ?? cfgForGuard.lastSyncedRevision ?? 0,
+        completedAt: new Date().toISOString(),
+      };
+    }
 
     this.setProgress('SCANNING', 0, 0, syncFolderPath, 'Đang quét thư mục cục bộ...');
-    // 1. Scan local folder to make sure local list-file.md is completely fresh
+    // 1. Scan local folder without prematurely recreating a deleted folder or mutating disk list-file before guard checks
     const { doc: localDoc } = await this.fileIndexer.scanAndSyncLocalListFile(
       syncFolderPath,
       deviceName,
+      { createIfMissing: !hasSyncedHistory, writeLocalList: false },
     );
 
     this.setProgress('PREPARING', 0, 0, null, 'Đang đọc chỉ mục từ Google Drive...');
@@ -1025,6 +1723,42 @@ export class SyncCoordinator extends EventEmitter {
 
     // 3. Diff local entries vs remote list-file.md using 3-way baselineHashes
     const diff = diffListFiles(localDoc.entries, remoteDoc, baselineHashes);
+    if (!options?.bypassMassDeleteGuard) {
+      const guard = evaluateMassDeleteGuard({ baselineHashes, diff });
+      if (guard.triggered) {
+        this.setSafetyAlert({
+          zoneId,
+          zoneName: zoneNameForGuard,
+          localFolderPath: syncFolderPath,
+          kind: 'MASS_DELETE_GUARD',
+          detectedAt: new Date().toISOString(),
+          message: buildZoneSafetyAlertMessage(
+            'MASS_DELETE_GUARD',
+            zoneNameForGuard,
+            guard.baselineCount,
+            guard.missingCount,
+            guard.addedCount,
+          ),
+          baselineCount: guard.baselineCount,
+          missingCount: guard.missingCount,
+          addedCount: guard.addedCount,
+          sampleMissingPaths: guard.missingPaths.slice(0, 10),
+          sampleAddedPaths: guard.addedPaths.slice(0, 10),
+        });
+        return {
+          reason: `${reason}_PAUSED_MASS_DELETE`,
+          uploadedCount: 0,
+          downloadedCount: 0,
+          deletedLocallyCount: 0,
+          markedDeletedRemotelyCount: 0,
+          conflictsCount: 0,
+          revision: zoneForGuard?.lastSyncedRevision ?? remoteDoc.revision ?? 0,
+          completedAt: new Date().toISOString(),
+        };
+      }
+    }
+    this.clearSafetyAlert(zoneId);
+
     this.setProgress('PREPARING', 0, 0, null, 'Đang tính toán thay đổi cần đồng bộ...');
 
     let syncedDevicesAckChanged = false;

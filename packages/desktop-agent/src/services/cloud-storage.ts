@@ -31,6 +31,7 @@ export interface CloudStorageProvider {
   readZonesRegistry?(): Promise<ZonesRegistryDocument>;
   writeZonesRegistry?(doc: ZonesRegistryDocument): Promise<void>;
   ensureZoneFolder?(zoneId: string, zoneName: string): Promise<string>;
+  deleteZoneData?(zoneId: string, driveFolderId?: string | null): Promise<void>;
 }
 
 /**
@@ -123,6 +124,17 @@ export class InMemoryCloudProvider implements CloudStorageProvider {
 
   public async ensureZoneFolder(zoneId: string, _zoneName: string): Promise<string> {
     return `mem_folder_${zoneId}`;
+  }
+
+  public async deleteZoneData(zoneId: string): Promise<void> {
+    if (!zoneId || zoneId === DEFAULT_ZONE_ID) return;
+    this.zoneListFiles.delete(zoneId);
+    for (const [blobId, zId] of [...this.blobZoneMap.entries()]) {
+      if (zId === zoneId) {
+        this.blobs.delete(blobId);
+        this.blobZoneMap.delete(blobId);
+      }
+    }
   }
 
   public getStoredFileCount(zoneId?: string): number {

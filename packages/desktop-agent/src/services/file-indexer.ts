@@ -57,11 +57,33 @@ export class FileIndexer {
     await fs.rename(tmpFile, targetFile);
   }
 
+  public async directoryExists(targetPath: string): Promise<boolean> {
+    try {
+      const st = await fs.stat(targetPath);
+      return st.isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
   public async scanAndSyncLocalListFile(
     syncFolderPath: string,
     deviceName: string,
+    options?: { createIfMissing?: boolean; writeLocalList?: boolean },
   ): Promise<{ doc: ListFileDocument; changed: boolean }> {
-    await fs.mkdir(syncFolderPath, { recursive: true });
+    const createIfMissing = options?.createIfMissing !== false;
+    const writeLocalList = options?.writeLocalList !== false;
+
+    if (createIfMissing) {
+      await fs.mkdir(syncFolderPath, { recursive: true });
+    } else if (!(await this.directoryExists(syncFolderPath))) {
+      const err = new Error(
+        `Thư mục đồng bộ không tồn tại: "${syncFolderPath}".`,
+      ) as NodeJS.ErrnoException;
+      err.code = 'MISSING_LOCAL_FOLDER';
+      throw err;
+    }
+
     const listFilePath = path.join(syncFolderPath, LIST_FILE_NAME);
     const listFileExisted = await this.fileExists(listFilePath);
 
@@ -172,7 +194,7 @@ export class FileIndexer {
       entries: nextEntries,
     };
 
-    if (changed || !listFileExisted) {
+    if (writeLocalList && (changed || !listFileExisted)) {
       await this.writeLocalListFile(syncFolderPath, nextDoc);
     }
 
