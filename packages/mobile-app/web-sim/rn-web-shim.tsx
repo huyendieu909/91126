@@ -1,7 +1,15 @@
+/**
+ * Lớp shim nhẹ thay thế `react-native` khi chạy `packages/mobile-app/App.tsx` trong Android Dev Simulator trên trình duyệt.
+ * Giúp giữ nguyên mã nguồn React Native thuần mà không cần cài đặt toàn bộ `react-native-web`.
+ */
 import React from 'react';
 
 type AnyStyle = Record<string, unknown> | false | null | undefined | AnyStyle[];
 
+/**
+ * Gộp mảng style lồng nhau của React Native và chuyển đổi các thuộc tính đặc thù
+ * (`paddingHorizontal`, `paddingVertical`, `borderWidth`, `flex`...) sang CSS chuẩn cho DOM.
+ */
 function flattenStyle(input?: AnyStyle): React.CSSProperties {
   if (!input) return {};
   const merged: Record<string, unknown> = {};
@@ -45,6 +53,7 @@ function flattenStyle(input?: AnyStyle): React.CSSProperties {
         css.borderBottomStyle = 'solid';
         break;
       case 'flex':
+        // React Native `flex: 1` tương đương `flex: 1 1 0%` để co giãn đúng trong flex container web
         css.flex = typeof v === 'number' ? `${v} ${v} 0%` : v;
         break;
       default:
@@ -54,10 +63,12 @@ function flattenStyle(input?: AnyStyle): React.CSSProperties {
   return css as React.CSSProperties;
 }
 
+/** Shim `StatusBar` cung cấp chiều cao giả lập thanh trạng thái Android. */
 export const StatusBar = {
   currentHeight: 28,
 };
 
+/** Shim `Platform` luôn báo `OS === 'web'` để kích hoạt nhánh Web Simulator trong `platform-fs.ts`. */
 export const Platform = {
   OS: 'web' as const,
   select<T>(specifics: { web?: T; android?: T; default?: T }): T | undefined {
@@ -65,6 +76,7 @@ export const Platform = {
   },
 };
 
+/** Shim `StyleSheet` giữ nguyên object style và cung cấp `absoluteFill`. */
 export const StyleSheet = {
   absoluteFill: {
     position: 'absolute' as const,
@@ -78,6 +90,7 @@ export const StyleSheet = {
   },
 };
 
+/** Shim `AppState` ánh xạ sự kiện `visibilitychange` của tab trình duyệt sang `'active'` / `'background'`. */
 export const AppState = {
   currentState: 'active',
   addEventListener(_type: 'change', handler: (state: string) => void) {
@@ -93,18 +106,21 @@ export const AppState = {
   },
 };
 
+/** Shim `BackHandler` (no-op trên trình duyệt vì không có nút Back phần cứng Android). */
 export const BackHandler = {
   addEventListener(_eventName: 'hardwareBackPress', _handler: () => boolean) {
     return { remove() {} };
   },
 };
 
+/** Shim `Linking` mở URL ở tab mới trên trình duyệt. */
 export const Linking = {
   async openURL(url: string): Promise<void> {
     window.open(url, '_blank', 'noopener,noreferrer');
   },
 };
 
+/** Shim `View` dùng `div` flex column mặc định giống Yoga layout của React Native. */
 export const View: React.FC<{
   style?: AnyStyle;
   children?: React.ReactNode;
@@ -123,6 +139,7 @@ export const View: React.FC<{
   </div>
 );
 
+/** Shim `SafeAreaView` chiếm trọn chiều cao khung màn hình giả lập. */
 export const SafeAreaView: React.FC<{
   style?: AnyStyle;
   children?: React.ReactNode;
@@ -142,6 +159,7 @@ export const SafeAreaView: React.FC<{
   </div>
 );
 
+/** Shim `Text` hỗ trợ `numberOfLines` bằng `-webkit-line-clamp`. */
 export const Text: React.FC<{
   style?: AnyStyle;
   numberOfLines?: number;
@@ -172,6 +190,7 @@ export const Text: React.FC<{
   );
 };
 
+/** Shim `TouchableOpacity` ánh xạ `onPress` -> `onClick` và `onLongPress` -> chuột phải (`onContextMenu`). */
 export const TouchableOpacity: React.FC<{
   style?: AnyStyle;
   disabled?: boolean;
@@ -207,6 +226,7 @@ export const TouchableOpacity: React.FC<{
   </button>
 );
 
+/** Shim `Pressable` dùng `div[role="button"]` cho backdrop hoặc vùng nhấn tùy biến. */
 export const Pressable: React.FC<{
   style?: AnyStyle | ((state: { pressed: boolean }) => AnyStyle);
   disabled?: boolean;
@@ -232,6 +252,7 @@ export const Pressable: React.FC<{
   );
 };
 
+/** Shim `TextInput` chuyển đổi linh hoạt giữa `<input>` và `<textarea>` khi `multiline` được bật. */
 export const TextInput: React.FC<{
   style?: AnyStyle;
   value?: string;
@@ -289,6 +310,7 @@ export const TextInput: React.FC<{
   );
 };
 
+/** Shim `Image` ánh xạ `resizeMode` của React Native sang `objectFit` của CSS. */
 export const Image: React.FC<{
   source: { uri: string } | number;
   style?: AnyStyle;
@@ -305,6 +327,7 @@ export const Image: React.FC<{
   />
 );
 
+/** Shim `Switch` dùng `<input type="checkbox">` với `accentColor`. */
 export const Switch: React.FC<{
   value?: boolean;
   onValueChange?: (val: boolean) => void;
@@ -322,6 +345,7 @@ export const Switch: React.FC<{
   />
 );
 
+/** Shim `ScrollView` hỗ trợ cuộn dọc hoặc ngang (`horizontal`). */
 export const ScrollView: React.FC<{
   style?: AnyStyle;
   contentContainerStyle?: AnyStyle;
@@ -351,6 +375,7 @@ export const ScrollView: React.FC<{
   </div>
 );
 
+/** Shim `FlatList` render danh sách trong vùng cuộn dọc, hỗ trợ `ListEmptyComponent`. */
 export function FlatList<T>({
   data,
   keyExtractor,
@@ -377,6 +402,7 @@ export function FlatList<T>({
   );
 }
 
+/** Shim `Modal` phủ tuyệt đối trong khung màn hình giả lập và hỗ trợ đóng bằng phím `Escape`. */
 export const Modal: React.FC<{
   visible?: boolean;
   transparent?: boolean;
@@ -411,6 +437,7 @@ export const Modal: React.FC<{
   );
 };
 
+/** Shim `ActivityIndicator` hiển thị vòng xoay CSS animation. */
 export const ActivityIndicator: React.FC<{
   color?: string;
   size?: 'small' | 'large' | number;

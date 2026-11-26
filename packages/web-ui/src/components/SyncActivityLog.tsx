@@ -1,12 +1,21 @@
+/**
+ * Component hiển thị danh sách nhật ký hoạt động đồng bộ theo thời gian thực.
+ */
 import React from 'react';
 import { Activity, AlertTriangle, CheckCircle2, Info, XCircle } from 'lucide-react';
 import type { SyncLogEntry } from '@foldersync/shared';
 
+/** Props cho bảng nhật ký đồng bộ. */
 interface SyncActivityLogProps {
+  /** Danh sách các bản ghi log mới nhất (thường được đẩy qua WebSocket). */
   logs: SyncLogEntry[];
 }
 
+/**
+ * Hiển thị luồng nhật ký đồng bộ trực tiếp kèm biểu tượng phân loại mức độ (SUCCESS/WARN/ERROR/INFO).
+ */
 export const SyncActivityLog: React.FC<SyncActivityLogProps> = ({ logs }) => {
+  /** Trả về icon và màu sắc tương ứng với mức độ nghiêm trọng của bản ghi log. */
   const renderIcon = (level: SyncLogEntry['level']) => {
     switch (level) {
       case 'SUCCESS':

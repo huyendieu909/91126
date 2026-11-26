@@ -1,3 +1,8 @@
+/**
+ * Entry point trình giả lập Android Dev Simulator chạy trên trình duyệt (cổng 8390).
+ * Bọc `packages/mobile-app/App.tsx` trong khung điện thoại ảo và cung cấp modal chọn thư mục Linux
+ * thay thế cho Android Storage Access Framework (SAF).
+ */
 import React, { useEffect, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import MobileApp from '../App';
@@ -7,12 +12,17 @@ interface PickerRequest {
   resolve: (chosen: string | null) => void;
 }
 
+/**
+ * Khung giao diện giả lập điện thoại Android trên web, hỗ trợ mở PC Dashboard,
+ * reset dữ liệu localStorage và giả lập hộp thoại chọn thư mục SAF.
+ */
 const SimulatorShell: React.FC = () => {
   const [pickerReq, setPickerReq] = useState<PickerRequest | null>(null);
   const [folderInput, setFolderInput] = useState('/tmp/foldersync-android-sim');
   const [subDirs, setSubDirs] = useState<Array<{ name: string; path: string }>>([]);
   const [parentDir, setParentDir] = useState<string | null>(null);
 
+  /** Gọi API dev-fs của Vite để liệt kê thư mục con trên máy Linux phục vụ duyệt nhanh. */
   const loadBrowse = async (targetPath: string) => {
     try {
       const res = await fetch(
@@ -33,6 +43,7 @@ const SimulatorShell: React.FC = () => {
   };
 
   useEffect(() => {
+    // Gắn hook toàn cục để `requestSyncDirectoryUri` trong `platform-fs.ts` mở modal giả lập SAF thay vì `window.prompt`
     (
       window as unknown as {
         __pickMobileSimFolder?: (label?: string) => Promise<string | null>;
@@ -50,6 +61,7 @@ const SimulatorShell: React.FC = () => {
     };
   }, []);
 
+  /** Xóa cấu hình giả lập trong localStorage và tải lại trang để test luồng cài đặt lần đầu. */
   const handleResetApp = () => {
     window.localStorage.removeItem('foldersync_mobile_config_v1');
     window.location.reload();

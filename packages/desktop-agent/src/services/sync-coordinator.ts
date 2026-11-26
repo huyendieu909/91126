@@ -1,3 +1,11 @@
+/**
+ * @module sync-coordinator
+ * Bộ điều phối đồng bộ trung tâm (SyncCoordinator) của Desktop Agent:
+ * - Quản lý trạng thái đồng bộ, hàng đợi chống chạy chồng chéo và baseline 3 chiều (`sync-state.json`).
+ * - Vận hành vòng lặp kiểm tra nền (`pollRemoteChangesOnce`) và phản ứng với watcher/Telegram.
+ * - Quản lý vòng đời đa vùng (multi-zone), bỏ phiếu đồng thuận xóa vùng (quorum >= 2/3) và 5 hành động xử lý cảnh báo an toàn.
+ * - Thực thi chu kỳ đồng bộ 5 pha (`performSyncCycle`), bao gồm Ephemeral Relay Auto-Purge và Tombstone GC.
+ */
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -40,12 +48,14 @@ import type {
   TelegramService,
 } from './telegram-service.js';
 
+/** Bản ghi baseline SHA-256 và thư mục gắn với từng vùng đồng bộ để phục vụ 3-way diff. */
 interface ZoneBaselineRecord {
   folderPath: string | null;
   baselineHashes: Record<string, string>;
   lastSyncedAt: string | null;
 }
 
+/** Cấu trúc trạng thái đồng bộ bền vững lưu tại `sync-state.json` (gồm baseline tổng và baseline theo từng vùng). */
 interface PersistedSyncState {
   folderPath: string | null;
   baselineHashes: Record<string, string>;
@@ -53,11 +63,16 @@ interface PersistedSyncState {
   zoneBaselines?: Record<string, ZoneBaselineRecord>;
 }
 
+/**
+ * Điều phối viên trung tâm cho toàn bộ luồng đồng bộ 2 chiều, quản lý đa vùng và bảo vệ dữ liệu cục bộ.
+ */
 export class SyncCoordinator extends EventEmitter {
   private isSyncing = false;
   private isPollingBg = false;
   private bgTimer: NodeJS.Timeout | null = null;
+  // Cờ tạm chặn listener `folderChanged` / `indexUpdated` khi chính coordinator đang chủ động chuyển thư mục (tránh trigger sync kép).
   private suppressFolderSwitchEvent = false;
+  // Lưu lý do sync phát sinh trong lúc đang bận `isSyncing` để chạy bù ngay sau khi chu kỳ hiện tại kết thúc.
   private pendingSyncReason: string | null = null;
   private lastSyncedAt: string | null = null;
   private lastError: string | null = null;
@@ -172,6 +187,10 @@ export class SyncCoordinator extends EventEmitter {
     return [...this.safetyAlerts.values()];
   }
 
+  /**
+   * Lấy bản đồ hash baseline của một vùng (chỉ dùng khi đường dẫn thư mục khớp với bản ghi đã lưu).
+   * Ưu tiên `zoneBaselines[zoneId]`, fallback sang `baselineHashes` cấp cao nhất để tương thích ngược với state cũ.
+   */
   private getZoneBaselineHashes(
     persistedState: PersistedSyncState,
     zoneId: string,
@@ -219,6 +238,7 @@ export class SyncCoordinator extends EventEmitter {
     }
   }
 
+  /** Xử lý khi watcher phát hiện thư mục gốc của vùng đột ngột biến mất (chỉ bật cảnh báo nếu vùng đã từng sync). */
   private async handleWatcherFolderMissing(evt: FolderMissingEvent): Promise<void> {
     const cfg = await this.configService.loadConfig();
     const resolvedEvt = path.resolve(evt.folderPath);
@@ -260,7 +280,14 @@ export class SyncCoordinator extends EventEmitter {
     });
   }
 
+  /**
+   * Thực hiện một lượt kiểm tra nền cho tất cả các vùng đang tham gia (`joined: true`):
+   * - Kiểm tra thư mục cục bộ còn tồn tại không; nếu mất thì kích hoạt `MISSING_LOCAL_FOLDER`, nếu có lại thì tự gỡ alert & gắn lại watcher.
+   * - Đọc `list-file.md` trên Cloud (bỏ qua vùng đang có safety alert) và kích hoạt `syncZone` nếu có revision mới,
+   *   máy chưa có tên trong `knownDevices`, hoặc còn tác vụ chờ (tải file, `requestUpload`, dọn relay/tombstone).
+   */
   public async pollRemoteChangesOnce(): Promise<boolean> {
+    // Tránh chạy chồng chéo khi đang có chu kỳ sync hoặc một lượt poll khác chưa xong.
     if (this.isSyncing || this.isPollingBg) return false;
     this.isPollingBg = true;
     let triggered = false;
@@ -332,6 +359,7 @@ export class SyncCoordinator extends EventEmitter {
           continue;
         }
 
+        // Nếu thư mục bị mất trước đó đã được người dùng khôi phục lại, tự động gỡ cảnh báo và gắn lại watcher.
         const existingAlert = this.safetyAlerts.get(target.zoneId);
         if (existingAlert?.kind === 'MISSING_LOCAL_FOLDER') {
           this.clearSafetyAlert(target.zoneId);
@@ -343,6 +371,7 @@ export class SyncCoordinator extends EventEmitter {
       if (!cloudReady) return false;
 
       for (const target of targets) {
+        // Không tự động sync các vùng đang bị tạm dừng bởi Safety Guard để chờ người dùng chọn hướng xử lý.
         if (this.safetyAlerts.has(target.zoneId)) {
           continue;
         }
@@ -352,6 +381,8 @@ export class SyncCoordinator extends EventEmitter {
         const knownList = remoteDoc.knownDevices ?? [];
         const missingSelfInKnown = !knownList.includes(cfg.deviceName);
         const revChanged = remoteDoc.revision > target.lastRev;
+        // Cần sync nếu còn entry chưa ack máy này, có máy khác yêu cầu đẩy lại (@NEED_UPLOAD),
+        // hoặc mọi thiết bị đã nhận đủ để dọn file tạm trên Drive / dòng DELETED.
         const hasPendingForSelf = remoteDoc.entries.some((e) => {
           const synced = e.syncedDevices ?? [e.updatedBy];
           if (!synced.includes(cfg.deviceName)) return true;
@@ -422,6 +453,7 @@ export class SyncCoordinator extends EventEmitter {
     }
   }
 
+  /** Chạy tập tác vụ bất đồng bộ với worker pool giới hạn `concurrency` để tránh quá tải I/O và Drive API. */
   private async runWithConcurrency<T>(
     items: T[],
     concurrency: number,
@@ -480,8 +512,10 @@ export class SyncCoordinator extends EventEmitter {
     }
   }
 
+  /** Khởi chạy đồng bộ thủ công hoặc theo sự kiện cho vùng active và các vùng khác đã tham gia. */
   public async syncNow(reason = 'MANUAL'): Promise<SyncRunSummary | null> {
     if (this.isSyncing) {
+      // Ghi nhận lý do mới nhất để chạy tiếp một lượt ngay sau khi chu kỳ hiện tại hoàn tất.
       this.pendingSyncReason = reason;
       return this.lastSummary;
     }
@@ -553,6 +587,11 @@ export class SyncCoordinator extends EventEmitter {
     }
   }
 
+  /**
+   * Khám phá và hợp nhất danh sách vùng giữa `zones-registry.json` trên Cloud với cấu hình cục bộ:
+   * - Tự động đăng ký vùng mặc định lên registry nếu máy đã cấu hình nhưng Cloud chưa có.
+   * - Gỡ khỏi danh sách cục bộ những vùng non-default đã bị xóa trên Cloud do đạt đồng thuận >= 2/3.
+   */
   public async discoverZones(): Promise<LocalZoneBinding[]> {
     const cfg = await this.configService.loadConfig();
     const localMap = new Map<string, LocalZoneBinding>();
@@ -664,6 +703,7 @@ export class SyncCoordinator extends EventEmitter {
     return mergedZones;
   }
 
+  /** Ngăn không cho hai vùng đồng bộ cùng trỏ vào một thư mục vật lý để tránh ghi đè `list-file.md` của nhau. */
   private assertFolderNotBoundToOtherZone(
     rawPath: string,
     strategy: ExistingDataStrategy | undefined,
@@ -687,6 +727,7 @@ export class SyncCoordinator extends EventEmitter {
     }
   }
 
+  /** Tạo vùng đồng bộ mới, chuẩn bị thư mục cục bộ/Drive, đăng ký lên `zones-registry.json` và chạy sync lần đầu. */
   public async createZone(params: {
     zoneName: string;
     description?: string;
@@ -794,6 +835,7 @@ export class SyncCoordinator extends EventEmitter {
     return latestCfg.zones?.find((z) => z.zoneId === zoneId) ?? newBinding;
   }
 
+  /** Tham gia một vùng đã có trên Cloud, gắn vào thư mục cục bộ và cập nhật `memberDevices` lên registry. */
   public async joinZone(params: {
     zoneId: string;
     localFolderPath: string;
@@ -887,6 +929,11 @@ export class SyncCoordinator extends EventEmitter {
     return latestCfg.zones?.find((z) => z.zoneId === params.zoneId) ?? joinedBinding;
   }
 
+  /**
+   * Dọn sẵn các file tạm trên Cloud (`driveFileId !== '-'`) và các dòng tombstone `DELETED`
+   * khi mọi thiết bị còn lại trong `knownDevices` (>= 2) đều đã đồng bộ xong.
+   * Dùng ngay sau khi thiết bị rời vùng hoặc bị gỡ khỏi vùng để giải phóng dung lượng Cloud kịp thời.
+   */
   private async purgeReadyEntriesOnCloud(doc: ListFileDocument): Promise<{
     doc: ListFileDocument;
     purgedRelayCount: number;
@@ -949,6 +996,10 @@ export class SyncCoordinator extends EventEmitter {
     };
   }
 
+  /**
+   * Rời khỏi một vùng đồng bộ: gỡ tên thiết bị khỏi `memberDevices`, `deleteVotes` và `knownDevices`.
+   * Nếu việc rút bớt thành viên làm số phiếu xóa hiện có đạt ngưỡng đồng thuận >= 2/3, tự động xóa vùng trên Cloud.
+   */
   public async leaveZone(zoneId: string): Promise<LocalZoneBinding[]> {
     const cfg = await this.configService.loadConfig();
     let zones = [...(cfg.zones ?? [])];
@@ -1035,6 +1086,10 @@ export class SyncCoordinator extends EventEmitter {
     return zones;
   }
 
+  /**
+   * Gỡ danh sách thiết bị khỏi vùng (ví dụ thiết bị cũ không còn dùng), đồng thời đánh giá lại quorum xóa vùng
+   * và dọn ngay các file tạm/tombstone đang bị kẹt chờ các thiết bị đó.
+   */
   public async removeZoneDevices(
     zoneId: string,
     deviceNames: string[],
@@ -1158,6 +1213,10 @@ export class SyncCoordinator extends EventEmitter {
     };
   }
 
+  /**
+   * Thực thi xóa vùng khi đạt đủ đồng thuận >= 2/3: xóa thư mục vùng trên Drive và gỡ khỏi `zones-registry.json`,
+   * nhưng luôn giữ nguyên toàn bộ dữ liệu trên ổ cứng máy người dùng.
+   */
   private async executeZoneDeletion(
     zoneId: string,
     existingReg: ZonesRegistryDocument | null,
@@ -1215,6 +1274,7 @@ export class SyncCoordinator extends EventEmitter {
     return remainingZones;
   }
 
+  /** Đổi tên hiển thị của vùng đồng bộ trên cả `zones-registry.json` (Cloud) và config cục bộ. */
   public async renameZone(zoneId: string, newZoneName: string): Promise<LocalZoneBinding> {
     const trimmed = newZoneName.trim();
     if (!trimmed) {
@@ -1247,6 +1307,10 @@ export class SyncCoordinator extends EventEmitter {
     return updatedZone;
   }
 
+  /**
+   * Bỏ phiếu (hoặc rút phiếu) xóa một vùng non-default theo cơ chế đồng thuận >= 2/3 thành viên.
+   * Khi `quorum.reached === true`, lập tức gọi `executeZoneDeletion` để xóa vùng trên Cloud.
+   */
   public async voteDeleteZone(
     zoneId: string,
     approve = true,
@@ -1342,6 +1406,7 @@ export class SyncCoordinator extends EventEmitter {
     };
   }
 
+  /** Chuyển vùng đang hoạt động (active zone) sang `zoneId` và cập nhật lại thư mục theo dõi của watcher. */
   public async activateZone(zoneId: string): Promise<LocalZoneBinding> {
     const cfg = await this.configService.loadConfig();
     const target = (cfg.zones ?? []).find((z) => z.zoneId === zoneId);
@@ -1360,6 +1425,14 @@ export class SyncCoordinator extends EventEmitter {
     return target;
   }
 
+  /**
+   * Xử lý cảnh báo an toàn (Safety Alert) của một vùng theo 5 hành động người dùng chọn:
+   * 1. `LEAVE_ZONE`: rời vùng và gỡ cảnh báo.
+   * 2. `RECREATE_AND_RESTORE`: tạo lại thư mục bị mất, xóa baseline để tải lại toàn bộ từ Cloud.
+   * 3. `REBIND_FOLDER`: gắn vùng sang thư mục mới, reset baseline & revision về 0.
+   * 4. `CONFIRM_REPLACE_DELETE`: xác nhận cố ý xóa hàng loạt, cho phép sync vượt qua Mass Delete Guard.
+   * 5. `RESTORE_MISSING_KEEP_NEW`: giữ file mới trên đĩa, xóa key bị thiếu khỏi baseline & tombstone cục bộ để khôi phục phần bị mất từ Cloud.
+   */
   public async resolveSafetyAlert(
     zoneId: string,
     action: ZoneSafetyResolutionAction,
@@ -1580,6 +1653,7 @@ export class SyncCoordinator extends EventEmitter {
     throw new Error(`Hành động xử lý an toàn không hợp lệ: ${String(action)}`);
   }
 
+  /** Thực thi một chu kỳ đồng bộ đầy đủ cho riêng `zoneId` (có khóa `isSyncing` chống chạy song song). */
   public async syncZone(
     zoneId: string,
     reason = 'MANUAL_ZONE',
@@ -1634,6 +1708,16 @@ export class SyncCoordinator extends EventEmitter {
     }
   }
 
+  /**
+   * Chu kỳ đồng bộ 2 chiều cốt lõi gồm 5 pha cho một vùng:
+   * - Kiểm tra trước (Pre-check): phát hiện thư mục cục bộ bị mất nếu vùng đã có lịch sử sync (`MISSING_LOCAL_FOLDER`).
+   * - Pha 1: Quét thư mục cục bộ (chỉ đọc, chưa ghi `list-file.md` ra đĩa trước khi qua guard).
+   * - Pha 2: Đọc `list-file.md` trên Cloud và hợp nhất danh sách `knownDevices`.
+   * - Pha 3: Tính 3-way diff theo `baselineHashes`, chạy Mass Delete Guard và ghi nhận ACK `syncedDevices`.
+   * - Pha 4 (4A..4G): Xử lý xung đột, tải về, xóa cục bộ, đẩy lên, đẩy lại theo yêu cầu relay, đánh dấu xóa lên Cloud,
+   *   và Ephemeral Relay Auto-Purge / Tombstone GC.
+   * - Pha 5: Chốt `list-file.md` (Cloud & local), cập nhật `baselineHashes`, gửi thông báo Telegram và lưu config.
+   */
   private async performSyncCycle(
     syncFolderPath: string,
     deviceName: string,
@@ -1650,6 +1734,8 @@ export class SyncCoordinator extends EventEmitter {
     const hasSyncedHistory =
       baselineCount > 0 || (zoneForGuard?.lastSyncedRevision ?? cfgForGuard.lastSyncedRevision ?? 0) > 0;
 
+    // Kiểm tra trước khi quét: nếu thư mục gốc biến mất nhưng máy đã từng sync trước đó,
+    // phải dừng ngay và bật cảnh báo `MISSING_LOCAL_FOLDER` thay vì tạo thư mục rỗng rồi xóa nhầm toàn bộ Cloud.
     const dirExists = await this.fileIndexer.directoryExists(syncFolderPath);
     if (!dirExists && hasSyncedHistory) {
       this.setSafetyAlert({
@@ -1723,6 +1809,7 @@ export class SyncCoordinator extends EventEmitter {
 
     // 3. Diff local entries vs remote list-file.md using 3-way baselineHashes
     const diff = diffListFiles(localDoc.entries, remoteDoc, baselineHashes);
+    // Chặn xóa nhầm hàng loạt khi phần lớn file trong baseline đột ngột biến mất (ví dụ đổi nhầm ổ đĩa/thư mục).
     if (!options?.bypassMassDeleteGuard) {
       const guard = evaluateMassDeleteGuard({ baselineHashes, diff });
       if (guard.triggered) {
@@ -1761,6 +1848,8 @@ export class SyncCoordinator extends EventEmitter {
 
     this.setProgress('PREPARING', 0, 0, null, 'Đang tính toán thay đổi cần đồng bộ...');
 
+    // Ghi nhận ACK (`syncedDevices`) cho các entry đã khớp hash cục bộ hoặc đã xóa xong trên máy này,
+    // làm cơ sở cho bước 4G (Ephemeral Relay Auto-Purge & Tombstone GC) biết khi nào mọi thiết bị đã nhận đủ.
     let syncedDevicesAckChanged = false;
     const finalEntriesMap = new Map<string, FileIndexEntry>();
     for (const entry of remoteDoc.entries) {
@@ -2021,6 +2110,8 @@ export class SyncCoordinator extends EventEmitter {
     await this.runWithConcurrency(diff.toDownload, this.transferConcurrency, async (remoteEntry) => {
       const dlKey = `dl:${remoteEntry.relativePath}`;
       if (!remoteEntry.driveFileId || remoteEntry.driveFileId === '-') {
+        // File tạm trên trạm trung chuyển đã tự hủy (`driveFileId === '-'`): gắn `requestUpload: true` (@NEED_UPLOAD)
+        // và loại máy này khỏi `syncedDevices` để một thiết bị còn giữ bản gốc đẩy lại tạm thời ở pha 4E.
         const filteredSynced = (remoteEntry.syncedDevices ?? [remoteEntry.updatedBy]).filter(
           (d) => d !== deviceName,
         );
@@ -2049,6 +2140,7 @@ export class SyncCoordinator extends EventEmitter {
       const expectedBytes = remoteEntry.size ?? 0;
       tracker.startTransfer(dlKey, 'DOWNLOADING', remoteEntry.relativePath, expectedBytes, dlMessage);
 
+      // Bọc `withWriteLock` để FolderWatcher bỏ qua sự kiện ghi/xóa do chính engine thực hiện, chống vòng lặp sync.
       await this.folderWatcher.withWriteLock(remoteEntry.relativePath, async () => {
         await this.downloadEntryAtomically(syncFolderPath, remoteEntry, (loaded, total) => {
           tracker.updateTransfer(
@@ -2134,6 +2226,7 @@ export class SyncCoordinator extends EventEmitter {
           },
         );
       } catch (err) {
+        // File tạm của phần mềm khác (Word/Excel/download...) có thể tự biến mất trước khi kịp upload -> bỏ qua an toàn thay vì làm gãy cả chu kỳ.
         if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
           tracker.completeTask(
             upKey,
@@ -2253,6 +2346,7 @@ export class SyncCoordinator extends EventEmitter {
     }
 
     // 4G. Ephemeral Relay Auto-Purge & DELETED Tombstone Cleanup once all knownDevices (>= 2) have synced!
+    // Chỉ dọn khi vùng có >= 2 thiết bị đã biết để tránh trường hợp thiết bị đầu tiên tự xóa bản tạm trên Drive trước khi máy thứ hai kịp tham gia.
     if (knownDevices.length >= 2) {
       for (const entry of [...finalEntriesMap.values()]) {
         const syncedList = entry.syncedDevices ?? [entry.updatedBy];
@@ -2313,6 +2407,8 @@ export class SyncCoordinator extends EventEmitter {
       newDeviceJoined ||
       (!remoteExisting && finalEntriesMap.size > 0);
 
+    // Chỉ tăng `revision` khi có thay đổi nội dung thực sự đẩy lên (`pushedChanges`),
+    // còn các cập nhật ACK/dọn relay thuần túy giữ nguyên revision để tránh kích hoạt thông báo thừa.
     const nowIso = new Date().toISOString();
     const nextRevision = pushedChanges ? remoteDoc.revision + 1 : remoteDoc.revision;
 
@@ -2374,6 +2470,8 @@ export class SyncCoordinator extends EventEmitter {
 
     await this.fileIndexer.writeLocalListFile(syncFolderPath, finalDoc);
 
+    // Chỉ đưa vào `baselineHashes` những file mà máy này thực sự đang giữ trên đĩa (`hasFileLocally`),
+    // tránh hiểu nhầm ở chu kỳ sau rằng file chưa kịp tải về đã bị người dùng xóa.
     const nextBaseline: Record<string, string> = {};
     for (const entry of finalDoc.entries) {
       const hasFileLocally = !entry.syncedDevices || entry.syncedDevices.includes(deviceName);
@@ -2458,6 +2556,7 @@ export class SyncCoordinator extends EventEmitter {
     };
   }
 
+  /** Tải file vào `.foldersync-tmp` rồi `rename` sang đích để đảm bảo ghi atomic (không lộ file đang tải dở cho watcher/app khác) và giữ nguyên `mtime`. */
   private async downloadEntryAtomically(
     syncFolderPath: string,
     entry: FileIndexEntry,
@@ -2494,6 +2593,7 @@ export class SyncCoordinator extends EventEmitter {
     this.emit('logAdded', entry);
   }
 
+  /** Đọc trạng thái baseline từ `sync-state.json`; trả về state rỗng nếu chưa tồn tại hoặc file bị hỏng. */
   private async loadSyncState(): Promise<PersistedSyncState> {
     try {
       const raw = await fs.readFile(this.stateFilePath, 'utf-8');
@@ -2507,6 +2607,7 @@ export class SyncCoordinator extends EventEmitter {
     }
   }
 
+  /** Ghi `sync-state.json` theo cơ chế atomic (ghi file `.tmp` rồi `rename`) để tránh hỏng dữ liệu khi mất điện/tắt đột ngột. */
   private async saveSyncState(state: PersistedSyncState): Promise<void> {
     await fs.mkdir(path.dirname(this.stateFilePath), { recursive: true });
     const tmp = `${this.stateFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;

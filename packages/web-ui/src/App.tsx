@@ -1,3 +1,8 @@
+/**
+ * Component gốc của Web Dashboard FolderSync.
+ * Quản lý trạng thái toàn cục (cấu hình, tiến độ đồng bộ, cảnh báo Safety Guard, danh sách vùng,
+ * bảng chỉ mục list-file.md, nhật ký realtime qua WebSocket) và điều phối màn hình Onboarding/Dashboard.
+ */
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   FolderSync,
@@ -31,6 +36,9 @@ import { IntegrationsPanel } from './components/IntegrationsPanelAdapter';
 import { SyncActivityLog } from './components/SyncActivityLog';
 import { SyncZonesPanel } from './components/SyncZonesPanel';
 
+/**
+ * Giao diện chính của ứng dụng Web Dashboard.
+ */
 export const App: React.FC = () => {
   const [config, setConfig] = useState<PublicAppConfig | null>(null);
   const [indexDoc, setIndexDoc] = useState<ListFileDocument | null>(null);
@@ -46,6 +54,10 @@ export const App: React.FC = () => {
   const [rebindAlertZoneId, setRebindAlertZoneId] = useState<string | null>(null);
   const lastActiveZoneRef = React.useRef<string | null>(null);
 
+  /**
+   * Tải đồng thời cấu hình, chỉ mục `list-file.md`, trạng thái đồng bộ và log gần nhất từ agent.
+   * Tự động đồng bộ lại `viewedZoneId` nếu `activeZoneId` vừa được đổi ở nơi khác.
+   */
   const refreshAll = useCallback(async (overrideZoneId?: string | null) => {
     try {
       const cfg = await api.getConfig();
@@ -53,6 +65,8 @@ export const App: React.FC = () => {
       let effectiveZoneId =
         overrideZoneId !== undefined ? overrideZoneId : viewedZoneId;
 
+      // Nếu vùng đang kích hoạt (activeZoneId) thay đổi (ví dụ user bấm "Xem vùng" ở SyncZonesPanel),
+      // reset viewedZoneId để bảng chỉ mục đi theo vùng vừa chọn
       if (
         overrideZoneId === undefined &&
         lastActiveZoneRef.current !== null &&
@@ -85,13 +99,16 @@ export const App: React.FC = () => {
   }, [refreshAll]);
 
   useEffect(() => {
+    // Đăng ký kênh WebSocket để cập nhật tiến độ, log và cảnh báo an toàn ngay lập tức mà không cần poll
     const unsubscribe = subscribeAgentEvents((msg) => {
       if (msg.type === 'logAdded') {
         const entry = msg.payload as SyncLogEntry;
+        // Giới hạn tối đa 150 dòng log trong bộ nhớ UI để giữ mượt khi chạy lâu
         setLogs((prev) => [entry, ...prev.slice(0, 149)]);
       } else if (msg.type === 'syncProgress') {
         setSyncProgress((msg.payload as SyncProgress | null) ?? null);
       } else if (msg.type === 'safetyAlertChanged') {
+        // Cập nhật ngay danh sách cảnh báo Safety Guard để banner hiện/ẩn tức thì
         const nextAlerts = (msg.payload as ZoneSafetyAlert[] | undefined) ?? [];
         setSyncStatus((prev) => (prev ? { ...prev, safetyAlerts: nextAlerts } : prev));
       } else if (msg.type === 'syncStarted') {
@@ -107,6 +124,7 @@ export const App: React.FC = () => {
       }
     });
 
+    // Lắng nghe thông báo từ popup Google OAuth khi đăng nhập thành công để làm mới trạng thái kết nối
     const onWindowMessage = (event: MessageEvent) => {
       if (event.data && (event.data as { type?: string }).type === 'GOOGLE_AUTH_SUCCESS') {
         void refreshAll();
@@ -120,6 +138,7 @@ export const App: React.FC = () => {
     };
   }, [refreshAll]);
 
+  /** Kích hoạt đồng bộ thủ công và làm mới toàn bộ dữ liệu sau khi hoàn tất. */
   const handleManualSync = async () => {
     setTriggeringSync(true);
     try {
@@ -130,6 +149,10 @@ export const App: React.FC = () => {
     }
   };
 
+  /**
+   * Gửi hành động giải quyết cảnh báo Safety Guard (khôi phục thư mục, gán thư mục mới,
+   * khôi phục file cũ hoặc xác nhận thay thế/xóa hàng loạt).
+   */
   const handleResolveSafetyAlert = async (
     alert: ZoneSafetyAlert,
     action: ZoneSafetyResolutionAction,
@@ -255,6 +278,8 @@ export const App: React.FC = () => {
               (fileBytesTotal > 0
                 ? Math.min(100, Math.round((fileBytesDone / fileBytesTotal) * 100))
                 : overallPercent);
+            // Chỉ tách Dual-Bar (Tiến độ tổng + File đang xử lý) khi có nhiều hơn 1 file;
+            // nếu chỉ có 0-1 file thì gộp thành 1 thanh đơn cho gọn giao diện
             const showDualBars = overallTotal > 1;
 
             return (
@@ -362,6 +387,7 @@ export const App: React.FC = () => {
           })()}
 
         {/* Safety Guard Alerts Banner */}
+        {/* Hiển thị cảnh báo tạm dừng vùng khi phát hiện mất thư mục cục bộ hoặc xóa hàng loạt bất thường */}
         {(syncStatus?.safetyAlerts?.length ?? 0) > 0 && (
           <div className="space-y-3">
             {syncStatus!.safetyAlerts!.map((alert) => {

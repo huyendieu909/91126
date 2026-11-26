@@ -1,3 +1,8 @@
+/**
+ * Cấu hình Vite dành riêng cho trình giả lập Android (Mobile Web Simulator) trên cổng 8390.
+ * Cung cấp middleware `/__mobile_dev_fs/*` giả lập hệ thống tệp (SAF) trên ổ đĩa cục bộ
+ * và alias các module React Native / Expo sang bản shim chạy được trên trình duyệt.
+ */
 import fs from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -12,6 +17,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
 const mobileWebRoot = path.resolve(__dirname, '../mobile-app/web-sim');
 
+/**
+ * Đọc biến môi trường từ `.env` ở gốc repo và `packages/mobile-app/.env`
+ * để bơm thông tin Google OAuth cho trình giả lập mobile khi chạy Vite.
+ */
 function readEnvVarsFromFiles(): Record<string, string> {
   const result: Record<string, string> = {};
   const files = [
@@ -44,6 +53,7 @@ function readEnvVarsFromFiles(): Record<string, string> {
   return result;
 }
 
+/** Đọc toàn bộ body JSON/text từ HTTP IncomingMessage của Vite dev server. */
 function readRequestBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -53,12 +63,17 @@ function readRequestBody(req: IncomingMessage): Promise<string> {
   });
 }
 
+/** Ghi phản hồi JSON chuẩn UTF-8 cho các endpoint của middleware giả lập FS. */
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.end(JSON.stringify(payload));
 }
 
+/**
+ * Nối đường dẫn tương đối vào `rootDir` một cách an toàn.
+ * Chặn path traversal (`../`) thoát ra ngoài thư mục gốc của vùng giả lập.
+ */
 function safeJoinInside(rootDir: string, relPath: string): string {
   const resolvedRoot = path.resolve(rootDir);
   const target = path.resolve(resolvedRoot, relPath.replace(/^\/+/, ''));
@@ -68,6 +83,10 @@ function safeJoinInside(rootDir: string, relPath: string): string {
   return target;
 }
 
+/**
+ * Quét đệ quy thư mục giả lập và trả về nội dung file dạng base64 (dùng cho route `scan` và `copy`).
+ * Bỏ qua các file/thư mục hệ thống và tách riêng `list-file.md` để engine đọc riêng.
+ */
 async function walkSimDir(
   rootDir: string,
   currentDir: string,
@@ -77,6 +96,7 @@ async function walkSimDir(
   for (const entry of entries) {
     if (shouldIgnoreSyncEntryName(entry.name, { ignoreListFile: false })) continue;
     const full = path.join(currentDir, entry.name);
+    // Chuẩn hóa dấu `/` để đồng bộ với định dạng đường dẫn tương đối trên Android/Windows/Linux
     const rel = path.relative(rootDir, full).replace(/\\/g, '/');
     if (rel === 'list-file.md') continue;
 
@@ -93,6 +113,10 @@ async function walkSimDir(
   }
 }
 
+/**
+ * Quét đệ quy thư mục giả lập nhưng chỉ thu thập metadata (kích thước, thời gian sửa)
+ * thay vì đọc toàn bộ nội dung file, giúp route `list` phản hồi nhanh với thư mục lớn.
+ */
 async function walkSimDirMeta(
   rootDir: string,
   currentDir: string,
@@ -122,6 +146,11 @@ async function walkSimDirMeta(
   }
 }
 
+/**
+ * Vite plugin gắn middleware `/__mobile_dev_fs/*` vào dev server.
+ * Lý do: trình duyệt không thể truy cập trực tiếp hệ thống tệp hay SAF như Android thật,
+ * nên middleware này đóng vai trò cầu nối đọc/ghi/quét thư mục thật trên máy dev cho mobile simulator.
+ */
 function mobileDevFsPlugin(): Plugin {
   return {
     name: 'foldersync-mobile-dev-fs',
@@ -136,6 +165,7 @@ function mobileDevFsPlugin(): Plugin {
         const route = parsedUrl.pathname.replace('/__mobile_dev_fs/', '');
 
         try {
+          // Duyệt thư mục trên máy host để chọn nơi lưu dữ liệu cho giả lập mobile
           if (req.method === 'GET' && route === 'browse') {
             const rawTarget = parsedUrl.searchParams.get('path') || os.homedir();
             const resolved = path.resolve(rawTarget);
@@ -162,6 +192,7 @@ function mobileDevFsPlugin(): Plugin {
 
           if (req.method === 'GET' && route === 'scan') {
             const dir = path.resolve(parsedUrl.searchParams.get('dir') || '');
+            // Khi createIfMissing=false, báo MISSING_LOCAL_FOLDER để Safety Guard phía mobile kích hoạt đúng như thật
             const createIfMissing = parsedUrl.searchParams.get('createIfMissing') !== 'false';
             if (!createIfMissing) {
               const st = await fs.stat(dir).catch(() => null);
@@ -186,6 +217,7 @@ function mobileDevFsPlugin(): Plugin {
 
           if (req.method === 'GET' && route === 'list') {
             const dir = path.resolve(parsedUrl.searchParams.get('dir') || '');
+            // Tôn trọng createIfMissing để kiểm thử kịch bản mất thư mục gốc trên mobile
             const createIfMissing = parsedUrl.searchParams.get('createIfMissing') !== 'false';
             if (!createIfMissing) {
               const st = await fs.stat(dir).catch(() => null);

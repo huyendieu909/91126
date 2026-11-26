@@ -1,3 +1,9 @@
+/**
+ * Adapter hệ thống tệp đa nền tảng cho FolderSync Mobile:
+ * - Trên Android thật: sử dụng Expo FileSystem + Storage Access Framework (SAF) để đọc/ghi thư mục người dùng cấp quyền.
+ * - Trên Web Simulator (`Platform.OS === 'web'`): chuyển hướng qua API `/__mobile_dev_fs/*` của Vite dev server
+ *   để thao tác trực tiếp trên thư mục Linux giả lập.
+ */
 import { Linking, Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Crypto from 'expo-crypto';
@@ -17,18 +23,22 @@ for (let i = 0; i < B64_CHARS.length; i++) {
   B64_LOOKUP[B64_CHARS.charCodeAt(i)] = i;
 }
 
+/** Kiểm tra xem app có đang chạy trong Android Dev Simulator trên trình duyệt hay không. */
 export function isWebSimulator(): boolean {
   return Platform.OS === 'web';
 }
 
+/** Trả về URL mặc định của PC Desktop Bridge tùy theo môi trường (localhost trên web-sim, IP LAN trên máy thật). */
 export function getDefaultDesktopBridgeUrl(): string {
   return isWebSimulator() ? 'http://localhost:8384' : 'http://10.10.10.66:8384';
 }
 
+/** Trả về tên thiết bị mặc định phân biệt giữa trình giả lập và điện thoại thật. */
 export function getDefaultMobileDeviceName(): string {
   return isWebSimulator() ? 'Android-Sim' : 'Android-Phone';
 }
 
+/** Giải mã chuỗi Base64 sang `Uint8Array` thuần JS (không phụ thuộc `Buffer` của Node). */
 export function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
   const clean = base64.replace(/[\r\n\s]/g, '');
   if (!clean) {
@@ -56,6 +66,7 @@ export function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+/** Mã hóa mảng byte `Uint8Array` sang chuỗi Base64 để ghi qua SAF hoặc gửi API JSON. */
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   let result = '';
   const len = bytes.length;
@@ -81,6 +92,7 @@ function arrayBufferToHex(buffer: ArrayBuffer): string {
   return hex;
 }
 
+/** Tính mã băm SHA-256 dạng hex từ dữ liệu Base64, dùng Web Crypto trên web-sim và `expo-crypto` trên Android native. */
 export async function computeSha256HexFromBase64(base64Content: string): Promise<string> {
   const bytes = base64ToUint8Array(base64Content);
   if (isWebSimulator() && globalThis.crypto?.subtle) {
@@ -91,6 +103,7 @@ export async function computeSha256HexFromBase64(base64Content: string): Promise
   return arrayBufferToHex(digestBuf);
 }
 
+/** Kiểm tra tên file/thư mục có thuộc danh sách bỏ qua đồng bộ (nhưng vẫn giữ `list-file.md` để đọc chỉ mục). */
 export function shouldIgnoreSyncFileName(name: string): boolean {
   return shouldIgnoreSyncEntryName(name, { ignoreListFile: false });
 }
@@ -99,6 +112,7 @@ const NATIVE_CONFIG_FILE_URI = `${
   FileSystem.documentDirectory ?? 'file:///data/local/tmp/'
 }foldersync-mobile-config.json`;
 
+/** Đọc chuỗi JSON cấu hình thô từ `localStorage` (web-sim) hoặc file nội bộ của app (native). */
 export async function readRawMobileConfigJson(): Promise<string | null> {
   if (isWebSimulator()) {
     try {
@@ -114,6 +128,7 @@ export async function readRawMobileConfigJson(): Promise<string | null> {
   return FileSystem.readAsStringAsync(NATIVE_CONFIG_FILE_URI);
 }
 
+/** Ghi chuỗi JSON cấu hình thô xuống `localStorage` (web-sim) hoặc file nội bộ của app (native). */
 export async function writeRawMobileConfigJson(json: string): Promise<void> {
   if (isWebSimulator()) {
     globalThis.localStorage?.setItem(WEB_CONFIG_STORAGE_KEY, json);
@@ -132,6 +147,7 @@ function extractFileNameFromSafUri(uri: string): string {
   return parts[parts.length - 1] || 'unknown';
 }
 
+/** Mở hộp thoại chọn thư mục đồng bộ (modal Linux trên web-sim hoặc Android SAF picker trên thiết bị thật). */
 export async function requestSyncDirectoryUri(suggestedLabel?: string): Promise<string | null> {
   if (isWebSimulator()) {
     const customPicker = (
@@ -177,6 +193,7 @@ export async function requestSyncDirectoryUri(suggestedLabel?: string): Promise<
   return perm.directoryUri;
 }
 
+/** Sao chép các file cấp 1 từ thư mục cũ sang thư mục mới khi người dùng chọn chế độ `COPY_EXISTING`. */
 export async function copyDirectoryFilesFlat(
   fromDirUri: string,
   toDirUri: string,
@@ -220,6 +237,10 @@ export async function copyDirectoryFilesFlat(
   return copiedCount;
 }
 
+/**
+ * Quét đệ quy toàn bộ cây thư mục SAF trên Android thật, đồng thời đọc trước nội dung Base64 của từng file.
+ * Dùng cho chu kỳ đồng bộ đầy đủ (khi cần tính SHA-256 và phát hiện xóa/sửa cục bộ).
+ */
 async function scanNativeSafRecursive(
   dirUri: string,
   prefix: string,
@@ -245,6 +266,7 @@ async function scanNativeSafRecursive(
       continue;
     }
 
+    // Thử đọc như thư mục trước bằng `readDirectoryAsync`: nếu thành công thì đệ quy để giữ nguyên cấu trúc thư mục con
     // Prefer directory detection first to preserve folder structure correctly.
     try {
       await StorageAccessFramework.readDirectoryAsync(uri);
@@ -266,6 +288,10 @@ async function scanNativeSafRecursive(
   }
 }
 
+/**
+ * Tìm thư mục con `dirName` trong `parentDirUri` hoặc tạo mới nếu chưa tồn tại,
+ * đảm bảo không tạo thư mục trùng tên trên SAF khi ghi file ở đường dẫn con.
+ */
 async function ensureNativeSafSubdirectory(
   parentDirUri: string,
   dirName: string,
@@ -285,6 +311,7 @@ async function ensureNativeSafSubdirectory(
   return StorageAccessFramework.makeDirectoryAsync(parentDirUri, dirName);
 }
 
+/** Lỗi ném ra khi thư mục đồng bộ đã bị xóa hoặc mất quyền SAF (kích hoạt Safety Guard thay vì đồng bộ xóa hàng loạt). */
 export class MissingLocalFolderError extends Error {
   public readonly code = 'MISSING_LOCAL_FOLDER';
 
@@ -294,6 +321,7 @@ export class MissingLocalFolderError extends Error {
   }
 }
 
+/** Tạo lại thư mục bị thiếu (chỉ khả dụng trên Web Simulator; Android SAF yêu cầu người dùng chọn lại quyền). */
 export async function recreatePlatformDirectory(directoryUri: string): Promise<boolean> {
   if (isWebSimulator()) {
     const dir = extractLinuxPathFromDevUri(directoryUri);
@@ -310,6 +338,10 @@ export async function recreatePlatformDirectory(directoryUri: string): Promise<b
   return false;
 }
 
+/**
+ * Quét đầy đủ thư mục đồng bộ (trả về `uriMap`, nội dung Base64 của mọi file và `list-file.md`).
+ * Nếu `requireExisting: true` mà thư mục không tồn tại/mất quyền SAF, ném `MissingLocalFolderError`.
+ */
 export async function scanPlatformDirectory(
   directoryUri: string,
   options?: { requireExisting?: boolean },
@@ -382,6 +414,10 @@ export interface PlatformFastFileMeta {
   modifiedAt?: string;
 }
 
+/**
+ * Quét đệ quy chỉ thu thập danh sách `relPath` và `uriMap` trên SAF,
+ * bỏ qua bước đọc Base64 từng file để tránh nghẽn JS thread khi chuyển vùng hoặc mở danh sách file.
+ */
 async function scanNativeSafMetadataRecursive(
   dirUri: string,
   prefix: string,
@@ -486,6 +522,10 @@ export async function scanPlatformDirectoryFast(
   return { uriMap, fileMetaList, listFileMarkdown };
 }
 
+/**
+ * Ghi file (text UTF-8 hoặc binary Base64) vào thư mục đồng bộ, tự tạo thư mục con nếu cần.
+ * Trên Android SAF luôn tìm URI sẵn có trước khi gọi `createFileAsync` để tránh sinh file trùng tên kiểu `file (1).jpg`.
+ */
 export async function writePlatformFile(
   directoryUri: string,
   uriMap: Map<string, string>,
@@ -571,6 +611,7 @@ export async function writePlatformFile(
   return fileUri;
 }
 
+/** Đọc nội dung một file dưới dạng chuỗi Base64 từ dev-fs hoặc SAF URI. */
 export async function readPlatformFileBase64(
   directoryUri: string,
   fileUri: string,
@@ -595,6 +636,7 @@ export async function readPlatformFileBase64(
   });
 }
 
+/** Xóa file cục bộ trên dev-fs hoặc qua `StorageAccessFramework.deleteAsync`. */
 export async function deletePlatformFile(
   directoryUri: string,
   fileUri: string | undefined,
@@ -615,6 +657,11 @@ export async function deletePlatformFile(
   }
 }
 
+/**
+ * Tải file từ URL (Google Drive) về dạng Base64 kèm callback tiến độ theo byte:
+ * - Trên Web Simulator: đọc stream qua `res.body.getReader()` để báo tiến độ real-time.
+ * - Trên Android thật: dùng `FileSystem.createDownloadResumable` tải ra file cache tạm rồi đọc Base64 và xóa file tạm.
+ */
 export async function downloadUrlAsBase64(
   url: string,
   headers: Record<string, string>,
@@ -687,6 +734,7 @@ export async function downloadUrlAsBase64(
   }
 }
 
+/** Suy đoán MIME type từ phần mở rộng tên file để xem ảnh hoặc mở bằng app ngoài trên Android. */
 export function getMimeTypeFromFileName(relativePath: string): string {
   const ext = relativePath.split('.').pop()?.toLowerCase() ?? '';
   switch (ext) {
@@ -727,6 +775,7 @@ export function getMimeTypeFromFileName(relativePath: string): string {
   }
 }
 
+/** Đọc nội dung file văn bản UTF-8 để hiển thị trong trình xem/sửa in-app. */
 export async function readPlatformFileText(
   directoryUri: string,
   fileUri: string,
@@ -742,6 +791,7 @@ export async function readPlatformFileText(
   return new TextDecoder('utf-8').decode(bytes);
 }
 
+/** Đổi tên hoặc di chuyển đường dẫn file bằng cách ghi sang đường dẫn mới rồi xóa bản cũ. */
 export async function renamePlatformFile(
   directoryUri: string,
   uriMap: Map<string, string>,
@@ -756,6 +806,12 @@ export async function renamePlatformFile(
   return newUri;
 }
 
+/**
+ * Mở file bằng ứng dụng ngoài:
+ * - Web Simulator: tạo Blob URL và mở tab mới.
+ * - Android thật: sao chép từ SAF sang cache nội bộ rồi lấy `content://` FileProvider URI kèm quyền đọc
+ *   (`FLAG_GRANT_READ_URI_PERMISSION`) để các app xem ảnh/video/PDF không bị lỗi từ chối truy cập SAF.
+ */
 export async function openPlatformFileExternal(
   directoryUri: string,
   fileUri: string | undefined,
@@ -824,6 +880,10 @@ function inferExtensionFromMime(mimeType?: string | null, fallbackKind?: Messeng
   return 'bin';
 }
 
+/**
+ * Mở bộ chọn ảnh/video (`ImagePicker`) hoặc tài liệu (`DocumentPicker`) kiểu Messenger
+ * rồi sao chép các tệp được chọn vào thư mục đồng bộ hiện tại (theo `targetSubDir`).
+ */
 export async function pickAndCopyFilesToSyncFolder(options: {
   directoryUri: string;
   uriMap: Map<string, string>;

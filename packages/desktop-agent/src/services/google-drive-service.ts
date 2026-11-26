@@ -1,3 +1,8 @@
+/**
+ * @module google-drive-service
+ * Quản lý xác thực Google OAuth2 và thao tác lưu trữ trên Google Drive API v3.
+ * Đóng vai trò trạm trung chuyển (cloud relay) cho `list-file.md`, `zones-registry.json` và các file dữ liệu theo từng vùng đồng bộ.
+ */
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -30,9 +35,14 @@ export const GOOGLE_OAUTH_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
 ].join(' ');
 
+/**
+ * Dịch vụ xử lý luồng OAuth2 với Google: tạo URL đăng nhập, đổi authorization code lấy token,
+ * tự động làm mới access token khi sắp hết hạn và ngắt kết nối tài khoản.
+ */
 export class GoogleOAuthService {
   constructor(private readonly configService: ConfigService) {}
 
+  /** Lấy cặp Client ID / Client Secret, ưu tiên từ config cục bộ rồi mới fallback sang biến môi trường. */
   private async getCredentials(): Promise<{ clientId: string; clientSecret: string }> {
     const cfg = await this.configService.loadConfig();
     const clientId = cfg.googleAuth.clientId || process.env.GOOGLE_CLIENT_ID || '';
@@ -48,6 +58,10 @@ export class GoogleOAuthService {
     return { clientId, clientSecret };
   }
 
+  /**
+   * Tạo URL ủy quyền Google OAuth2 cho bước đăng nhập từ trình duyệt.
+   * Ép `access_type=offline` và `prompt=consent` để Google luôn cấp `refresh_token` phục vụ chạy nền dài hạn.
+   */
   public async getAuthorizationUrl(redirectUri: string): Promise<string> {
     const { clientId } = await this.getCredentials();
     const params = new URLSearchParams({
@@ -62,6 +76,9 @@ export class GoogleOAuthService {
     return `${GOOGLE_AUTH_ENDPOINT}?${params.toString()}`;
   }
 
+  /**
+   * Đổi `code` từ OAuth callback lấy `access_token` và `refresh_token`, đồng thời lấy thông tin hồ sơ người dùng.
+   */
   public async exchangeCode(code: string, redirectUri: string): Promise<void> {
     const { clientId, clientSecret } = await this.getCredentials();
 
@@ -90,6 +107,7 @@ export class GoogleOAuthService {
       expires_in: number;
     };
 
+    // Trừ sẵn buffer 60 giây để chủ động làm mới token trước khi hết hạn thật, tránh lỗi 401 giữa chừng khi đang truyền file.
     const expiryDate = Date.now() + (tokenData.expires_in - 60) * 1000;
 
     // Fetch user profile
@@ -113,12 +131,16 @@ export class GoogleOAuthService {
         email,
         displayName,
         accessToken: tokenData.access_token,
+        // Google chỉ trả refresh_token ở lần consent đầu tiên, nên phải giữ lại token cũ nếu response mới không có.
         refreshToken: tokenData.refresh_token ?? current.googleAuth.refreshToken,
         expiryDate,
       },
     });
   }
 
+  /**
+   * Trả về access token còn hiệu lực; tự động dùng `refresh_token` để xin cấp lại nếu đã chạm ngưỡng hết hạn (đã tính buffer 60s).
+   */
   public async getValidAccessToken(): Promise<string> {
     const cfg = await this.configService.loadConfig();
     const { accessToken, refreshToken, expiryDate } = cfg.googleAuth;
@@ -156,6 +178,7 @@ export class GoogleOAuthService {
       expires_in: number;
     };
 
+    // Tiếp tục áp dụng buffer 60 giây cho token mới làm mới.
     const nextExpiry = Date.now() + (refreshed.expires_in - 60) * 1000;
     await this.configService.saveConfig({
       googleAuth: {
@@ -167,6 +190,7 @@ export class GoogleOAuthService {
     return refreshed.access_token;
   }
 
+  /** Xóa toàn bộ token và ID thư mục/chỉ mục Drive đã lưu khi người dùng đăng xuất Google. */
   public async disconnect(): Promise<void> {
     await this.configService.saveConfig({
       googleAuth: {
@@ -182,17 +206,27 @@ export class GoogleOAuthService {
   }
 }
 
+/**
+ * Triển khai `CloudStorageProvider` trên Google Drive:
+ * tổ chức không gian làm việc `.FolderSync_Workspace`, cô lập từng vùng qua `Zone_<id>`,
+ * đọc/ghi chỉ mục `list-file.md` & `zones-registry.json`, và truyền tải file dạng streaming theo chunk.
+ */
 export class GoogleDriveProvider implements CloudStorageProvider {
   constructor(
     private readonly configService: ConfigService,
     private readonly oauthService: GoogleOAuthService,
   ) {}
 
+  /** Kiểm tra thiết bị đã có access/refresh token để sẵn sàng kết nối Drive hay chưa. */
   public async isReady(): Promise<boolean> {
     const cfg = await this.configService.loadConfig();
     return Boolean(cfg.googleAuth.accessToken || cfg.googleAuth.refreshToken);
   }
 
+  /**
+   * Đảm bảo thư mục gốc `.FolderSync_Workspace` tồn tại trên Google Drive.
+   * Cache `driveRootFolderId` vào config để các lần gọi sau không phải query lại Drive API.
+   */
   public async ensureWorkspaceFolder(): Promise<string> {
     const cfg = await this.configService.loadConfig();
     if (cfg.googleAuth.driveRootFolderId) {
@@ -245,6 +279,11 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     return created.id;
   }
 
+  /**
+   * Lấy hoặc tạo thư mục lưu trữ cho một vùng đồng bộ trên Drive.
+   * Vùng mặc định (`DEFAULT_ZONE_ID`) dùng thẳng `.FolderSync_Workspace` để tương thích ngược;
+   * các vùng khác được đặt trong thư mục con `Zone_<zoneId>` để cô lập dữ liệu và `list-file.md`.
+   */
   public async ensureZoneFolder(
     zoneId = DEFAULT_ZONE_ID,
     zoneName = DEFAULT_ZONE_NAME,
@@ -298,6 +337,10 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     return created.id;
   }
 
+  /**
+   * Xóa toàn bộ thư mục `Zone_<zoneId>` trên Drive khi vùng bị xóa theo đồng thuận.
+   * Luôn chặn xóa `DEFAULT_ZONE_ID` và kiểm tra `targetFolderId !== rootFolderId` để không bao giờ xóa nhầm workspace gốc.
+   */
   public async deleteZoneData(zoneId: string, driveFolderId?: string | null): Promise<void> {
     if (!zoneId || zoneId === DEFAULT_ZONE_ID) {
       return;
@@ -322,6 +365,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     }
   }
 
+  /** Đọc `zones-registry.json` ở thư mục gốc `.FolderSync_Workspace` để đồng bộ danh sách vùng và phiếu xóa giữa các thiết bị. */
   public async readZonesRegistry(): Promise<ZonesRegistryDocument> {
     const token = await this.oauthService.getValidAccessToken();
     const rootFolderId = await this.ensureWorkspaceFolder();
@@ -351,6 +395,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     return parseZonesRegistry(await res.text());
   }
 
+  /** Ghi đè (hoặc tạo mới nếu chưa có) `zones-registry.json` trong `.FolderSync_Workspace`. */
   public async writeZonesRegistry(doc: ZonesRegistryDocument): Promise<void> {
     const token = await this.oauthService.getValidAccessToken();
     const rootFolderId = await this.ensureWorkspaceFolder();
@@ -375,6 +420,10 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     );
   }
 
+  /**
+   * Tìm Drive file ID của `list-file.md` thuộc một vùng: ưu tiên đọc ID đã cache trong config,
+   * nếu chưa có mới truy vấn Drive API và lưu lại cache.
+   */
   private async findListFileId(
     folderId: string,
     token: string,
@@ -429,6 +478,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     }
   }
 
+  /** Đọc và parse `list-file.md` của vùng từ Drive; trả `null` nếu chưa tồn tại hoặc đã bị xóa (404). */
   public async readRemoteListFile(zoneId = DEFAULT_ZONE_ID): Promise<ListFileDocument | null> {
     const token = await this.oauthService.getValidAccessToken();
     const targetFolderId = await this.ensureZoneFolder(zoneId);
@@ -443,6 +493,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     });
 
     if (res.status === 404) {
+      // Nếu file trên Drive bị xóa thủ công thì xóa luôn ID cache để lần ghi sau tạo lại file mới.
       await this.persistZoneListFileId(zoneId, null);
       return null;
     }
@@ -455,6 +506,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     return parseListFile(markdown);
   }
 
+  /** Serialize và đẩy `list-file.md` của vùng lên Drive (PATCH nếu đã có ID, POST nếu tạo mới), rồi cập nhật cache ID. */
   public async writeRemoteListFile(
     doc: ListFileDocument,
     zoneId = DEFAULT_ZONE_ID,
@@ -478,6 +530,11 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     return fileId;
   }
 
+  /**
+   * Đẩy một file từ máy lên thư mục vùng trên Google Drive.
+   * Tên file trên Drive được làm phẳng bằng cách thay `/` -> `__` để tránh phải tạo cây thư mục con trên Drive,
+   * còn đường dẫn tương đối chuẩn vẫn được lưu nguyên vẹn trong `list-file.md`.
+   */
   public async uploadFile(
     localFilePath: string,
     relativePath: string,
@@ -491,6 +548,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
 
     // Store with flat safe name inside workspace folder while keeping exact path in list-file.md
     const driveDisplayName = relativePath.replace(/\//g, '__');
+    // Giá trị '-' nghĩa là bản tạm trên trạm trung chuyển đã tự hủy, nên phải tạo mới thay vì PATCH theo ID cũ.
     const targetExistingId =
       existingDriveFileId && existingDriveFileId !== '-' ? existingDriveFileId : undefined;
 
@@ -505,6 +563,10 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     );
   }
 
+  /**
+   * Tải file từ Google Drive xuống `destinationPath`.
+   * Ưu tiên đọc stream từng chunk và ghi trực tiếp qua `FileHandle` để tiết kiệm RAM và cập nhật tiến độ chính xác.
+   */
   public async downloadFile(
     driveFileId: string,
     destinationPath: string,
@@ -526,6 +588,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     onProgress?.(0, expectedTotal);
 
     if (res.body) {
+      // Đọc stream và ghi tuần tự bằng FileHandle; luôn đóng handle trong `finally` để tránh rò rỉ file descriptor nếu mất mạng giữa chừng.
       const reader = res.body.getReader();
       const fh = await fs.open(destinationPath, 'w');
       let loaded = 0;
@@ -546,12 +609,14 @@ export class GoogleDriveProvider implements CloudStorageProvider {
       return;
     }
 
+    // Fallback khi runtime không trả về ReadableStream ở `res.body`.
     const arrayBuf = await res.arrayBuffer();
     const buf = Buffer.from(arrayBuf);
     await fs.writeFile(destinationPath, buf);
     onProgress?.(buf.byteLength, expectedTotal > 0 ? expectedTotal : buf.byteLength);
   }
 
+  /** Xóa file trên Google Drive; bỏ qua nếu ID rỗng hoặc là placeholder `'-'` (đã tự hủy). */
   public async deleteRemoteFile(driveFileId: string): Promise<void> {
     if (!driveFileId || driveFileId === '-') return;
     const token = await this.oauthService.getValidAccessToken();
@@ -561,6 +626,11 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     });
   }
 
+  /**
+   * Upload dữ liệu dạng `multipart/related` (gồm JSON metadata + nội dung file) lên Drive API.
+   * Khi có callback `onProgress` và dữ liệu > 0 byte, dữ liệu được đẩy qua `ReadableStream` từng chunk 64KB
+   * để báo tiến độ upload theo thời gian thực.
+   */
   private async uploadMultipartBuffer(
     token: string,
     fileName: string,
@@ -600,6 +670,8 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     if (useStreamingProgress && onProgress) {
       onProgress(0, data.byteLength);
       headers['Content-Length'] = String(multipartBody.byteLength);
+      // Cắt body thành từng chunk 64KB qua ReadableStream để đo được lượng byte thực tế đã đẩy đi;
+      // cần kèm `Content-Length` và `duplex: 'half'` theo chuẩn Fetch API khi body là stream.
       const chunkSize = 64 * 1024;
       let offset = 0;
       bodyPayload = new ReadableStream<Uint8Array>({
@@ -611,6 +683,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
           const end = Math.min(offset + chunkSize, multipartBody.byteLength);
           controller.enqueue(multipartBody.subarray(offset, end));
           offset = end;
+          // Trừ phần preamble metadata để số byte báo về phản ánh đúng tiến độ nội dung file.
           const fileLoaded = Math.max(0, Math.min(data.byteLength, offset - preamble.byteLength));
           onProgress(fileLoaded, data.byteLength);
         },

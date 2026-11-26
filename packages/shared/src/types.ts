@@ -1,9 +1,18 @@
+/**
+ * Định nghĩa toàn bộ kiểu dữ liệu (domain types & DTO) dùng chung giữa
+ * `@foldersync/desktop-agent`, `@foldersync/web-ui` và `@foldersync/mobile-app`.
+ */
+
+/** Chế độ chuyển thư mục đồng bộ: chỉ trỏ sang thư mục mới hoặc sao chép dữ liệu cũ sang */
 export type SwitchFolderMode = 'POINT_ONLY' | 'COPY_EXISTING';
 
+/** Chiến lược xử lý dữ liệu sẵn có khi chuyển sang thư mục không rỗng */
 export type ExistingDataStrategy = 'MERGE_ALL' | 'ISOLATE_BACKUP' | 'CREATE_SUBFOLDER';
 
+/** Trạng thái đồng bộ của một file trong bảng chỉ mục `list-file.md` */
 export type FileSyncStatus = 'ACTIVE' | 'DELETED';
 
+/** Bản ghi thông tin một file trong bảng chỉ mục đồng bộ */
 export interface FileIndexEntry {
   /** Đường dẫn tương đối bên trong thư mục đồng bộ (chuẩn hóa dấu /) */
   relativePath: string;
@@ -38,6 +47,7 @@ export interface ListFileDocument {
   entries: FileIndexEntry[];
 }
 
+/** Thông tin cấu hình & token xác thực Google OAuth2 / Google Drive */
 export interface GoogleAuthInfo {
   clientId: string | null;
   clientSecret: string | null;
@@ -50,8 +60,10 @@ export interface GoogleAuthInfo {
   listFileDriveId: string | null;
 }
 
+/** Cấu hình kết nối Telegram Bot dùng để thông báo trạng thái đồng bộ */
 export interface TelegramBotConfig {
   enabled: boolean;
+  /** Đánh dấu người dùng chủ động tạm tắt để không tự bật lại khi nạp config cũ */
   pausedByUser?: boolean;
   botToken: string;
   botUsername?: string | null;
@@ -60,6 +72,7 @@ export interface TelegramBotConfig {
   lastUpdateId: number;
 }
 
+/** Thông tin một cuộc trò chuyện/nhóm Telegram phát hiện được khi ghép nối */
 export interface TelegramChatCandidate {
   chatId: string;
   title: string;
@@ -67,6 +80,7 @@ export interface TelegramChatCandidate {
   username?: string;
 }
 
+/** Phiên ghép nối Telegram 1-chạm qua deep-link */
 export interface TelegramPairingSession {
   pairCode: string;
   botUsername: string;
@@ -93,6 +107,7 @@ export interface SyncZoneMetadata {
   deleteVotes?: string[];
 }
 
+/** Kết quả tính toán điều kiện đủ phiếu (quorum >= 2/3) để xóa một Vùng Đồng Bộ */
 export interface ZoneDeleteQuorumInfo {
   memberCount: number;
   validVotes: string[];
@@ -101,6 +116,7 @@ export interface ZoneDeleteQuorumInfo {
   reached: boolean;
 }
 
+/** Tài liệu danh bạ các Vùng Đồng Bộ (`zones-registry.json`) lưu trên Google Drive */
 export interface ZonesRegistryDocument {
   updatedAt: string;
   zones: SyncZoneMetadata[];
@@ -126,6 +142,7 @@ export interface LocalZoneBinding {
   deleteVotes?: string[];
 }
 
+/** Cấu hình đầy đủ của ứng dụng lưu trên ổ cứng thiết bị (bao gồm token bí mật) */
 export interface AppConfig {
   deviceId: string;
   deviceName: string;
@@ -140,6 +157,7 @@ export interface AppConfig {
   telegramBot: TelegramBotConfig;
 }
 
+/** Cấu hình công khai an toàn để gửi ra Web UI / Mobile UI (đã ẩn token/secret) */
 export interface PublicAppConfig extends Omit<AppConfig, 'googleAuth' | 'telegramBot'> {
   isFirstRun: boolean;
   googleAuth: {
@@ -159,11 +177,13 @@ export interface PublicAppConfig extends Omit<AppConfig, 'googleAuth' | 'telegra
   };
 }
 
+/** Thông tin một thư mục con khi duyệt hệ thống tệp */
 export interface DirectoryEntry {
   name: string;
   path: string;
 }
 
+/** Kết quả duyệt thư mục trả về cho giao diện chọn thư mục đồng bộ */
 export interface DirectoryBrowseResult {
   currentPath: string;
   parentPath: string | null;
@@ -173,12 +193,14 @@ export interface DirectoryBrowseResult {
   existingFilesCount?: number;
 }
 
+/** Yêu cầu chuyển thư mục đồng bộ */
 export interface SwitchFolderRequest {
   newPath: string;
   mode: SwitchFolderMode;
   existingDataStrategy?: ExistingDataStrategy;
 }
 
+/** Kết quả sau khi chuyển thư mục đồng bộ thành công */
 export interface SwitchFolderResult {
   previousPath: string | null;
   newPath: string;
@@ -189,6 +211,7 @@ export interface SwitchFolderResult {
   isolatedBackupPath?: string | null;
 }
 
+/** Cặp xung đột khi cả cục bộ và từ xa đều sửa cùng một file độc lập */
 export interface ConflictPair {
   relativePath: string;
   localEntry: FileIndexEntry;
@@ -197,6 +220,7 @@ export interface ConflictPair {
   winner: 'LOCAL' | 'REMOTE';
 }
 
+/** Kết quả đối chiếu giữa bảng chỉ mục cục bộ và từ xa */
 export interface ListFileDiffResult {
   toDownload: FileIndexEntry[];
   toUpload: FileIndexEntry[];
@@ -205,8 +229,10 @@ export interface ListFileDiffResult {
   conflicts: ConflictPair[];
 }
 
+/** Mức độ nghiêm trọng của nhật ký đồng bộ */
 export type SyncLogLevel = 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR';
 
+/** Một dòng nhật ký hoạt động đồng bộ */
 export interface SyncLogEntry {
   id: string;
   timestamp: string;
@@ -215,6 +241,7 @@ export interface SyncLogEntry {
   message: string;
 }
 
+/** Tóm tắt kết quả sau một chu kỳ đồng bộ */
 export interface SyncRunSummary {
   reason: string;
   uploadedCount: number;
@@ -226,6 +253,7 @@ export interface SyncRunSummary {
   completedAt: string;
 }
 
+/** Các giai đoạn của một chu kỳ đồng bộ */
 export type SyncProgressPhase =
   | 'IDLE'
   | 'SCANNING'
@@ -235,6 +263,7 @@ export type SyncProgressPhase =
   | 'DELETING'
   | 'FINALIZING';
 
+/** Trạng thái tiến độ chi tiết (theo file và theo byte) phát qua WebSocket */
 export interface SyncProgress {
   phase: SyncProgressPhase;
   current: number;
@@ -255,6 +284,7 @@ export interface SyncProgress {
   filePercent?: number;
 }
 
+/** Tùy chọn khởi tạo bộ theo dõi tiến độ đồng bộ */
 export interface SyncProgressTrackerOptions {
   overallTotal: number;
   overallBytesTotal: number;
@@ -263,8 +293,10 @@ export interface SyncProgressTrackerOptions {
   now?: () => number;
 }
 
+/** Loại cảnh báo an toàn vùng đồng bộ */
 export type ZoneSafetyAlertKind = 'MISSING_LOCAL_FOLDER' | 'MASS_DELETE_GUARD';
 
+/** Hành động người dùng chọn để xử lý cảnh báo an toàn */
 export type ZoneSafetyResolutionAction =
   | 'RECREATE_AND_RESTORE'
   | 'REBIND_FOLDER'
@@ -272,6 +304,7 @@ export type ZoneSafetyResolutionAction =
   | 'CONFIRM_REPLACE_DELETE'
   | 'RESTORE_MISSING_KEEP_NEW';
 
+/** Dữ liệu đầu vào cho bộ kiểm tra xóa hàng loạt (Mass Delete Guard) */
 export interface MassDeleteGuardInput {
   baselineHashes: Record<string, string>;
   diff: ListFileDiffResult;
@@ -280,6 +313,7 @@ export interface MassDeleteGuardInput {
   ratioThreshold?: number;
 }
 
+/** Kết quả đánh giá xóa hàng loạt */
 export interface MassDeleteGuardEvaluation {
   triggered: boolean;
   baselineCount: number;
@@ -290,6 +324,7 @@ export interface MassDeleteGuardEvaluation {
   ratio: number;
 }
 
+/** Cảnh báo an toàn gắn với một Vùng Đồng Bộ đang bị tạm dừng */
 export interface ZoneSafetyAlert {
   zoneId: string;
   zoneName: string;
@@ -304,6 +339,7 @@ export interface ZoneSafetyAlert {
   sampleAddedPaths: string[];
 }
 
+/** Ảnh chụp trạng thái đồng bộ hiện tại trả về qua API */
 export interface SyncStatusSnapshot {
   isSyncing: boolean;
   cloudReady: boolean;

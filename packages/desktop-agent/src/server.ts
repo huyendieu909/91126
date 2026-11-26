@@ -1,3 +1,8 @@
+/**
+ * HTTP + WebSocket Server của Desktop Agent (mặc định cổng 8384).
+ * Cung cấp REST API cho Web UI / Mobile kết nối cấu hình, duyệt thư mục,
+ * quản lý Vùng Đồng Bộ, điều phối đồng bộ, OAuth Google Drive, Telegram và phục vụ static Web UI.
+ */
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -17,6 +22,7 @@ import { GoogleDriveProvider, GoogleOAuthService } from './services/google-drive
 import { TelegramService } from './services/telegram-service.js';
 import { SyncCoordinator } from './services/sync-coordinator.js';
 
+/** Tập hợp các service được truyền vào khi khởi tạo HTTP/WS server của Agent */
 export interface AgentServerContext {
   configService: ConfigService;
   folderService: FolderService;
@@ -39,6 +45,9 @@ const MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
+/**
+ * Khởi tạo HTTP server xử lý toàn bộ API `/api/*`, static Web UI và luồng WebSocket `/ws`.
+ */
 export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
   const indexer = ctx.fileIndexer ?? new FileIndexer();
   const oauth = ctx.googleOAuthService ?? new GoogleOAuthService(ctx.configService);
@@ -46,7 +55,7 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
     ctx.googleDriveProvider ?? new GoogleDriveProvider(ctx.configService, oauth);
 
   const server = http.createServer(async (req, res) => {
-    // Enable CORS for local Web UI & Mobile
+    // Bật CORS để Web UI dev server và Mobile App trên mạng LAN có thể gọi API
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -62,14 +71,14 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
     const pathname = reqUrl.pathname;
 
     try {
-      // GET /api/config
+      // GET /api/config — Lấy cấu hình công khai (đã ẩn token/secret)
       if (req.method === 'GET' && pathname === '/api/config') {
         const publicConfig = await ctx.configService.getPublicConfig();
         sendJson(res, 200, publicConfig);
         return;
       }
 
-      // PUT /api/config
+      // PUT /api/config — Cập nhật tên thiết bị hoặc thông tin kết nối Google/Telegram
       if (req.method === 'PUT' && pathname === '/api/config') {
         const body = await readJsonBody<{
           deviceName?: string;
@@ -101,7 +110,7 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
-      // GET /api/fs/browse?path=...
+      // GET /api/fs/browse?path=... — Duyệt danh sách thư mục trên ổ cứng
       if (req.method === 'GET' && pathname === '/api/fs/browse') {
         const targetPath = reqUrl.searchParams.get('path') || undefined;
         const result = await ctx.folderService.listDirectories(targetPath);
@@ -117,7 +126,7 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
-      // POST /api/config/switch-folder
+      // POST /api/config/switch-folder — Chuyển thư mục đồng bộ và xử lý dữ liệu sẵn có
       if (req.method === 'POST' && pathname === '/api/config/switch-folder') {
         const body = await readJsonBody<{
           newPath: string;
@@ -137,7 +146,7 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
-      // GET /api/index (?zoneId=...)
+      // GET /api/index (?zoneId=...) — Đọc bảng chỉ mục list-file.md cục bộ của vùng
       if (req.method === 'GET' && pathname === '/api/index') {
         const cfg = await ctx.configService.loadConfig();
         const requestedZoneId = reqUrl.searchParams.get('zoneId')?.trim();
@@ -182,7 +191,7 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
-      // POST /api/index/rescan (?zoneId=...)
+      // POST /api/index/rescan (?zoneId=...) — Quét lại thư mục cục bộ và cập nhật list-file.md
       if (req.method === 'POST' && pathname === '/api/index/rescan') {
         const cfg = await ctx.configService.loadConfig();
         const requestedZoneId = reqUrl.searchParams.get('zoneId')?.trim();
@@ -275,12 +284,12 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
-      // GET /api/auth/mobile-bridge (One-tap sync of Google OAuth refreshToken & Telegram config to Mobile)
+      // GET /api/auth/mobile-bridge — Chia sẻ nhanh OAuth refreshToken & cấu hình Telegram/Zone cho Mobile App
       if (req.method === 'GET' && pathname === '/api/auth/mobile-bridge') {
         try {
           await oauth.getValidAccessToken();
         } catch {
-          // Ignore if not logged in yet
+          // Bỏ qua nếu chưa đăng nhập Google
         }
         const cfg = await ctx.configService.loadConfig();
         sendJson(res, 200, {
@@ -581,7 +590,7 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
-      // Serve built static Web UI if available
+      // Phục vụ giao diện Web UI tĩnh đã build (nếu có) cho các đường dẫn không thuộc /api/
       if (req.method === 'GET' && ctx.staticWebDir && !pathname.startsWith('/api/')) {
         const served = await tryServeStaticFile(ctx.staticWebDir, pathname, res);
         if (served) return;
@@ -594,7 +603,7 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
     }
   });
 
-  // Real-time WebSocket stream on /ws
+  // Luồng WebSocket thời gian thực tại /ws để đẩy tiến độ, log và cảnh báo an toàn ra UI
   const wss = new WebSocketServer({ server, path: '/ws' });
   const broadcast = (type: string, payload: unknown) => {
     const raw = JSON.stringify({ type, payload });
@@ -629,6 +638,10 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
   return server;
 }
 
+/**
+ * Phục vụ file tĩnh từ `staticWebDir` với cơ chế SPA fallback về `index.html`
+ * và kiểm tra đường dẫn để chống directory traversal.
+ */
 async function tryServeStaticFile(
   staticDir: string,
   pathname: string,
@@ -662,16 +675,19 @@ async function tryServeStaticFile(
   }
 }
 
+/** Gửi phản hồi JSON với mã HTTP tương ứng */
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(payload));
 }
 
+/** Gửi phản hồi HTML với mã HTTP tương ứng */
 function sendHtml(res: http.ServerResponse, status: number, html: string): void {
   res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(html);
 }
 
+/** Đọc và parse JSON từ phần thân (body) của HTTP request */
 async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {

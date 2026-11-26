@@ -1,3 +1,8 @@
+/**
+ * Quản lý cấu hình bền vững cho ứng dụng Android (và Web Simulator):
+ * lưu trạng thái vùng đồng bộ, baseline hash, xác thực Google OAuth2 (qua PC Bridge hoặc độc lập 4G/5G),
+ * và cấu hình Telegram Bot.
+ */
 import {
   DEFAULT_ZONE_ID,
   DEFAULT_ZONE_NAME,
@@ -11,6 +16,7 @@ import {
   writeRawMobileConfigJson,
 } from './platform-fs';
 
+/** Trạng thái cấu hình & đồng bộ lưu cục bộ của FolderSync Mobile. */
 export interface MobileAppState {
   deviceId: string;
   deviceName: string;
@@ -46,6 +52,7 @@ const DEFAULT_CLIENT_ID = process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID ?? '';
 const DEFAULT_CLIENT_SECRET = process.env.EXPO_PUBLIC_GOOGLE_CLIENT_SECRET ?? '';
 const DEFAULT_REDIRECT_URI = 'http://localhost:8384/api/auth/google/callback';
 
+/** Khởi tạo cấu hình mặc định cho lần chạy đầu tiên với `deviceId` ngẫu nhiên. */
 function createDefaultState(): MobileAppState {
   const randomSuffix = Math.floor(1000 + Math.random() * 9000);
   return {
@@ -78,6 +85,10 @@ function createDefaultState(): MobileAppState {
   };
 }
 
+/**
+ * Đọc cấu hình từ bộ nhớ thiết bị, hợp nhất với giá trị mặc định để tương thích ngược
+ * khi nâng cấp schema và tự động migrate cấu hình cũ sang danh sách `zones`.
+ */
 export async function loadMobileConfig(): Promise<MobileAppState> {
   try {
     const raw = await readRawMobileConfigJson();
@@ -104,6 +115,7 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
       },
       telegramBot: { ...defaults.telegramBot, ...(parsed.telegramBot ?? {}) },
     };
+    // Tự bật Telegram nếu đã có đủ token + chatId từ trước và người dùng chưa chủ động tắt
     if (
       merged.telegramBot.botToken &&
       merged.telegramBot.chatId &&
@@ -112,6 +124,7 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
     ) {
       merged.telegramBot.enabled = true;
     }
+    // Migrate cấu hình 1-thư-mục cũ thành binding cho Default Zone nếu mảng zones đang rỗng
     if (merged.syncDirectoryUri && merged.zones.length === 0) {
       merged.zones.push({
         zoneId: DEFAULT_ZONE_ID,
@@ -131,6 +144,7 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
   }
 }
 
+/** Ghi toàn bộ `MobileAppState` xuống file JSON cục bộ (hoặc `localStorage` trên Web Simulator). */
 export async function saveMobileConfig(nextState: MobileAppState): Promise<void> {
   await writeRawMobileConfigJson(JSON.stringify(nextState, null, 2));
 }

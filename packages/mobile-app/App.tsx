@@ -1,3 +1,9 @@
+/**
+ * Giao diện chính của ứng dụng FolderSync Mobile (React Native / Expo),
+ * đồng thời chạy trực tiếp trong Android Dev Simulator trên trình duyệt qua `rn-web-shim`.
+ * Bao gồm: chuyển vùng tức thì, trình duyệt file theo thư mục/tất cả, xem/sửa ảnh & text in-app,
+ * Dual-Bar Progress, Safety Guard, quản lý đa vùng & thành viên, và cài đặt Google/Telegram.
+ */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -67,6 +73,7 @@ import {
   type MessengerUploadKind,
 } from './src/storage/platform-fs';
 
+/** Chuyển đổi SAF URI hoặc `devfs://` URI thành đường dẫn dễ đọc cho người dùng trên UI. */
 function formatDisplayFolderPath(rawUri: string | null): string {
   if (!rawUri) return 'Chưa chọn thư mục';
   const decoded = decodeURIComponent(rawUri);
@@ -91,6 +98,7 @@ function formatDisplayFolderPath(rawUri: string | null): string {
   return decoded;
 }
 
+/** Định dạng dung lượng byte sang B / KB / MB / GB để hiển thị ở danh sách tệp. */
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';
   const k = 1024;
@@ -99,6 +107,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / Math.pow(k, i)).toFixed(i === 0 ? 0 : 1)} ${sizes[i]}`;
 }
 
+/** Trả về icon emoji đại diện theo phần mở rộng tên tệp. */
 function getFileEmoji(relativePath: string): string {
   const ext = relativePath.split('.').pop()?.toLowerCase() ?? '';
   if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'svg', 'bmp'].includes(ext)) return '🖼️';
@@ -110,11 +119,13 @@ function getFileEmoji(relativePath: string): string {
   return '📎';
 }
 
+/** Kiểm tra tệp có phải định dạng ảnh hỗ trợ xem trực tiếp trong modal in-app. */
 function isImageFilePath(relativePath: string): boolean {
   const ext = relativePath.split('.').pop()?.toLowerCase() ?? '';
   return ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'].includes(ext);
 }
 
+/** Kiểm tra tệp có phải văn bản/code có thể xem và chỉnh sửa trực tiếp trong app. */
 function isTextEditablePath(relativePath: string): boolean {
   const ext = relativePath.split('.').pop()?.toLowerCase() ?? '';
   return [
@@ -136,6 +147,7 @@ function isTextEditablePath(relativePath: string): boolean {
   ].includes(ext);
 }
 
+/** Component gốc của FolderSync Mobile quản lý toàn bộ state đồng bộ, vùng, trình duyệt tệp và modal. */
 export default function App() {
   const [state, setState] = useState<MobileAppState | null>(null);
   const [doc, setDoc] = useState<ListFileDocument | null>(null);
@@ -188,10 +200,13 @@ export default function App() {
   const [uploadingLocal, setUploadingLocal] = useState(false);
 
   const uriMapRef = useRef<Map<string, string>>(new Map());
+  // Cache snapshot danh sách file theo từng `zoneId` để khi chuyển vùng UI hiển thị tức thì (0ms) trước khi quét lại ngầm
   const zoneViewCacheRef = useRef<
     Map<string, { doc: ListFileDocument; uriMap: Map<string, string> }>
   >(new Map());
+  // Bộ đếm tuần tự chống race condition: nếu người dùng bấm chuyển vùng liên tục, kết quả quét cũ đến trễ sẽ bị bỏ qua
   const reloadSeqRef = useRef(0);
+  // Tạm khóa auto-sync khi AppState quay lại `active` lúc người dùng vừa thoát khỏi system picker (SAF/ImagePicker/app ngoài)
   const suppressForegroundSyncRef = useRef(false);
   const syncingRef = useRef(false);
   const stateRef = useRef<MobileAppState | null>(null);
@@ -201,6 +216,10 @@ export default function App() {
     stateRef.current = state;
   }, [state]);
 
+  /**
+   * Nạp lại cấu hình và quét nhanh danh sách file cục bộ cho vùng đang chọn.
+   * Sử dụng `reloadSeqRef` để loại bỏ kết quả của các lần gọi cũ nếu có lần chuyển vùng mới hơn.
+   */
   const reloadLocalState = useCallback(async (overrideState?: MobileAppState) => {
     const seq = ++reloadSeqRef.current;
     try {
@@ -293,6 +312,7 @@ export default function App() {
     }
   }, []);
 
+  /** Chuyển vùng đang hoạt động với cập nhật lạc quan (optimistic) từ `zoneViewCacheRef` để không bị giật lag. */
   const handleSwitchActiveZone = useCallback(
     async (zoneId: string, zoneName?: string) => {
       const curState = stateRef.current;
@@ -339,6 +359,7 @@ export default function App() {
     void reloadLocalState();
   }, [reloadLocalState]);
 
+  /** Kích hoạt một chu kỳ đồng bộ 2 chiều và cập nhật Dual-Bar Progress + cache vùng sau khi hoàn tất. */
   const handleSyncNow = useCallback(async (reason = 'MANUAL') => {
     if (syncingRef.current) {
       return;
@@ -380,10 +401,12 @@ export default function App() {
     }
   }, []);
 
+  /** Xử lý các nút hành động trên thẻ Safety Guard (`MISSING_LOCAL_FOLDER` / `MASS_DELETE_GUARD`). */
   const handleResolveSafetyAlert = useCallback(
     async (alert: ZoneSafetyAlert, action: ZoneSafetyResolutionAction) => {
       if (resolvingSafetyAction || syncingRef.current) return;
       const usesPicker = action === 'RECREATE_AND_RESTORE' || action === 'REBIND_FOLDER';
+      // Khóa foreground auto-sync trong lúc mở SAF picker để tránh chạy đồng bộ trùng khi quay lại app
       if (usesPicker) {
         suppressForegroundSyncRef.current = true;
       }
@@ -444,6 +467,8 @@ export default function App() {
     [reloadLocalState, resolvingSafetyAction],
   );
 
+  // Tự động đồng bộ khi người dùng mở lại app từ nền (ví dụ sau khi bấm thông báo Telegram),
+  // bỏ qua nếu đang khóa `suppressForegroundSyncRef` do vừa quay lại từ SAF/ImagePicker/app ngoài.
   // Auto-sync when user opens app from background (e.g., after tapping Telegram notification)
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextAppState) => {
@@ -464,6 +489,7 @@ export default function App() {
     return () => sub.remove();
   }, [handleSyncNow]);
 
+  // Chặn nút Back vật lý trên Android để lùi về thư mục cha khi đang duyệt ở chế độ `FOLDER` và không có modal nào mở
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       const hasOpenModal =
@@ -1166,6 +1192,7 @@ export default function App() {
               (fileBytesTotal > 0
                 ? Math.min(100, Math.round((fileBytesDone / fileBytesTotal) * 100))
                 : overallPercent);
+            // Hiển thị Dual-Bar Progress khi có từ 2 tác vụ trở lên (Thanh Tổng + Thanh File đang truyền tải)
             const showDualBars = overallTotal > 1;
 
             return (
@@ -1295,6 +1322,7 @@ export default function App() {
         ) : null}
       </View>
 
+      {/* Thẻ cảnh báo Safety Guard khi mất thư mục cục bộ hoặc phát hiện xóa hàng loạt bất thường */}
       {/* Safety Alert Card when Missing Local Folder or Mass Delete Guard is triggered */}
       {activeSafetyAlert ? (
         <View style={styles.safetyAlertCard}>

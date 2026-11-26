@@ -1,3 +1,8 @@
+/**
+ * Lớp giao tiếp HTTP REST API và WebSocket giữa Web UI và desktop-agent.
+ * Cung cấp các hàm gọi endpoint cấu hình, duyệt thư mục, đồng bộ, Telegram, vùng đồng bộ (Zones)
+ * và kết nối WebSocket tự động nối lại (auto-reconnect) để nhận sự kiện realtime.
+ */
 import type {
   DirectoryBrowseResult,
   ExistingDataStrategy,
@@ -16,6 +21,9 @@ import type {
   ZoneSafetyResolutionAction,
 } from '@foldersync/shared';
 
+/**
+ * Helper gọi `fetch` với header JSON mặc định và ném Error có thông điệp từ server khi HTTP status lỗi.
+ */
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -32,6 +40,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+/** Phản hồi từ endpoint `/api/index` chứa tài liệu list-file.md và ngữ cảnh vùng hiện tại. */
 export interface IndexResponse {
   configured: boolean;
   document: ListFileDocument | null;
@@ -40,11 +49,14 @@ export interface IndexResponse {
   zoneName?: string | null;
 }
 
+/** Tập hợp các phương thức gọi REST API của desktop-agent. */
 export const api = {
+  /** Lấy cấu hình công khai hiện tại của agent. */
   getConfig(): Promise<PublicAppConfig> {
     return requestJson<PublicAppConfig>('/api/config');
   },
 
+  /** Cập nhật tên thiết bị, thông tin xác thực Google hoặc cấu hình Telegram Bot. */
   updateConfig(payload: {
     deviceName?: string;
     googleAuth?: {
@@ -63,11 +75,13 @@ export const api = {
     });
   },
 
+  /** Duyệt danh sách thư mục con trên máy host tại `targetPath`. */
   browseDirectories(targetPath?: string): Promise<DirectoryBrowseResult> {
     const q = targetPath ? `?path=${encodeURIComponent(targetPath)}` : '';
     return requestJson<DirectoryBrowseResult>(`/api/fs/browse${q}`);
   },
 
+  /** Tạo thư mục mới trên máy host theo đường dẫn chỉ định. */
   createDirectory(targetPath: string): Promise<{ path: string }> {
     return requestJson<{ path: string }>('/api/fs/mkdir', {
       method: 'POST',
@@ -75,6 +89,7 @@ export const api = {
     });
   },
 
+  /** Chuyển thư mục đồng bộ sang đường dẫn mới kèm chiến lược xử lý dữ liệu cũ. */
   switchFolder(
     newPath: string,
     mode: SwitchFolderMode,
@@ -89,11 +104,13 @@ export const api = {
     );
   },
 
+  /** Lấy nội dung chỉ mục `list-file.md` của vùng mặc định hoặc theo `zoneId`. */
   getIndex(zoneId?: string): Promise<IndexResponse> {
     const q = zoneId ? `?zoneId=${encodeURIComponent(zoneId)}` : '';
     return requestJson<IndexResponse>(`/api/index${q}`);
   },
 
+  /** Yêu cầu agent quét lại ổ đĩa và cập nhật `list-file.md` cho vùng tương ứng. */
   rescanIndex(zoneId?: string): Promise<{ document: ListFileDocument; markdown: string }> {
     const q = zoneId ? `?zoneId=${encodeURIComponent(zoneId)}` : '';
     return requestJson<{ document: ListFileDocument; markdown: string }>(`/api/index/rescan${q}`, {
@@ -101,24 +118,29 @@ export const api = {
     });
   },
 
+  /** Lấy URL xác thực Google OAuth2 để mở popup đăng nhập. */
   getGoogleAuthUrl(): Promise<{ url: string; redirectUri: string }> {
     return requestJson<{ url: string; redirectUri: string }>('/api/auth/google/url');
   },
 
+  /** Ngắt kết nối tài khoản Google Drive khỏi agent. */
   disconnectGoogle(): Promise<PublicAppConfig> {
     return requestJson<PublicAppConfig>('/api/auth/google/disconnect', {
       method: 'POST',
     });
   },
 
+  /** Lấy trạng thái đồng bộ hiện tại (tiến độ, cờ đang chạy, cảnh báo an toàn). */
   getSyncStatus(): Promise<SyncStatusSnapshot> {
     return requestJson<SyncStatusSnapshot>('/api/sync/status');
   },
 
+  /** Lấy danh sách nhật ký đồng bộ gần nhất. */
   getSyncLogs(): Promise<{ logs: SyncLogEntry[] }> {
     return requestJson<{ logs: SyncLogEntry[] }>('/api/sync/logs');
   },
 
+  /** Kích hoạt một chu kỳ đồng bộ thủ công ngay lập tức. */
   triggerSync(): Promise<{ summary: SyncRunSummary | null; status: SyncStatusSnapshot }> {
     return requestJson<{ summary: SyncRunSummary | null; status: SyncStatusSnapshot }>(
       '/api/sync/trigger',
@@ -126,6 +148,7 @@ export const api = {
     );
   },
 
+  /** Gửi tin nhắn kiểm tra tới kênh Telegram đã cấu hình. */
   testTelegram(botToken?: string, chatId?: string): Promise<{ ok: boolean }> {
     return requestJson<{ ok: boolean }>('/api/telegram/test', {
       method: 'POST',
@@ -133,6 +156,7 @@ export const api = {
     });
   },
 
+  /** Khởi tạo phiên ghép nối Telegram 1-Chạm (tạo deep link / mã pairing). */
   startTelegramPairing(botToken?: string): Promise<{
     session: TelegramPairingSession;
     config: PublicAppConfig;
@@ -146,6 +170,7 @@ export const api = {
     );
   },
 
+  /** Quét các cuộc trò chuyện/nhóm Telegram gần đây và kiểm tra trạng thái ghép nối. */
   discoverTelegramChats(botToken?: string): Promise<{
     paired: boolean;
     pairedChat?: TelegramChatCandidate;
@@ -161,6 +186,7 @@ export const api = {
     }>(`/api/telegram/chats${q}`);
   },
 
+  /** Chọn một chat/nhóm Telegram cụ thể làm kênh nhận thông báo. */
   selectTelegramChat(payload: {
     chatId: string;
     chatTitle?: string;
@@ -172,12 +198,14 @@ export const api = {
     });
   },
 
+  /** Ngắt liên kết kênh thông báo Telegram hiện tại. */
   disconnectTelegram(): Promise<PublicAppConfig> {
     return requestJson<PublicAppConfig>('/api/telegram/disconnect', {
       method: 'POST',
     });
   },
 
+  /** Lấy danh sách các vùng đồng bộ (Multi-Zone) từ local và Google Drive. */
   getZones(): Promise<{
     zones: LocalZoneBinding[];
     activeZoneId?: string | null;
@@ -190,6 +218,7 @@ export const api = {
     }>('/api/zones');
   },
 
+  /** Tạo mới một vùng đồng bộ và gắn với thư mục cục bộ trên máy. */
   createZone(payload: {
     zoneName: string;
     description?: string;
@@ -205,6 +234,7 @@ export const api = {
     );
   },
 
+  /** Tham gia vào một vùng đồng bộ đã có trên Cloud với thư mục cục bộ được chọn. */
   joinZone(payload: {
     zoneId: string;
     localFolderPath: string;
@@ -216,6 +246,7 @@ export const api = {
     });
   },
 
+  /** Rời khỏi một vùng đồng bộ (giữ nguyên file trên ổ cứng). */
   leaveZone(zoneId: string): Promise<{ zones: LocalZoneBinding[]; config: PublicAppConfig }> {
     return requestJson<{ zones: LocalZoneBinding[]; config: PublicAppConfig }>(
       '/api/zones/leave',
@@ -226,6 +257,7 @@ export const api = {
     );
   },
 
+  /** Gỡ một hoặc nhiều thiết bị thành viên khỏi vùng và dọn dẹp relay/tombstone liên quan. */
   removeZoneDevices(
     zoneId: string,
     deviceNames: string[],
@@ -250,6 +282,7 @@ export const api = {
     });
   },
 
+  /** Đổi tên hiển thị của một vùng đồng bộ. */
   renameZone(
     zoneId: string,
     zoneName: string,
@@ -260,6 +293,7 @@ export const api = {
     });
   },
 
+  /** Bỏ phiếu hoặc rút phiếu xóa vùng đồng bộ (đạt >= 2/3 thành viên sẽ xóa vùng trên Drive). */
   voteDeleteZone(
     zoneId: string,
     approve = true,
@@ -294,6 +328,7 @@ export const api = {
     });
   },
 
+  /** Đặt một vùng đồng bộ làm vùng đang kích hoạt/hiển thị chính trên Dashboard. */
   activateZone(zoneId: string): Promise<{ zone: LocalZoneBinding; config: PublicAppConfig }> {
     return requestJson<{ zone: LocalZoneBinding; config: PublicAppConfig }>(
       '/api/zones/activate',
@@ -304,6 +339,7 @@ export const api = {
     );
   },
 
+  /** Kích hoạt đồng bộ riêng cho một vùng cụ thể. */
   syncZone(zoneId: string): Promise<{
     summary: SyncRunSummary | null;
     status: SyncStatusSnapshot;
@@ -319,6 +355,7 @@ export const api = {
     });
   },
 
+  /** Gửi quyết định của người dùng để xử lý cảnh báo Safety Guard cho một vùng đang tạm dừng. */
   resolveZoneSafety(payload: {
     zoneId: string;
     action: ZoneSafetyResolutionAction;
@@ -346,6 +383,7 @@ export const api = {
   },
 };
 
+/** Cấu trúc thông điệp realtime đẩy từ desktop-agent qua kênh WebSocket `/ws`. */
 export interface RealtimeWsMessage {
   type:
     | 'indexUpdated'
@@ -359,6 +397,10 @@ export interface RealtimeWsMessage {
   payload: unknown;
 }
 
+/**
+ * Đăng ký lắng nghe sự kiện realtime từ desktop-agent qua WebSocket `/ws`.
+ * Tự động kết nối lại sau 2.5 giây nếu mất kết nối tạm thời và trả về hàm cleanup khi unmount.
+ */
 export function subscribeAgentEvents(onMessage: (msg: RealtimeWsMessage) => void): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
@@ -366,6 +408,7 @@ export function subscribeAgentEvents(onMessage: (msg: RealtimeWsMessage) => void
 
   const connect = () => {
     if (closed) return;
+    // Tự động chọn wss:// hoặc ws:// khớp với giao thức trang hiện tại (hỗ trợ cả dev proxy lẫn agent)
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
     ws = new WebSocket(wsUrl);
@@ -380,6 +423,7 @@ export function subscribeAgentEvents(onMessage: (msg: RealtimeWsMessage) => void
     };
 
     ws.onclose = () => {
+      // Chỉ tự động thử kết nối lại khi caller chưa chủ động hủy đăng ký (unmount)
       if (!closed) {
         retryTimer = window.setTimeout(connect, 2500);
       }
@@ -389,6 +433,7 @@ export function subscribeAgentEvents(onMessage: (msg: RealtimeWsMessage) => void
   connect();
 
   return () => {
+    // Đánh dấu closed trước khi đóng socket để onclose không hẹn lịch reconnect nữa
     closed = true;
     if (retryTimer !== null) {
       window.clearTimeout(retryTimer);

@@ -1,3 +1,8 @@
+/**
+ * Panel quản lý mạng lưới vùng đồng bộ (Multi-Zone Sync).
+ * Cho phép khám phá vùng trên Cloud, tạo/tham gia/rời vùng, xem vùng đang hoạt động,
+ * đổi tên vùng, gỡ thiết bị offline (dọn relay/tombstone) và bỏ phiếu xóa vùng (>= 2/3).
+ */
 import React, { useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -32,12 +37,19 @@ import {
 import { api } from '../services/api';
 import { FolderBrowserModal } from './FolderBrowserModal';
 
+/** Props cho component SyncZonesPanel. */
 interface SyncZonesPanelProps {
+  /** Cấu hình công khai hiện tại chứa danh sách vùng và activeZoneId. */
   config: PublicAppConfig;
+  /** Danh sách cảnh báo Safety Guard để đánh dấu trạng thái tạm dừng trên từng thẻ vùng. */
   safetyAlerts?: ZoneSafetyAlert[];
+  /** Callback gọi sau khi tạo/tham gia/rời/đổi tên/xóa vùng để làm mới Dashboard. */
   onZonesUpdated: () => Promise<void> | void;
 }
 
+/**
+ * Giao diện quản lý các vùng đồng bộ độc lập và modal quản lý thành viên/đồng thuận xóa vùng.
+ */
 export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({
   config,
   safetyAlerts = [],
@@ -518,6 +530,7 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({
       )}
 
       {/* Create Zone Modal */}
+      {/* Dùng createPortal gắn vào document.body để modal phủ toàn màn hình, tránh bị cắt bởi backdrop-blur của panel */}
       {createModalOpen &&
         createPortal(
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
@@ -585,6 +598,7 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({
         )}
 
       {/* Zone Management Modal (Click Title to Rename + Members Bulk Remove + Vote Delete >= 2/3 + Leave Zone) */}
+      {/* Dùng createPortal tương tự để modal quản lý thành viên luôn nổi trên lớp nền chính */}
       {membersModalZone &&
         createPortal(
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">

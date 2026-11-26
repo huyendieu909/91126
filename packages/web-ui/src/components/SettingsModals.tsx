@@ -1,3 +1,7 @@
+/**
+ * Panel quản lý tích hợp dịch vụ ngoài: đăng nhập Google Drive OAuth và ghép nối Telegram 1-Chạm.
+ * Hỗ trợ tự động dò chat Telegram sau khi người dùng bấm START trong app Telegram.
+ */
 import React, { useEffect, useState } from 'react';
 import {
   Cloud,
@@ -18,11 +22,17 @@ import type {
 } from '@foldersync/shared';
 import { api } from '../services/api';
 
+/** Props cho component IntegrationsPanel. */
 interface IntegrationsPanelProps {
+  /** Cấu hình công khai hiện tại (chứa trạng thái Google Auth và Telegram Bot). */
   config: PublicAppConfig;
+  /** Callback cập nhật cấu hình lên component cha sau khi kết nối/ngắt kết nối. */
   onConfigUpdated: (cfg: PublicAppConfig) => void;
 }
 
+/**
+ * Hiển thị hai thẻ cấu hình Google Drive và Telegram Thông Báo 1-Chạm.
+ */
 export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
   config,
   onConfigUpdated,
@@ -93,6 +103,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     };
   }, [pairingSession, botToken, onConfigUpdated]);
 
+  /** Mở popup đăng nhập Google OAuth2; khi xong popup sẽ gửi postMessage GOOGLE_AUTH_SUCCESS về App. */
   const handleGoogleLogin = async () => {
     setGoogleMsg(null);
     try {
@@ -103,11 +114,13 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
+  /** Ngắt kết nối tài khoản Google Drive hiện tại. */
   const handleGoogleDisconnect = async () => {
     const updated = await api.disconnectGoogle();
     onConfigUpdated(updated);
   };
 
+  /** Bắt đầu phiên ghép nối Telegram 1-Chạm và mở deep link sang ứng dụng Telegram. */
   const handleStartPairing = async (target: 'private' | 'group') => {
     setLoadingPair(true);
     setTeleStatus(null);
@@ -127,6 +140,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
+  /** Quét thủ công các cuộc trò chuyện gần đây với bot để chọn kênh nhận thông báo. */
   const handleDiscoverChats = async () => {
     setScanningChats(true);
     setTeleStatus(null);
@@ -157,6 +171,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
+  /** Lưu cuộc trò chuyện đã chọn từ dropdown làm kênh nhận thông báo mặc định. */
   const handleSelectChat = async () => {
     if (!selectedChatId) return;
     setSelectingChat(true);
@@ -182,6 +197,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
+  /** Bật hoặc tạm dừng gửi thông báo Telegram mà không xóa cấu hình bot/chat đã liên kết. */
   const handleToggleTelegramEnabled = async (nextEnabled: boolean) => {
     setTeleStatus(null);
     try {
@@ -199,6 +215,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
+  /** Ngắt hoàn toàn liên kết Telegram khỏi cấu hình. */
   const handleTelegramDisconnect = async () => {
     setTeleStatus(null);
     const updated = await api.disconnectTelegram();
@@ -207,6 +224,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     setTeleStatus('ℹ️ Đã ngắt liên kết kênh thông báo Telegram.');
   };
 
+  /** Gửi một tin nhắn thử nghiệm để xác nhận bot và chat ID hoạt động bình thường. */
   const handleTestTelegram = async () => {
     setTestingTele(true);
     setTeleStatus(null);

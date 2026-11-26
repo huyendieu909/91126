@@ -1,3 +1,7 @@
+/**
+ * Dịch vụ quản lý hệ thống tệp cục bộ: duyệt thư mục, tạo thư mục mới,
+ * chuyển đổi thư mục đồng bộ và xử lý dữ liệu sẵn có (gộp, cô lập sao lưu, tạo thư mục con).
+ */
 import fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
@@ -17,6 +21,7 @@ import {
 } from '@foldersync/shared';
 import type { ConfigService } from './config-service.js';
 
+/** Sự kiện phát ra khi thư mục đồng bộ chính của thiết bị được chuyển đổi */
 export interface FolderChangedEvent {
   previousPath: string | null;
   newPath: string;
@@ -27,11 +32,15 @@ export interface FolderChangedEvent {
   isolatedBackupPath?: string | null;
 }
 
+/**
+ * Cung cấp các thao tác duyệt và chuyển đổi thư mục đồng bộ an toàn trên hệ điều hành.
+ */
 export class FolderService extends EventEmitter {
   constructor(private readonly configService: ConfigService) {
     super();
   }
 
+  /** Liệt kê các thư mục gốc khả dụng theo hệ điều hành (ổ đĩa Windows, `/`, home, hoặc bộ nhớ Android) */
   public async getSystemRoots(): Promise<string[]> {
     const roots: string[] = [];
     const home = os.homedir();
@@ -66,6 +75,7 @@ export class FolderService extends EventEmitter {
     return roots;
   }
 
+  /** Liệt kê các thư mục con và ước lượng số file có thể đồng bộ trong `targetPath` */
   public async listDirectories(targetPath?: string): Promise<DirectoryBrowseResult> {
     const resolvedPath = path.resolve(targetPath && targetPath.trim() ? targetPath : os.homedir());
     await fs.access(resolvedPath, fsConstants.R_OK);
@@ -102,6 +112,7 @@ export class FolderService extends EventEmitter {
     };
   }
 
+  /** Tạo thư mục mới (hỗ trợ đệ quy) và kiểm tra quyền đọc/ghi */
   public async createDirectory(targetPath: string): Promise<string> {
     if (!targetPath || !targetPath.trim()) {
       throw new Error('Đường dẫn thư mục không được để trống.');
@@ -112,6 +123,10 @@ export class FolderService extends EventEmitter {
     return resolved;
   }
 
+  /**
+   * Chuyển thư mục đồng bộ sang vị trí mới, áp dụng chiến lược xử lý dữ liệu cũ
+   * (`MERGE_ALL`, `ISOLATE_BACKUP`, `CREATE_SUBFOLDER`) và phát sự kiện `folderChanged`.
+   */
   public async switchSyncFolder(
     newPathInput: string,
     mode: SwitchFolderMode = 'POINT_ONLY',
@@ -133,6 +148,7 @@ export class FolderService extends EventEmitter {
       ? path.resolve(currentConfig.syncFolderPath)
       : null;
 
+    // Chặn trường hợp copy đệ quy vô tận khi thư mục đích nằm lồng bên trong thư mục nguồn
     if (
       mode === 'COPY_EXISTING' &&
       previousPath &&
@@ -185,6 +201,7 @@ export class FolderService extends EventEmitter {
     return result;
   }
 
+  /** Đếm số lượng file hợp lệ (có giới hạn độ sâu/số lượng khi duyệt UI để tránh treo với thư mục hệ thống) */
   public async countExistingSyncableFiles(
     dirPath: string,
     options?: {
@@ -237,6 +254,7 @@ export class FolderService extends EventEmitter {
     }
   }
 
+  /** Di chuyển toàn bộ file sẵn có vào `.unsynced_local_backup/<timestamp>` để cô lập trước khi đồng bộ */
   private async isolateExistingFiles(
     targetDir: string,
   ): Promise<{ movedFilesCount: number; backupDir: string | null }> {
@@ -275,6 +293,7 @@ export class FolderService extends EventEmitter {
     }
   }
 
+  /** Sao chép đệ quy dữ liệu sang thư mục mới, bỏ qua các thư mục tạm nội bộ của FolderSync */
   private async copyDirectoryRecursive(srcDir: string, destDir: string): Promise<number> {
     await fs.mkdir(destDir, { recursive: true });
     const entries = await fs.readdir(srcDir, { withFileTypes: true });

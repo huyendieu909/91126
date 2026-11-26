@@ -1,3 +1,7 @@
+/**
+ * Modal duyệt và chọn thư mục cục bộ trên máy host thông qua API của desktop-agent.
+ * Hỗ trợ tạo thư mục mới, chọn chiến lược xử lý dữ liệu có sẵn và chế độ đổi thư mục đồng bộ.
+ */
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -18,11 +22,17 @@ import type {
 } from '@foldersync/shared';
 import { api } from '../services/api';
 
+/** Props cho modal duyệt thư mục FolderBrowserModal. */
 interface FolderBrowserModalProps {
+  /** Cờ bật/tắt hiển thị modal. */
   isOpen: boolean;
+  /** True khi đang đổi thư mục của một vùng đã tồn tại (hiện thêm tùy chọn copy dữ liệu cũ). */
   isSwitchingExisting: boolean;
+  /** Đường dẫn thư mục đồng bộ hiện tại (nếu có) để mở sẵn khi bật modal. */
   currentSyncPath: string | null;
+  /** Callback đóng modal. */
   onClose: () => void;
+  /** Callback xác nhận đường dẫn đã chọn, chế độ chuyển thư mục và chiến lược xử lý file có sẵn. */
   onConfirm: (
     selectedPath: string,
     mode: SwitchFolderMode,
@@ -30,6 +40,9 @@ interface FolderBrowserModalProps {
   ) => Promise<void>;
 }
 
+/**
+ * Hộp thoại duyệt cây thư mục máy tính, render qua React Portal vào `document.body`.
+ */
 export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   isOpen,
   isSwitchingExisting,
@@ -48,6 +61,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  /** Gọi API đọc danh sách thư mục con tại `targetPath` và đồng bộ ô nhập đường dẫn. */
   const loadDirectory = async (targetPath?: string) => {
     setLoading(true);
     setError(null);
@@ -70,6 +84,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
 
   if (!isOpen) return null;
 
+  /** Tạo thư mục con mới bên trong thư mục đang mở và điều hướng vào thư mục vừa tạo. */
   const handleCreateFolder = async () => {
     if (!newFolderName.trim() || !browseData) return;
     setError(null);
@@ -85,6 +100,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     }
   };
 
+  /** Xác nhận đường dẫn đang chọn và đóng modal sau khi callback `onConfirm` hoàn tất. */
   const handleConfirm = async () => {
     if (!manualPath.trim()) return;
     setSubmitting(true);
@@ -99,6 +115,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     }
   };
 
+  // Render trực tiếp vào document.body qua Portal để thoát khỏi stacking context (backdrop-blur/overflow) của card cha
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
       <div className="w-full max-w-2xl rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">

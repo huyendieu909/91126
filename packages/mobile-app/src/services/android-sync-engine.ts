@@ -1,3 +1,10 @@
+/**
+ * Engine đồng bộ phía Android cho FolderSync Mobile, triển khai giao thức `list-file.md`:
+ * - Quét nhanh (`readAndroidLocalListFast`) để hiển thị UI và quét đầy đủ kèm SHA-256 (`scanAndroidLocalFolder`) khi đồng bộ.
+ * - Quản lý đa vùng (discover, join/create, activate, leave, remove devices, rename, vote delete quorum >= 2/3).
+ * - Safety Guard chống mất thư mục (`MISSING_LOCAL_FOLDER`) và xóa hàng loạt (`MASS_DELETE_GUARD`).
+ * - Ephemeral Relay tự hủy file tạm trên Drive sau khi mọi thành viên đã đồng bộ, Dual-Bar Progress và thông báo Telegram.
+ */
 import {
   DEFAULT_ZONE_ID,
   DEFAULT_ZONE_NAME,
@@ -51,6 +58,7 @@ const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
 const WORKSPACE_FOLDER_NAME = '.FolderSync_Workspace';
 const TRANSFER_CONCURRENCY = 8;
 
+/** Tạo object `SyncProgress` chuẩn hóa phần trăm cho các bước trước/sau pha truyền tải file. */
 function makeProgress(
   phase: SyncProgressPhase,
   current = 0,
@@ -62,6 +70,7 @@ function makeProgress(
   return { phase, current, total, currentPath, message, percent };
 }
 
+/** Chạy danh sách tác vụ bất đồng bộ theo pool giới hạn `concurrency` worker để tránh quá tải mạng/JS thread. */
 async function runWithConcurrency<T>(
   items: T[],
   concurrency: number,
@@ -79,6 +88,10 @@ async function runWithConcurrency<T>(
   await Promise.all(runners);
 }
 
+/**
+ * Mở hộp thoại chọn thư mục đồng bộ mới và cập nhật binding cho vùng đang hoạt động.
+ * Hỗ trợ 2 chế độ: `POINT_ONLY` (reset revision/baseline để đồng bộ lại) hoặc `COPY_EXISTING` (chép sẵn file cũ).
+ */
 export async function pickAndSwitchAndroidSyncFolder(
   mode: SwitchFolderMode,
 ): Promise<{ updatedState: MobileAppState; copiedCount: number } | null> {
@@ -131,6 +144,10 @@ export async function pickAndSwitchAndroidSyncFolder(
   return { updatedState, copiedCount };
 }
 
+/**
+ * Quét đầy đủ thư mục cục bộ trên Android/Web-Sim, tính SHA-256 cho mọi file đang có và đối chiếu với
+ * `list-file.md` cũ để giữ nguyên metadata file không đổi hoặc đánh dấu `DELETED` cho file đã bị xóa.
+ */
 export async function scanAndroidLocalFolder(
   directoryUri: string,
   deviceName: string,
@@ -172,6 +189,7 @@ export async function scanAndroidLocalFolder(
     const exactSize = base64ToUint8Array(base64Content).byteLength;
     const prev = prevMap.get(name);
 
+    // Nếu nội dung SHA-256 trùng khớp với entry ACTIVE cũ thì giữ nguyên metadata để tránh đổi modifiedAt giả
     if (prev && prev.status === 'ACTIVE' && prev.sha256 === sha256) {
       hashedEntries[idx] = prev;
     } else {
@@ -201,6 +219,7 @@ export async function scanAndroidLocalFolder(
   for (const [relPath, prev] of prevMap.entries()) {
     if (!seen.has(relPath)) {
       if (prev.status === 'ACTIVE') {
+        // Nếu thiết bị này chưa từng tải file đó về (`syncedDevices` không chứa `deviceName`) thì không đánh dấu DELETED
         if (prev.syncedDevices && !prev.syncedDevices.includes(deviceName)) {
           continue;
         }
@@ -296,6 +315,7 @@ export async function readAndroidLocalListFast(
   };
 }
 
+/** Tìm hoặc tạo mới thư mục gốc `.FolderSync_Workspace` trên Google Drive. */
 async function ensureDriveWorkspace(state: MobileAppState): Promise<string> {
   if (state.googleAuth.driveRootFolderId) {
     return state.googleAuth.driveRootFolderId;
@@ -328,6 +348,10 @@ async function ensureDriveWorkspace(state: MobileAppState): Promise<string> {
   return created.id;
 }
 
+/**
+ * Đẩy nội dung văn bản hoặc Base64 lên Google Drive bằng multipart upload.
+ * Nếu có callback `onProgress` và môi trường hỗ trợ `XMLHttpRequest`, ưu tiên dùng XHR để đo tiến độ upload theo byte.
+ */
 async function uploadTextOrBase64ToDrive(
   token: string,
   fileName: string,
@@ -412,6 +436,7 @@ async function uploadTextOrBase64ToDrive(
   return data.id;
 }
 
+/** Tìm hoặc tạo thư mục `Zone_<zoneId>` trên Drive (Default Zone dùng thẳng `rootFolderId`). */
 async function ensureZoneDriveFolder(
   token: string,
   rootFolderId: string,
@@ -449,6 +474,7 @@ async function ensureZoneDriveFolder(
   return created.id;
 }
 
+/** Đọc file `zones-registry.json` trên Drive để biết danh sách vùng đồng bộ và thành viên toàn mạng. */
 async function readDriveZonesRegistry(
   token: string,
   rootFolderId: string,
@@ -472,6 +498,7 @@ async function readDriveZonesRegistry(
   return { doc: parseZonesRegistry(await res.text()), fileId };
 }
 
+/** Quét danh sách vùng từ `zones-registry.json` trên Drive và đồng bộ trạng thái vào cấu hình cục bộ. */
 export async function discoverAndroidZones(): Promise<MobileAppState> {
   const initialState = await loadMobileConfig();
   const { token, updatedState: state } = await getValidMobileAccessToken(initialState);
@@ -544,6 +571,10 @@ export async function discoverAndroidZones(): Promise<MobileAppState> {
   return nextState;
 }
 
+/**
+ * Chọn thư mục trên điện thoại để tham gia vùng có sẵn hoặc tạo vùng mới.
+ * Chặn việc gắn trùng 1 thư mục cho 2 vùng khác nhau để tránh xung đột `list-file.md`.
+ */
 export async function joinOrCreateAndroidZone(params: {
   zoneId?: string;
   zoneName: string;
@@ -628,6 +659,7 @@ export async function joinOrCreateAndroidZone(params: {
   return updatedState;
 }
 
+/** Chuyển vùng đang hoạt động trên điện thoại sang một vùng đã tham gia (`joined === true`). */
 export async function activateAndroidZone(zoneId: string): Promise<MobileAppState> {
   const current = await loadMobileConfig();
   const target = (current.zones ?? []).find((z) => z.zoneId === zoneId && z.joined);
@@ -645,6 +677,11 @@ export async function activateAndroidZone(zoneId: string): Promise<MobileAppStat
   return updated;
 }
 
+/**
+ * Gỡ một hoặc nhiều thiết bị khỏi vùng trên `zones-registry.json` và `list-file.md` trên Drive.
+ * Nếu sau khi gỡ, số phiếu xóa còn lại đạt quorum >= 2/3 thì tự động xóa luôn thư mục vùng trên Drive;
+ * ngược lại kích hoạt Ephemeral Relay Auto-Purge & dọn tombstone `DELETED` cho các thành viên còn lại.
+ */
 async function removeDevicesFromRemoteZone(
   initialState: MobileAppState,
   zoneId: string,
@@ -795,6 +832,7 @@ async function removeDevicesFromRemoteZone(
   return { purgedRelayCount, purgedTombstoneCount, listFileId, zoneDeleted: false };
 }
 
+/** Rời khỏi một vùng đồng bộ (rút tên thiết bị khỏi Cloud nhưng giữ nguyên file trên điện thoại). */
 export async function leaveAndroidZone(zoneId: string): Promise<MobileAppState> {
   const current = await loadMobileConfig();
   const remoteRes = await removeDevicesFromRemoteZone(current, zoneId, [current.deviceName]).catch(
@@ -834,6 +872,7 @@ export async function leaveAndroidZone(zoneId: string): Promise<MobileAppState> 
   return updated;
 }
 
+/** Gỡ các thiết bị khác khỏi vùng hiện tại và cập nhật lại trạng thái vùng + safetyAlerts cục bộ. */
 export async function removeAndroidZoneDevices(
   zoneId: string,
   deviceNames: string[],
@@ -907,6 +946,7 @@ export async function removeAndroidZoneDevices(
   };
 }
 
+/** Đổi tên hiển thị của vùng đồng bộ trên `zones-registry.json` (Cloud) và cấu hình cục bộ. */
 export async function renameAndroidZone(
   zoneId: string,
   newZoneName: string,
@@ -947,6 +987,10 @@ export async function renameAndroidZone(
   return updated;
 }
 
+/**
+ * Gửi hoặc rút lại phiếu đồng thuận xóa vùng (>= 2/3 thành viên).
+ * Không cho phép xóa Default Zone vì đây là vùng chứa cấu hình gốc.
+ */
 export async function voteDeleteAndroidZone(
   zoneId: string,
   approve = true,
@@ -1055,6 +1099,11 @@ export async function voteDeleteAndroidZone(
   return { deleted: false, updatedState: updated, quorum };
 }
 
+/**
+ * Xử lý cảnh báo Safety Guard (`MISSING_LOCAL_FOLDER` hoặc `MASS_DELETE_GUARD`) theo lựa chọn của người dùng:
+ * rời vùng, tạo lại/chọn lại thư mục để khôi phục, chấp nhận xóa thay thế (`bypassMassDeleteGuard`),
+ * hoặc khôi phục file cũ bị thiếu từ Cloud nhưng vẫn giữ các file mới thêm.
+ */
 export async function resolveAndroidZoneSafetyAlert(
   zoneId: string,
   action: ZoneSafetyResolutionAction,
@@ -1266,6 +1315,13 @@ export async function resolveAndroidZoneSafetyAlert(
   throw new Error(`Hành động xử lý an toàn không hợp lệ: ${String(action)}`);
 }
 
+/**
+ * Chạy một chu kỳ đồng bộ 2 chiều hoàn chỉnh giữa thư mục Android hiện tại và Google Drive:
+ * 1. Quét & băm SHA-256 cục bộ (kèm Safety Guard kiểm tra mất thư mục / xóa hàng loạt).
+ * 2. Tải `list-file.md` trên Drive, tính diff theo 3 chiều (local vs remote vs baseline).
+ * 3. Tải file mới/cập nhật, đẩy file mới/sửa, xử lý `@NEED_UPLOAD` relay, tách `.conflict-<device>`, lan truyền xóa.
+ * 4. Tự hủy file relay tạm trên Drive khi mọi `knownDevices` (>= 2) đã nhận đủ, cập nhật `list-file.md` & Telegram.
+ */
 export async function runAndroidSyncNow(
   reason = 'MANUAL',
   onProgress?: (progress: SyncProgress | null) => void,
@@ -1422,6 +1478,7 @@ export async function runAndroidSyncNow(
 
     const zoneBaseline = state.zoneBaselines?.[activeZoneId] ?? state.baselineHashes;
     const diff = diffListFiles(localDoc.entries, remoteDoc, zoneBaseline);
+    // Kiểm tra Safety Guard: tạm dừng nếu phát hiện mất quá nhiều file so với baseline mà không có cờ bypass
     if (!options?.bypassMassDeleteGuard) {
       const guard = evaluateMassDeleteGuard({ baselineHashes: zoneBaseline, diff });
       if (guard.triggered) {
@@ -1545,6 +1602,7 @@ export async function runAndroidSyncNow(
       diff.conflicts.length +
       diff.toMarkDeletedRemotely.length;
 
+    // Khởi tạo Dual-Bar Progress Tracker (theo dõi đồng thời thanh Tổng và thanh File hiện tại theo byte)
     const tracker = new SyncProgressTracker({
       overallTotal,
       overallBytesTotal,
