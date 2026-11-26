@@ -93,6 +93,35 @@ async function walkSimDir(
   }
 }
 
+async function walkSimDirMeta(
+  rootDir: string,
+  currentDir: string,
+  out: Array<{ relPath: string; size: number; modifiedAt: string }>,
+): Promise<void> {
+  const entries = await fs.readdir(currentDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (shouldIgnoreSyncEntryName(entry.name, { ignoreListFile: false })) continue;
+    const full = path.join(currentDir, entry.name);
+    const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+    if (rel === 'list-file.md') continue;
+
+    if (entry.isDirectory()) {
+      await walkSimDirMeta(rootDir, full, out);
+    } else if (entry.isFile()) {
+      try {
+        const st = await fs.stat(full);
+        out.push({
+          relPath: rel,
+          size: st.size,
+          modifiedAt: st.mtime.toISOString(),
+        });
+      } catch {
+        // Ignore transient vanished files
+      }
+    }
+  }
+}
+
 function mobileDevFsPlugin(): Plugin {
   return {
     name: 'foldersync-mobile-dev-fs',
@@ -133,9 +162,42 @@ function mobileDevFsPlugin(): Plugin {
 
           if (req.method === 'GET' && route === 'scan') {
             const dir = path.resolve(parsedUrl.searchParams.get('dir') || '');
-            await fs.mkdir(dir, { recursive: true });
+            const createIfMissing = parsedUrl.searchParams.get('createIfMissing') !== 'false';
+            if (!createIfMissing) {
+              const st = await fs.stat(dir).catch(() => null);
+              if (!st || !st.isDirectory()) {
+                sendJson(res, 404, { error: 'MISSING_LOCAL_FOLDER', missing: true });
+                return;
+              }
+            } else {
+              await fs.mkdir(dir, { recursive: true });
+            }
             const files: Array<{ relPath: string; b64: string }> = [];
             await walkSimDir(dir, dir, files);
+            let listFileMarkdown: string | null = null;
+            try {
+              listFileMarkdown = await fs.readFile(path.join(dir, 'list-file.md'), 'utf-8');
+            } catch {
+              listFileMarkdown = null;
+            }
+            sendJson(res, 200, { files, listFileMarkdown });
+            return;
+          }
+
+          if (req.method === 'GET' && route === 'list') {
+            const dir = path.resolve(parsedUrl.searchParams.get('dir') || '');
+            const createIfMissing = parsedUrl.searchParams.get('createIfMissing') !== 'false';
+            if (!createIfMissing) {
+              const st = await fs.stat(dir).catch(() => null);
+              if (!st || !st.isDirectory()) {
+                sendJson(res, 404, { error: 'MISSING_LOCAL_FOLDER', missing: true });
+                return;
+              }
+            } else {
+              await fs.mkdir(dir, { recursive: true });
+            }
+            const files: Array<{ relPath: string; size: number; modifiedAt: string }> = [];
+            await walkSimDirMeta(dir, dir, files);
             let listFileMarkdown: string | null = null;
             try {
               listFileMarkdown = await fs.readFile(path.join(dir, 'list-file.md'), 'utf-8');

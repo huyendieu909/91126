@@ -2,6 +2,7 @@ import {
   DEFAULT_ZONE_ID,
   DEFAULT_ZONE_NAME,
   type LocalZoneBinding,
+  type ZoneSafetyAlert,
 } from '@foldersync/shared';
 import {
   getDefaultDesktopBridgeUrl,
@@ -21,6 +22,7 @@ export interface MobileAppState {
   activeZoneId: string;
   zones: LocalZoneBinding[];
   zoneBaselines: Record<string, Record<string, string>>;
+  safetyAlerts?: Record<string, ZoneSafetyAlert>;
   desktopBridgeUrl: string;
   googleAuth: {
     clientId: string;
@@ -56,6 +58,7 @@ function createDefaultState(): MobileAppState {
     activeZoneId: DEFAULT_ZONE_ID,
     zones: [],
     zoneBaselines: {},
+    safetyAlerts: {},
     desktopBridgeUrl: getDefaultDesktopBridgeUrl(),
     googleAuth: {
       clientId: DEFAULT_CLIENT_ID,
@@ -91,6 +94,7 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
       activeZoneId: parsed.activeZoneId || DEFAULT_ZONE_ID,
       zones: Array.isArray(parsed.zones) ? parsed.zones : [],
       zoneBaselines: parsed.zoneBaselines ?? {},
+      safetyAlerts: parsed.safetyAlerts ?? {},
       desktopBridgeUrl: parsed.desktopBridgeUrl || defaults.desktopBridgeUrl,
       googleAuth: {
         ...defaults.googleAuth,

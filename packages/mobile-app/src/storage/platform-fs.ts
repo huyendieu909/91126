@@ -285,7 +285,35 @@ async function ensureNativeSafSubdirectory(
   return StorageAccessFramework.makeDirectoryAsync(parentDirUri, dirName);
 }
 
-export async function scanPlatformDirectory(directoryUri: string): Promise<{
+export class MissingLocalFolderError extends Error {
+  public readonly code = 'MISSING_LOCAL_FOLDER';
+
+  constructor(directoryUri: string) {
+    super(`Thư mục đồng bộ không còn tồn tại hoặc mất quyền truy cập: ${directoryUri}`);
+    this.name = 'MissingLocalFolderError';
+  }
+}
+
+export async function recreatePlatformDirectory(directoryUri: string): Promise<boolean> {
+  if (isWebSimulator()) {
+    const dir = extractLinuxPathFromDevUri(directoryUri);
+    const res = await fetch('/__mobile_dev_fs/mkdir', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir }),
+    });
+    if (!res.ok) {
+      throw new Error(`Không thể tạo lại thư mục giả lập "${dir}".`);
+    }
+    return true;
+  }
+  return false;
+}
+
+export async function scanPlatformDirectory(
+  directoryUri: string,
+  options?: { requireExisting?: boolean },
+): Promise<{
   uriMap: Map<string, string>;
   fileContentsB64: Map<string, string>;
   listFileMarkdown: string | null;
@@ -295,7 +323,13 @@ export async function scanPlatformDirectory(directoryUri: string): Promise<{
 
   if (isWebSimulator()) {
     const dir = extractLinuxPathFromDevUri(directoryUri);
-    const res = await fetch(`/__mobile_dev_fs/scan?dir=${encodeURIComponent(dir)}`);
+    const createFlag = options?.requireExisting ? 'false' : 'true';
+    const res = await fetch(
+      `/__mobile_dev_fs/scan?dir=${encodeURIComponent(dir)}&createIfMissing=${createFlag}`,
+    );
+    if (res.status === 404) {
+      throw new MissingLocalFolderError(directoryUri);
+    }
     if (!res.ok) {
       return { uriMap, fileContentsB64, listFileMarkdown: null };
     }
@@ -317,6 +351,15 @@ export async function scanPlatformDirectory(directoryUri: string): Promise<{
     };
   }
 
+  try {
+    await StorageAccessFramework.readDirectoryAsync(directoryUri);
+  } catch {
+    if (options?.requireExisting) {
+      throw new MissingLocalFolderError(directoryUri);
+    }
+    return { uriMap, fileContentsB64, listFileMarkdown: null };
+  }
+
   await scanNativeSafRecursive(directoryUri, '', uriMap, fileContentsB64);
   let listFileMarkdown: string | null = null;
   const listFileUri = uriMap.get(LIST_FILE_NAME);
@@ -331,6 +374,116 @@ export async function scanPlatformDirectory(directoryUri: string): Promise<{
   }
 
   return { uriMap, fileContentsB64, listFileMarkdown };
+}
+
+export interface PlatformFastFileMeta {
+  relPath: string;
+  size?: number;
+  modifiedAt?: string;
+}
+
+async function scanNativeSafMetadataRecursive(
+  dirUri: string,
+  prefix: string,
+  uriMap: Map<string, string>,
+  fileMetaList: PlatformFastFileMeta[],
+): Promise<void> {
+  let childUris: string[] = [];
+  try {
+    childUris = await StorageAccessFramework.readDirectoryAsync(dirUri);
+  } catch {
+    return;
+  }
+
+  for (const uri of childUris) {
+    const name = extractFileNameFromSafUri(uri);
+    if (shouldIgnoreSyncFileName(name)) {
+      continue;
+    }
+
+    const relPath = prefix ? `${prefix}/${name}` : name;
+    if (relPath === LIST_FILE_NAME) {
+      uriMap.set(relPath, uri);
+      continue;
+    }
+
+    try {
+      await StorageAccessFramework.readDirectoryAsync(uri);
+      await scanNativeSafMetadataRecursive(uri, relPath, uriMap, fileMetaList);
+      continue;
+    } catch {
+      // Not a directory -> record URI only without reading Base64 or hashing
+    }
+
+    uriMap.set(relPath, uri);
+    fileMetaList.push({ relPath });
+  }
+}
+
+/**
+ * Quét nhanh chỉ mục & URI để hiển thị UI / chuyển vùng tức thì,
+ * KHÔNG đọc nội dung Base64 và KHÔNG băm SHA-256 trên JS thread.
+ */
+export async function scanPlatformDirectoryFast(
+  directoryUri: string,
+  options?: { requireExisting?: boolean },
+): Promise<{
+  uriMap: Map<string, string>;
+  fileMetaList: PlatformFastFileMeta[];
+  listFileMarkdown: string | null;
+}> {
+  const uriMap = new Map<string, string>();
+  const fileMetaList: PlatformFastFileMeta[] = [];
+
+  if (isWebSimulator()) {
+    const dir = extractLinuxPathFromDevUri(directoryUri);
+    const createFlag = options?.requireExisting ? 'false' : 'true';
+    const res = await fetch(
+      `/__mobile_dev_fs/list?dir=${encodeURIComponent(dir)}&createIfMissing=${createFlag}`,
+    );
+    if (res.status === 404) {
+      throw new MissingLocalFolderError(directoryUri);
+    }
+    if (!res.ok) {
+      return { uriMap, fileMetaList, listFileMarkdown: null };
+    }
+    const data = (await res.json()) as {
+      files: Array<{ relPath: string; size?: number; modifiedAt?: string }>;
+      listFileMarkdown: string | null;
+    };
+    for (const item of data.files) {
+      uriMap.set(item.relPath, `${DEV_FS_PREFIX}${dir}/${item.relPath}`);
+      fileMetaList.push(item);
+    }
+    if (data.listFileMarkdown !== null) {
+      uriMap.set(LIST_FILE_NAME, `${DEV_FS_PREFIX}${dir}/${LIST_FILE_NAME}`);
+    }
+    return { uriMap, fileMetaList, listFileMarkdown: data.listFileMarkdown };
+  }
+
+  try {
+    await StorageAccessFramework.readDirectoryAsync(directoryUri);
+  } catch {
+    if (options?.requireExisting) {
+      throw new MissingLocalFolderError(directoryUri);
+    }
+    return { uriMap, fileMetaList, listFileMarkdown: null };
+  }
+
+  await scanNativeSafMetadataRecursive(directoryUri, '', uriMap, fileMetaList);
+  let listFileMarkdown: string | null = null;
+  const listFileUri = uriMap.get(LIST_FILE_NAME);
+  if (listFileUri) {
+    try {
+      listFileMarkdown = await FileSystem.readAsStringAsync(listFileUri, {
+        encoding: FileSystem.EncodingType.UTF8,
+      });
+    } catch {
+      listFileMarkdown = null;
+    }
+  }
+
+  return { uriMap, fileMetaList, listFileMarkdown };
 }
 
 export async function writePlatformFile(

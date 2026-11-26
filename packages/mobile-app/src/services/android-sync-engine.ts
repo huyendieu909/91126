@@ -4,7 +4,10 @@ import {
   LIST_FILE_NAME,
   SyncProgressTracker,
   ZONES_REGISTRY_FILE_NAME,
+  buildZoneSafetyAlertMessage,
+  computeZoneDeleteQuorum,
   diffListFiles,
+  evaluateMassDeleteGuard,
   parseListFile,
   parseZonesRegistry,
   serializeListFile,
@@ -17,6 +20,9 @@ import {
   type SyncProgress,
   type SyncProgressPhase,
   type SyncRunSummary,
+  type ZoneDeleteQuorumInfo,
+  type ZoneSafetyAlert,
+  type ZoneSafetyResolutionAction,
   type ZonesRegistryDocument,
 } from '@foldersync/shared';
 import {
@@ -26,14 +32,17 @@ import {
   type MobileAppState,
 } from '../storage/mobile-config';
 import {
+  MissingLocalFolderError,
   base64ToUint8Array,
   computeSha256HexFromBase64,
   copyDirectoryFilesFlat,
   deletePlatformFile,
   downloadUrlAsBase64,
   readPlatformFileBase64,
+  recreatePlatformDirectory,
   requestSyncDirectoryUri,
   scanPlatformDirectory,
+  scanPlatformDirectoryFast,
   writePlatformFile,
 } from '../storage/platform-fs';
 
@@ -125,9 +134,12 @@ export async function pickAndSwitchAndroidSyncFolder(
 export async function scanAndroidLocalFolder(
   directoryUri: string,
   deviceName: string,
+  options?: { requireExisting?: boolean },
 ): Promise<{ doc: ListFileDocument; uriMap: Map<string, string> }> {
-  const { uriMap, fileContentsB64, listFileMarkdown } =
-    await scanPlatformDirectory(directoryUri);
+  const { uriMap, fileContentsB64, listFileMarkdown } = await scanPlatformDirectory(
+    directoryUri,
+    options,
+  );
 
   let existingDoc: ListFileDocument = {
     lastUpdatedAt: new Date(0).toISOString(),
@@ -213,6 +225,72 @@ export async function scanAndroidLocalFolder(
       updatedByDevice: deviceName,
       revision: existingDoc.revision,
       entries: nextEntries,
+    },
+    uriMap,
+  };
+}
+
+/**
+ * Đọc nhanh danh sách file cục bộ và list-file.md để render / chuyển vùng mượt,
+ * bỏ qua bước đọc Base64 và tính SHA-256 nặng nề cho tới khi người dùng bấm Đồng bộ.
+ */
+export async function readAndroidLocalListFast(
+  directoryUri: string,
+  deviceName: string,
+  options?: { requireExisting?: boolean },
+): Promise<{ doc: ListFileDocument; uriMap: Map<string, string> }> {
+  const { uriMap, fileMetaList, listFileMarkdown } = await scanPlatformDirectoryFast(
+    directoryUri,
+    options,
+  );
+
+  const nowIso = new Date().toISOString();
+  let existingDoc: ListFileDocument = {
+    lastUpdatedAt: new Date(0).toISOString(),
+    updatedByDevice: deviceName,
+    revision: 0,
+    entries: [],
+  };
+
+  if (listFileMarkdown) {
+    try {
+      existingDoc = parseListFile(listFileMarkdown);
+    } catch {
+      // Ignore parse error
+    }
+  }
+
+  const prevMap = new Map<string, FileIndexEntry>();
+  for (const e of existingDoc.entries) {
+    prevMap.set(e.relativePath, e);
+  }
+
+  const nextEntries: FileIndexEntry[] = [];
+  for (const meta of fileMetaList) {
+    const prev = prevMap.get(meta.relPath);
+    if (prev && prev.status === 'ACTIVE') {
+      nextEntries.push(prev);
+    } else {
+      nextEntries.push({
+        relativePath: meta.relPath,
+        sha256: '-',
+        size: meta.size ?? 0,
+        modifiedAt: meta.modifiedAt ?? nowIso,
+        status: 'ACTIVE',
+        updatedBy: deviceName,
+        driveFileId: '-',
+        syncedDevices: [deviceName],
+      });
+    }
+  }
+
+  return {
+    doc: {
+      lastUpdatedAt: existingDoc.lastUpdatedAt,
+      updatedByDevice: existingDoc.updatedByDevice,
+      revision: existingDoc.revision,
+      knownDevices: existingDoc.knownDevices,
+      entries: nextEntries.sort((a, b) => a.relativePath.localeCompare(b.relativePath)),
     },
     uriMap,
   };
@@ -405,6 +483,9 @@ export async function discoverAndroidZones(): Promise<MobileAppState> {
     localMap.set(z.zoneId, { ...z });
   }
 
+  const remoteIds = new Set(reg.zones.map((rz) => rz.zoneId));
+  const hasRemoteRegistry = reg.updatedAt !== new Date(0).toISOString();
+
   for (const rz of reg.zones) {
     const existing = localMap.get(rz.zoneId);
     if (existing) {
@@ -415,6 +496,7 @@ export async function discoverAndroidZones(): Promise<MobileAppState> {
         driveFolderId: rz.driveFolderId || existing.driveFolderId,
         listFileDriveId: rz.listFileDriveId ?? existing.listFileDriveId,
         memberDevices: rz.memberDevices,
+        deleteVotes: rz.deleteVotes ?? [],
       });
     } else {
       localMap.set(rz.zoneId, {
@@ -428,13 +510,35 @@ export async function discoverAndroidZones(): Promise<MobileAppState> {
         lastSyncedRevision: 0,
         lastSyncedAt: null,
         memberDevices: rz.memberDevices,
+        deleteVotes: rz.deleteVotes ?? [],
       });
     }
   }
 
+  let activeZoneDeleted = false;
+  const nextSafetyAlerts = { ...(state.safetyAlerts ?? {}) };
+  if (hasRemoteRegistry) {
+    for (const zId of [...localMap.keys()]) {
+      if (zId !== DEFAULT_ZONE_ID && !remoteIds.has(zId)) {
+        localMap.delete(zId);
+        delete nextSafetyAlerts[zId];
+        if (state.activeZoneId === zId) {
+          activeZoneDeleted = true;
+        }
+      }
+    }
+  }
+
+  const mergedZones = [...localMap.values()];
+  const fallback = mergedZones.find((z) => z.joined && z.localFolderPath);
   const nextState: MobileAppState = {
     ...state,
-    zones: [...localMap.values()],
+    activeZoneId: activeZoneDeleted ? (fallback?.zoneId ?? DEFAULT_ZONE_ID) : state.activeZoneId,
+    syncDirectoryUri: activeZoneDeleted
+      ? (fallback?.localFolderPath ?? null)
+      : state.syncDirectoryUri,
+    zones: mergedZones,
+    safetyAlerts: nextSafetyAlerts,
   };
   await saveMobileConfig(nextState);
   return nextState;
@@ -545,23 +649,44 @@ async function removeDevicesFromRemoteZone(
   initialState: MobileAppState,
   zoneId: string,
   deviceNames: string[],
-): Promise<{ purgedRelayCount: number; purgedTombstoneCount: number; listFileId: string | null }> {
+): Promise<{
+  purgedRelayCount: number;
+  purgedTombstoneCount: number;
+  listFileId: string | null;
+  zoneDeleted: boolean;
+}> {
   const removedSet = new Set(deviceNames.map((d) => d.trim()).filter(Boolean));
   if (removedSet.size === 0) {
-    return { purgedRelayCount: 0, purgedTombstoneCount: 0, listFileId: null };
+    return { purgedRelayCount: 0, purgedTombstoneCount: 0, listFileId: null, zoneDeleted: false };
   }
 
   const { token, updatedState: state } = await getValidMobileAccessToken(initialState);
   const rootFolderId = await ensureDriveWorkspace(state);
 
-  // 1. Update zones-registry.json
+  // 1. Update zones-registry.json (và tự xóa vùng nếu tỷ lệ phiếu còn lại đạt >= 2/3)
+  let zoneDeleted = false;
   const { doc: reg, fileId: regFileId } = await readDriveZonesRegistry(token, rootFolderId);
   const rIdx = reg.zones.findIndex((z) => z.zoneId === zoneId);
   if (rIdx >= 0) {
-    reg.zones[rIdx].memberDevices = (reg.zones[rIdx].memberDevices ?? []).filter(
-      (d) => !removedSet.has(d),
-    );
+    const nextMembers = (reg.zones[rIdx].memberDevices ?? []).filter((d) => !removedSet.has(d));
+    const nextVotes = (reg.zones[rIdx].deleteVotes ?? []).filter((d) => !removedSet.has(d));
+    reg.zones[rIdx].memberDevices = nextMembers;
+    reg.zones[rIdx].deleteVotes = nextVotes;
     reg.updatedAt = new Date().toISOString();
+
+    const quorum = computeZoneDeleteQuorum(nextMembers, nextVotes);
+    if (zoneId !== DEFAULT_ZONE_ID && nextVotes.length > 0 && quorum.reached) {
+      const targetFolderId = reg.zones[rIdx].driveFolderId;
+      if (targetFolderId && targetFolderId !== rootFolderId) {
+        await fetch(`${DRIVE_FILES_API}/${targetFolderId}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => undefined);
+      }
+      reg.zones = reg.zones.filter((z) => z.zoneId !== zoneId);
+      zoneDeleted = true;
+    }
+
     await uploadTextOrBase64ToDrive(
       token,
       ZONES_REGISTRY_FILE_NAME,
@@ -571,6 +696,10 @@ async function removeDevicesFromRemoteZone(
       rootFolderId,
       regFileId ?? undefined,
     );
+  }
+
+  if (zoneDeleted) {
+    return { purgedRelayCount: 0, purgedTombstoneCount: 0, listFileId: null, zoneDeleted: true };
   }
 
   // 2. Update zone's list-file.md + trigger Ephemeral Relay Auto-Purge & DELETED cleanup
@@ -663,23 +792,30 @@ async function removeDevicesFromRemoteZone(
     }
   }
 
-  return { purgedRelayCount, purgedTombstoneCount, listFileId };
+  return { purgedRelayCount, purgedTombstoneCount, listFileId, zoneDeleted: false };
 }
 
 export async function leaveAndroidZone(zoneId: string): Promise<MobileAppState> {
   const current = await loadMobileConfig();
-  await removeDevicesFromRemoteZone(current, zoneId, [current.deviceName]).catch(() => undefined);
+  const remoteRes = await removeDevicesFromRemoteZone(current, zoneId, [current.deviceName]).catch(
+    () => ({ zoneDeleted: false }),
+  );
 
   const latest = await loadMobileConfig();
-  const nextZones = (latest.zones ?? []).map((z) =>
-    z.zoneId === zoneId
-      ? {
-          ...z,
-          joined: false,
-          memberDevices: (z.memberDevices ?? []).filter((d) => d !== latest.deviceName),
-        }
-      : z,
-  );
+  const nextZones = remoteRes.zoneDeleted
+    ? (latest.zones ?? []).filter((z) => z.zoneId !== zoneId)
+    : (latest.zones ?? []).map((z) =>
+        z.zoneId === zoneId
+          ? {
+              ...z,
+              joined: false,
+              memberDevices: (z.memberDevices ?? []).filter((d) => d !== latest.deviceName),
+              deleteVotes: (z.deleteVotes ?? []).filter((d) => d !== latest.deviceName),
+            }
+          : z,
+      );
+  const nextSafetyAlerts = { ...(latest.safetyAlerts ?? {}) };
+  delete nextSafetyAlerts[zoneId];
   const fallback = nextZones.find((z) => z.joined && z.localFolderPath);
   const updated: MobileAppState = {
     ...latest,
@@ -692,6 +828,7 @@ export async function leaveAndroidZone(zoneId: string): Promise<MobileAppState> 
         ? (fallback?.localFolderPath ?? null)
         : latest.syncDirectoryUri,
     zones: nextZones,
+    safetyAlerts: nextSafetyAlerts,
   };
   await saveMobileConfig(updated);
   return updated;
@@ -705,6 +842,7 @@ export async function removeAndroidZoneDevices(
   removedDevices: string[];
   purgedRelayCount: number;
   purgedTombstoneCount: number;
+  zoneDeleted: boolean;
 }> {
   const current = await loadMobileConfig();
   const removedDevices = Array.from(
@@ -720,26 +858,44 @@ export async function removeAndroidZoneDevices(
       removedDevices: [],
       purgedRelayCount: 0,
       purgedTombstoneCount: 0,
+      zoneDeleted: false,
     };
   }
 
-  const { purgedRelayCount, purgedTombstoneCount, listFileId } =
+  const { purgedRelayCount, purgedTombstoneCount, listFileId, zoneDeleted } =
     await removeDevicesFromRemoteZone(current, zoneId, removedDevices);
 
   const latest = await loadMobileConfig();
   const removedSet = new Set(removedDevices);
-  const nextZones = (latest.zones ?? []).map((z) =>
-    z.zoneId === zoneId
-      ? {
-          ...z,
-          listFileDriveId: listFileId ?? z.listFileDriveId ?? null,
-          memberDevices: (z.memberDevices ?? []).filter((d) => !removedSet.has(d)),
-        }
-      : z,
-  );
+  const nextZones = zoneDeleted
+    ? (latest.zones ?? []).filter((z) => z.zoneId !== zoneId)
+    : (latest.zones ?? []).map((z) =>
+        z.zoneId === zoneId
+          ? {
+              ...z,
+              listFileDriveId: listFileId ?? z.listFileDriveId ?? null,
+              memberDevices: (z.memberDevices ?? []).filter((d) => !removedSet.has(d)),
+              deleteVotes: (z.deleteVotes ?? []).filter((d) => !removedSet.has(d)),
+            }
+          : z,
+      );
+  const nextSafetyAlerts = { ...(latest.safetyAlerts ?? {}) };
+  if (zoneDeleted) {
+    delete nextSafetyAlerts[zoneId];
+  }
+  const fallback = nextZones.find((z) => z.joined && z.localFolderPath);
   const updatedState: MobileAppState = {
     ...latest,
+    activeZoneId:
+      zoneDeleted && latest.activeZoneId === zoneId
+        ? (fallback?.zoneId ?? DEFAULT_ZONE_ID)
+        : latest.activeZoneId,
+    syncDirectoryUri:
+      zoneDeleted && latest.activeZoneId === zoneId
+        ? (fallback?.localFolderPath ?? null)
+        : latest.syncDirectoryUri,
     zones: nextZones,
+    safetyAlerts: nextSafetyAlerts,
   };
   await saveMobileConfig(updatedState);
   return {
@@ -747,16 +903,378 @@ export async function removeAndroidZoneDevices(
     removedDevices,
     purgedRelayCount,
     purgedTombstoneCount,
+    zoneDeleted,
   };
+}
+
+export async function renameAndroidZone(
+  zoneId: string,
+  newZoneName: string,
+): Promise<MobileAppState> {
+  const trimmed = newZoneName.trim();
+  if (!trimmed) {
+    throw new Error('Tên vùng mới không được để trống.');
+  }
+
+  const initialState = await loadMobileConfig();
+  const { token, updatedState: state } = await getValidMobileAccessToken(initialState);
+  const rootFolderId = await ensureDriveWorkspace(state);
+  const { doc: reg, fileId: regFileId } = await readDriveZonesRegistry(token, rootFolderId);
+  const rIdx = reg.zones.findIndex((z) => z.zoneId === zoneId);
+  if (rIdx >= 0) {
+    reg.zones[rIdx].zoneName = trimmed;
+    reg.updatedAt = new Date().toISOString();
+    await uploadTextOrBase64ToDrive(
+      token,
+      ZONES_REGISTRY_FILE_NAME,
+      'application/json',
+      serializeZonesRegistry(reg),
+      false,
+      rootFolderId,
+      regFileId ?? undefined,
+    );
+  }
+
+  const latest = await loadMobileConfig();
+  const nextZones = (latest.zones ?? []).map((z) =>
+    z.zoneId === zoneId ? { ...z, zoneName: trimmed } : z,
+  );
+  const updated: MobileAppState = {
+    ...latest,
+    zones: nextZones,
+  };
+  await saveMobileConfig(updated);
+  return updated;
+}
+
+export async function voteDeleteAndroidZone(
+  zoneId: string,
+  approve = true,
+): Promise<{
+  deleted: boolean;
+  updatedState: MobileAppState;
+  quorum: ZoneDeleteQuorumInfo;
+}> {
+  if (!zoneId || zoneId === DEFAULT_ZONE_ID) {
+    throw new Error('Không thể xóa Vùng Mặc Định (Default) vì đang chứa cấu hình gốc.');
+  }
+
+  const initialState = await loadMobileConfig();
+  const { token, updatedState: state } = await getValidMobileAccessToken(initialState);
+  const rootFolderId = await ensureDriveWorkspace(state);
+  const { doc: reg, fileId: regFileId } = await readDriveZonesRegistry(token, rootFolderId);
+  const rIdx = reg.zones.findIndex((z) => z.zoneId === zoneId);
+  const localZone = (state.zones ?? []).find((z) => z.zoneId === zoneId);
+
+  const memberDevices = rIdx >= 0 ? reg.zones[rIdx].memberDevices : (localZone?.memberDevices ?? []);
+  const currentVotes = rIdx >= 0 ? (reg.zones[rIdx].deleteVotes ?? []) : (localZone?.deleteVotes ?? []);
+
+  const voteSet = new Set(currentVotes.map((v) => v.trim()).filter(Boolean));
+  if (approve) {
+    voteSet.add(state.deviceName);
+  } else {
+    voteSet.delete(state.deviceName);
+  }
+
+  const quorum = computeZoneDeleteQuorum(memberDevices, [...voteSet]);
+
+  if (quorum.reached) {
+    const driveFolderId = rIdx >= 0 ? reg.zones[rIdx].driveFolderId : localZone?.driveFolderId;
+    if (driveFolderId && driveFolderId !== rootFolderId) {
+      await fetch(`${DRIVE_FILES_API}/${driveFolderId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => undefined);
+    }
+
+    if (rIdx >= 0) {
+      reg.zones = reg.zones.filter((z) => z.zoneId !== zoneId);
+      reg.updatedAt = new Date().toISOString();
+      await uploadTextOrBase64ToDrive(
+        token,
+        ZONES_REGISTRY_FILE_NAME,
+        'application/json',
+        serializeZonesRegistry(reg),
+        false,
+        rootFolderId,
+        regFileId ?? undefined,
+      );
+    }
+
+    const latest = await loadMobileConfig();
+    const remaining = (latest.zones ?? []).filter((z) => z.zoneId !== zoneId);
+    const nextSafetyAlerts = { ...(latest.safetyAlerts ?? {}) };
+    delete nextSafetyAlerts[zoneId];
+    const fallback = remaining.find((z) => z.joined && z.localFolderPath);
+    const updated: MobileAppState = {
+      ...latest,
+      activeZoneId:
+        latest.activeZoneId === zoneId
+          ? (fallback?.zoneId ?? DEFAULT_ZONE_ID)
+          : latest.activeZoneId,
+      syncDirectoryUri:
+        latest.activeZoneId === zoneId
+          ? (fallback?.localFolderPath ?? null)
+          : latest.syncDirectoryUri,
+      zones: remaining,
+      safetyAlerts: nextSafetyAlerts,
+    };
+    await saveMobileConfig(updated);
+    return { deleted: true, updatedState: updated, quorum };
+  }
+
+  if (rIdx >= 0) {
+    reg.zones[rIdx].deleteVotes = quorum.validVotes;
+    reg.updatedAt = new Date().toISOString();
+    await uploadTextOrBase64ToDrive(
+      token,
+      ZONES_REGISTRY_FILE_NAME,
+      'application/json',
+      serializeZonesRegistry(reg),
+      false,
+      rootFolderId,
+      regFileId ?? undefined,
+    );
+  }
+
+  const latest = await loadMobileConfig();
+  const nextZones = (latest.zones ?? []).map((z) =>
+    z.zoneId === zoneId
+      ? {
+          ...z,
+          memberDevices,
+          deleteVotes: quorum.validVotes,
+        }
+      : z,
+  );
+  const updated: MobileAppState = {
+    ...latest,
+    zones: nextZones,
+  };
+  await saveMobileConfig(updated);
+  return { deleted: false, updatedState: updated, quorum };
+}
+
+export async function resolveAndroidZoneSafetyAlert(
+  zoneId: string,
+  action: ZoneSafetyResolutionAction,
+  onProgress?: (progress: SyncProgress | null) => void,
+): Promise<{
+  updatedState: MobileAppState;
+  summary: SyncRunSummary | null;
+  document?: ListFileDocument;
+  uriMap?: Map<string, string>;
+  pausedAlert?: ZoneSafetyAlert | null;
+  cancelled?: boolean;
+}> {
+  const initialState = await loadMobileConfig();
+  const zoneObj = (initialState.zones ?? []).find((z) => z.zoneId === zoneId);
+
+  if (action === 'LEAVE_ZONE') {
+    const nextAlerts = { ...(initialState.safetyAlerts ?? {}) };
+    delete nextAlerts[zoneId];
+    await saveMobileConfig({ ...initialState, safetyAlerts: nextAlerts });
+    const updatedState = await leaveAndroidZone(zoneId);
+    return { updatedState, summary: null };
+  }
+
+  if (action === 'RECREATE_AND_RESTORE') {
+    const prevUri =
+      zoneObj?.localFolderPath ??
+      (initialState.activeZoneId === zoneId ? initialState.syncDirectoryUri : null);
+    let nextUri = prevUri;
+
+    if (!prevUri || !(await recreatePlatformDirectory(prevUri))) {
+      const pickedUri = await requestSyncDirectoryUri(zoneObj?.zoneName);
+      if (!pickedUri) {
+        return { updatedState: initialState, summary: null, cancelled: true };
+      }
+      const conflictZone = (initialState.zones ?? []).find(
+        (z) => z.zoneId !== zoneId && z.joined && z.localFolderPath === pickedUri,
+      );
+      if (conflictZone) {
+        throw new Error(
+          `Thư mục này đang được gắn cho vùng "${conflictZone.zoneName}" (${conflictZone.zoneId}). Hãy chọn thư mục khác.`,
+        );
+      }
+      nextUri = pickedUri;
+    }
+
+    const latest = await loadMobileConfig();
+    const nextAlerts = { ...(latest.safetyAlerts ?? {}) };
+    delete nextAlerts[zoneId];
+    const nextZones = (latest.zones ?? []).map((z) =>
+      z.zoneId === zoneId ? { ...z, joined: true, localFolderPath: nextUri } : z,
+    );
+    const nextZoneBaselines = { ...(latest.zoneBaselines ?? {}), [zoneId]: {} };
+    await saveMobileConfig({
+      ...latest,
+      activeZoneId: zoneId,
+      syncDirectoryUri: nextUri,
+      baselineHashes: {},
+      zoneBaselines: nextZoneBaselines,
+      zones: nextZones,
+      safetyAlerts: nextAlerts,
+    });
+
+    const syncRes = await runAndroidSyncNow('SAFETY_RESTORE_FOLDER', onProgress);
+    const finalState = await loadMobileConfig();
+    return {
+      updatedState: finalState,
+      summary: syncRes.summary,
+      document: syncRes.document,
+      uriMap: syncRes.uriMap,
+      pausedAlert: syncRes.pausedAlert ?? null,
+    };
+  }
+
+  if (action === 'REBIND_FOLDER') {
+    const pickedUri = await requestSyncDirectoryUri(zoneObj?.zoneName);
+    if (!pickedUri) {
+      return { updatedState: initialState, summary: null, cancelled: true };
+    }
+    const latest = await loadMobileConfig();
+    const conflictZone = (latest.zones ?? []).find(
+      (z) => z.zoneId !== zoneId && z.joined && z.localFolderPath === pickedUri,
+    );
+    if (conflictZone) {
+      throw new Error(
+        `Thư mục này đang được gắn cho vùng "${conflictZone.zoneName}" (${conflictZone.zoneId}). Hãy chọn thư mục khác.`,
+      );
+    }
+
+    const nextAlerts = { ...(latest.safetyAlerts ?? {}) };
+    delete nextAlerts[zoneId];
+    const nextZones = (latest.zones ?? []).map((z) =>
+      z.zoneId === zoneId
+        ? { ...z, joined: true, localFolderPath: pickedUri, lastSyncedRevision: 0 }
+        : z,
+    );
+    const nextZoneBaselines = { ...(latest.zoneBaselines ?? {}), [zoneId]: {} };
+    await saveMobileConfig({
+      ...latest,
+      activeZoneId: zoneId,
+      syncDirectoryUri: pickedUri,
+      lastSyncedRevision: 0,
+      baselineHashes: {},
+      zoneBaselines: nextZoneBaselines,
+      zones: nextZones,
+      safetyAlerts: nextAlerts,
+    });
+
+    const syncRes = await runAndroidSyncNow('SAFETY_REBIND_FOLDER', onProgress);
+    const finalState = await loadMobileConfig();
+    return {
+      updatedState: finalState,
+      summary: syncRes.summary,
+      document: syncRes.document,
+      uriMap: syncRes.uriMap,
+      pausedAlert: syncRes.pausedAlert ?? null,
+    };
+  }
+
+  if (action === 'CONFIRM_REPLACE_DELETE') {
+    const nextAlerts = { ...(initialState.safetyAlerts ?? {}) };
+    delete nextAlerts[zoneId];
+    const nextZones = (initialState.zones ?? []).find((z) => z.zoneId === zoneId);
+    await saveMobileConfig({
+      ...initialState,
+      activeZoneId: zoneId,
+      syncDirectoryUri: nextZones?.localFolderPath ?? initialState.syncDirectoryUri,
+      safetyAlerts: nextAlerts,
+    });
+    const syncRes = await runAndroidSyncNow('SAFETY_CONFIRM_REPLACE', onProgress, {
+      bypassMassDeleteGuard: true,
+    });
+    const finalState = await loadMobileConfig();
+    return {
+      updatedState: finalState,
+      summary: syncRes.summary,
+      document: syncRes.document,
+      uriMap: syncRes.uriMap,
+      pausedAlert: syncRes.pausedAlert ?? null,
+    };
+  }
+
+  if (action === 'RESTORE_MISSING_KEEP_NEW') {
+    const folderUri =
+      zoneObj?.localFolderPath ??
+      (initialState.activeZoneId === zoneId ? initialState.syncDirectoryUri : null);
+    if (!folderUri) {
+      throw new Error('Chưa có thư mục cho vùng này để khôi phục.');
+    }
+
+    const fastScan = await scanPlatformDirectoryFast(folderUri, { requireExisting: true });
+    const activeSet = new Set(fastScan.fileMetaList.map((f) => f.relPath));
+
+    const prevBaseline = initialState.zoneBaselines?.[zoneId] ?? initialState.baselineHashes ?? {};
+    const missingSet = new Set<string>();
+    const nextZoneBaseline: Record<string, string> = {};
+    for (const [k, v] of Object.entries(prevBaseline)) {
+      if (activeSet.has(k)) {
+        nextZoneBaseline[k] = v;
+      } else {
+        missingSet.add(k);
+      }
+    }
+
+    if (fastScan.listFileMarkdown) {
+      try {
+        const parsed = parseListFile(fastScan.listFileMarkdown);
+        const cleaned = parsed.entries.filter(
+          (e) => !(e.status === 'DELETED' && missingSet.has(e.relativePath)),
+        );
+        if (cleaned.length !== parsed.entries.length) {
+          await writePlatformFile(
+            folderUri,
+            fastScan.uriMap,
+            LIST_FILE_NAME,
+            serializeListFile({ ...parsed, entries: cleaned }),
+            false,
+          );
+        }
+      } catch {
+        // Ignore list-file parse error
+      }
+    }
+
+    const nextAlerts = { ...(initialState.safetyAlerts ?? {}) };
+    delete nextAlerts[zoneId];
+    await saveMobileConfig({
+      ...initialState,
+      activeZoneId: zoneId,
+      syncDirectoryUri: folderUri,
+      baselineHashes: nextZoneBaseline,
+      zoneBaselines: {
+        ...(initialState.zoneBaselines ?? {}),
+        [zoneId]: nextZoneBaseline,
+      },
+      safetyAlerts: nextAlerts,
+    });
+
+    const syncRes = await runAndroidSyncNow('SAFETY_RESTORE_KEEP_NEW', onProgress);
+    const finalState = await loadMobileConfig();
+    return {
+      updatedState: finalState,
+      summary: syncRes.summary,
+      document: syncRes.document,
+      uriMap: syncRes.uriMap,
+      pausedAlert: syncRes.pausedAlert ?? null,
+    };
+  }
+
+  throw new Error(`Hành động xử lý an toàn không hợp lệ: ${String(action)}`);
 }
 
 export async function runAndroidSyncNow(
   reason = 'MANUAL',
   onProgress?: (progress: SyncProgress | null) => void,
+  options?: { bypassMassDeleteGuard?: boolean },
 ): Promise<{
   summary: SyncRunSummary;
   document: ListFileDocument;
   uriMap: Map<string, string>;
+  pausedAlert?: ZoneSafetyAlert | null;
 }> {
   const report = (progress: SyncProgress | null) => {
     onProgress?.(progress);
@@ -770,6 +1288,79 @@ export async function runAndroidSyncNow(
     }
     const syncDirectoryUri = initialState.syncDirectoryUri;
     const activeZoneId = initialState.activeZoneId || DEFAULT_ZONE_ID;
+    const initialZoneObj = (initialState.zones ?? []).find((z) => z.zoneId === activeZoneId);
+    const initialBaseline =
+      initialState.zoneBaselines?.[activeZoneId] ?? initialState.baselineHashes ?? {};
+    const baselineKeys = Object.keys(initialBaseline);
+    const hasSyncedHistory =
+      baselineKeys.length > 0 ||
+      (initialZoneObj?.lastSyncedRevision ?? initialState.lastSyncedRevision ?? 0) > 0;
+
+    report(makeProgress('SCANNING', 0, 0, null, 'Đang quét thư mục trên điện thoại...'));
+    let localDoc: ListFileDocument;
+    let uriMap: Map<string, string>;
+    try {
+      const scanned = await scanAndroidLocalFolder(syncDirectoryUri, initialState.deviceName, {
+        requireExisting: hasSyncedHistory,
+      });
+      localDoc = scanned.doc;
+      uriMap = scanned.uriMap;
+    } catch (err) {
+      if (err instanceof MissingLocalFolderError) {
+        const zoneName = initialZoneObj?.zoneName || activeZoneId;
+        const alert: ZoneSafetyAlert = {
+          zoneId: activeZoneId,
+          zoneName,
+          localFolderPath: syncDirectoryUri,
+          kind: 'MISSING_LOCAL_FOLDER',
+          detectedAt: new Date().toISOString(),
+          message: buildZoneSafetyAlertMessage(
+            'MISSING_LOCAL_FOLDER',
+            zoneName,
+            baselineKeys.length,
+            baselineKeys.length,
+            0,
+          ),
+          baselineCount: baselineKeys.length,
+          missingCount: baselineKeys.length,
+          addedCount: 0,
+          sampleMissingPaths: baselineKeys.slice(0, 10),
+          sampleAddedPaths: [],
+        };
+        const latestBeforeSave = await loadMobileConfig();
+        await saveMobileConfig({
+          ...latestBeforeSave,
+          safetyAlerts: {
+            ...(latestBeforeSave.safetyAlerts ?? {}),
+            [activeZoneId]: alert,
+          },
+        });
+        const pausedDoc: ListFileDocument = {
+          lastUpdatedAt: new Date(0).toISOString(),
+          updatedByDevice: initialState.deviceName,
+          revision: initialZoneObj?.lastSyncedRevision ?? initialState.lastSyncedRevision ?? 0,
+          entries: [],
+        };
+        return {
+          summary: {
+            reason: `${reason}_PAUSED_MISSING_FOLDER`,
+            uploadedCount: 0,
+            downloadedCount: 0,
+            deletedLocallyCount: 0,
+            markedDeletedRemotelyCount: 0,
+            conflictsCount: 0,
+            revision: pausedDoc.revision,
+            completedAt: new Date().toISOString(),
+          },
+          document: pausedDoc,
+          uriMap: new Map(),
+          pausedAlert: alert,
+        };
+      }
+      throw err;
+    }
+
+    report(makeProgress('PREPARING', 0, 0, null, 'Đang đọc chỉ mục từ Google Drive...'));
     const { token, updatedState: state } = await getValidMobileAccessToken(initialState);
 
     const rootFolderId = await ensureDriveWorkspace(state);
@@ -781,13 +1372,6 @@ export async function runAndroidSyncNow(
       activeZoneObj?.zoneName || DEFAULT_ZONE_NAME,
     );
 
-    report(makeProgress('SCANNING', 0, 0, null, 'Đang quét thư mục trên điện thoại...'));
-    const { doc: localDoc, uriMap } = await scanAndroidLocalFolder(
-      syncDirectoryUri,
-      state.deviceName,
-    );
-
-    report(makeProgress('PREPARING', 0, 0, null, 'Đang đọc chỉ mục từ Google Drive...'));
     // Locate list-file.md on Google Drive for the active zone
     let listFileId =
       activeZoneId === DEFAULT_ZONE_ID
@@ -838,6 +1422,54 @@ export async function runAndroidSyncNow(
 
     const zoneBaseline = state.zoneBaselines?.[activeZoneId] ?? state.baselineHashes;
     const diff = diffListFiles(localDoc.entries, remoteDoc, zoneBaseline);
+    if (!options?.bypassMassDeleteGuard) {
+      const guard = evaluateMassDeleteGuard({ baselineHashes: zoneBaseline, diff });
+      if (guard.triggered) {
+        const zoneName = activeZoneObj?.zoneName || activeZoneId;
+        const alert: ZoneSafetyAlert = {
+          zoneId: activeZoneId,
+          zoneName,
+          localFolderPath: syncDirectoryUri,
+          kind: 'MASS_DELETE_GUARD',
+          detectedAt: new Date().toISOString(),
+          message: buildZoneSafetyAlertMessage(
+            'MASS_DELETE_GUARD',
+            zoneName,
+            guard.baselineCount,
+            guard.missingCount,
+            guard.addedCount,
+          ),
+          baselineCount: guard.baselineCount,
+          missingCount: guard.missingCount,
+          addedCount: guard.addedCount,
+          sampleMissingPaths: guard.missingPaths.slice(0, 10),
+          sampleAddedPaths: guard.addedPaths.slice(0, 10),
+        };
+        const latestBeforeSave = await loadMobileConfig();
+        await saveMobileConfig({
+          ...latestBeforeSave,
+          safetyAlerts: {
+            ...(latestBeforeSave.safetyAlerts ?? {}),
+            [activeZoneId]: alert,
+          },
+        });
+        return {
+          summary: {
+            reason: `${reason}_PAUSED_MASS_DELETE`,
+            uploadedCount: 0,
+            downloadedCount: 0,
+            deletedLocallyCount: 0,
+            markedDeletedRemotelyCount: 0,
+            conflictsCount: 0,
+            revision: remoteDoc.revision,
+            completedAt: new Date().toISOString(),
+          },
+          document: localDoc,
+          uriMap,
+          pausedAlert: alert,
+        };
+      }
+    }
     report(makeProgress('PREPARING', 0, 0, null, 'Đang tính toán thay đổi cần đồng bộ...'));
     let syncedDevicesAckChanged = false;
     const finalMap = new Map<string, FileIndexEntry>();
@@ -1289,6 +1921,8 @@ export async function runAndroidSyncNow(
     );
 
     const isStillActiveZone = latest.activeZoneId === activeZoneId;
+    const nextSafetyAlerts = { ...(latest.safetyAlerts ?? {}) };
+    delete nextSafetyAlerts[activeZoneId];
 
     await saveMobileConfig({
       ...latest,
@@ -1300,6 +1934,7 @@ export async function runAndroidSyncNow(
         [activeZoneId]: nextBaseline,
       },
       zones: updatedZones,
+      safetyAlerts: nextSafetyAlerts,
       googleAuth: {
         ...latest.googleAuth,
         driveRootFolderId: rootFolderId,

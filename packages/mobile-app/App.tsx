@@ -21,11 +21,16 @@ import {
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import {
+  DEFAULT_ZONE_ID,
+  buildZoneSafetyAlertMessage,
+  computeZoneDeleteQuorum,
   formatSyncBytes,
   type FileIndexEntry,
   type ListFileDocument,
   type SwitchFolderMode,
   type SyncProgress,
+  type ZoneSafetyAlert,
+  type ZoneSafetyResolutionAction,
 } from '@foldersync/shared';
 import {
   buildStandaloneGoogleAuthUrl,
@@ -41,13 +46,18 @@ import {
   joinOrCreateAndroidZone,
   leaveAndroidZone,
   pickAndSwitchAndroidSyncFolder,
+  readAndroidLocalListFast,
   removeAndroidZoneDevices,
+  renameAndroidZone,
+  resolveAndroidZoneSafetyAlert,
   runAndroidSyncNow,
-  scanAndroidLocalFolder,
+  voteDeleteAndroidZone,
 } from './src/services/android-sync-engine';
 import {
+  MissingLocalFolderError,
   deletePlatformFile,
   getMimeTypeFromFileName,
+  isWebSimulator,
   openPlatformFileExternal,
   pickAndCopyFilesToSyncFolder,
   readPlatformFileBase64,
@@ -144,6 +154,15 @@ export default function App() {
   const [selectedMembersToRemove, setSelectedMembersToRemove] = useState<string[]>([]);
   const [confirmRemoveMembers, setConfirmRemoveMembers] = useState<string[] | null>(null);
   const [removingMembers, setRemovingMembers] = useState(false);
+  const [editingZoneName, setEditingZoneName] = useState(false);
+  const [renameZoneDraft, setRenameZoneDraft] = useState('');
+  const [renamingZone, setRenamingZone] = useState(false);
+  const [confirmZoneAction, setConfirmZoneAction] = useState<'VOTE_DELETE' | 'LEAVE' | null>(null);
+  const [zoneActionBusy, setZoneActionBusy] = useState(false);
+  const [resolvingSafetyAction, setResolvingSafetyAction] = useState(false);
+  const [confirmSafetyAction, setConfirmSafetyAction] = useState<
+    'CONFIRM_REPLACE_DELETE' | 'LEAVE_ZONE' | null
+  >(null);
   const [standaloneCodeInput, setStandaloneCodeInput] = useState('');
   const [showStandaloneBox, setShowStandaloneBox] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
@@ -169,6 +188,10 @@ export default function App() {
   const [uploadingLocal, setUploadingLocal] = useState(false);
 
   const uriMapRef = useRef<Map<string, string>>(new Map());
+  const zoneViewCacheRef = useRef<
+    Map<string, { doc: ListFileDocument; uriMap: Map<string, string> }>
+  >(new Map());
+  const reloadSeqRef = useRef(0);
   const suppressForegroundSyncRef = useRef(false);
   const syncingRef = useRef(false);
   const stateRef = useRef<MobileAppState | null>(null);
@@ -178,21 +201,139 @@ export default function App() {
     stateRef.current = state;
   }, [state]);
 
-  const reloadLocalState = useCallback(async () => {
+  const reloadLocalState = useCallback(async (overrideState?: MobileAppState) => {
+    const seq = ++reloadSeqRef.current;
     try {
-      const loaded = await loadMobileConfig();
+      const loaded = overrideState ?? (await loadMobileConfig());
+      if (seq !== reloadSeqRef.current) return;
       setState(loaded);
+
+      const zoneKey = loaded.activeZoneId || 'default-zone';
+      const cached = zoneViewCacheRef.current.get(zoneKey);
+      if (cached) {
+        uriMapRef.current = cached.uriMap;
+        setDoc(cached.doc);
+      }
+
       if (loaded.syncDirectoryUri) {
-        const scanned = await scanAndroidLocalFolder(loaded.syncDirectoryUri, loaded.deviceName);
-        uriMapRef.current = scanned.uriMap;
-        setDoc(scanned.doc);
+        const activeZoneObj = (loaded.zones ?? []).find((z) => z.zoneId === zoneKey);
+        const zoneBaseline = loaded.zoneBaselines?.[zoneKey] ?? loaded.baselineHashes ?? {};
+        const baselineKeys = Object.keys(zoneBaseline);
+        const hasSyncedHistory =
+          baselineKeys.length > 0 ||
+          (activeZoneObj?.lastSyncedRevision ?? loaded.lastSyncedRevision ?? 0) > 0;
+
+        try {
+          const scanned = await readAndroidLocalListFast(loaded.syncDirectoryUri, loaded.deviceName, {
+            requireExisting: hasSyncedHistory,
+          });
+          if (seq !== reloadSeqRef.current) return;
+          zoneViewCacheRef.current.set(zoneKey, scanned);
+          uriMapRef.current = scanned.uriMap;
+          setDoc(scanned.doc);
+
+          if (loaded.safetyAlerts?.[zoneKey]?.kind === 'MISSING_LOCAL_FOLDER') {
+            const nextAlerts = { ...(loaded.safetyAlerts ?? {}) };
+            delete nextAlerts[zoneKey];
+            const cleanedState: MobileAppState = { ...loaded, safetyAlerts: nextAlerts };
+            await saveMobileConfig(cleanedState);
+            if (seq === reloadSeqRef.current) {
+              setState(cleanedState);
+            }
+          }
+        } catch (err) {
+          if (seq !== reloadSeqRef.current) return;
+          if (err instanceof MissingLocalFolderError) {
+            const zoneName = activeZoneObj?.zoneName || zoneKey;
+            const alert: ZoneSafetyAlert = {
+              zoneId: zoneKey,
+              zoneName,
+              localFolderPath: loaded.syncDirectoryUri,
+              kind: 'MISSING_LOCAL_FOLDER',
+              detectedAt: new Date().toISOString(),
+              message: buildZoneSafetyAlertMessage(
+                'MISSING_LOCAL_FOLDER',
+                zoneName,
+                baselineKeys.length,
+                baselineKeys.length,
+                0,
+              ),
+              baselineCount: baselineKeys.length,
+              missingCount: baselineKeys.length,
+              addedCount: 0,
+              sampleMissingPaths: baselineKeys.slice(0, 10),
+              sampleAddedPaths: [],
+            };
+            const nextState: MobileAppState = {
+              ...loaded,
+              safetyAlerts: {
+                ...(loaded.safetyAlerts ?? {}),
+                [zoneKey]: alert,
+              },
+            };
+            await saveMobileConfig(nextState);
+            if (seq === reloadSeqRef.current) {
+              zoneViewCacheRef.current.delete(zoneKey);
+              setState(nextState);
+              setDoc(null);
+              setStatusMessage(`⚠️ ${alert.message}`);
+            }
+            return;
+          }
+          throw err;
+        }
+      } else {
+        setDoc(null);
       }
     } catch (err) {
+      if (seq !== reloadSeqRef.current) return;
       setStatusMessage(
         `⚠️ Không thể đọc toàn bộ thư mục: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }, []);
+
+  const handleSwitchActiveZone = useCallback(
+    async (zoneId: string, zoneName?: string) => {
+      const curState = stateRef.current;
+      if (!curState || zoneId === (curState.activeZoneId || 'default-zone')) {
+        return;
+      }
+      const target = (curState.zones ?? []).find((z) => z.zoneId === zoneId && z.joined);
+      if (!target || !target.localFolderPath) {
+        throw new Error('Vùng này chưa được chọn thư mục trên điện thoại.');
+      }
+
+      // Phản hồi UI tức thì (0ms) từ cache trước khi đọc ngầm & tránh lag khi bấm chuyển vùng liên tục
+      setCurrentSubDir('');
+      const optimisticState: MobileAppState = {
+        ...curState,
+        activeZoneId: zoneId,
+        syncDirectoryUri: target.localFolderPath,
+        lastSyncedRevision: target.lastSyncedRevision,
+        lastSyncedAt: target.lastSyncedAt,
+      };
+      setState(optimisticState);
+
+      const cached = zoneViewCacheRef.current.get(zoneId);
+      if (cached) {
+        uriMapRef.current = cached.uriMap;
+        setDoc(cached.doc);
+      }
+
+      setStatusMessage(`✅ Đã chuyển sang vùng "${zoneName ?? target.zoneName}".`);
+
+      try {
+        const updated = await activateAndroidZone(zoneId);
+        await reloadLocalState(updated);
+      } catch (err) {
+        setStatusMessage(
+          `❌ ${err instanceof Error ? err.message : 'Không thể chuyển vùng'}`,
+        );
+      }
+    },
+    [reloadLocalState],
+  );
 
   useEffect(() => {
     void reloadLocalState();
@@ -216,10 +357,20 @@ export default function App() {
       uriMapRef.current = res.uriMap;
       setDoc(res.document);
       const fresh = await loadMobileConfig();
-      setState(fresh);
-      setStatusMessage(
-        `✅ Đồng bộ xong Rev #${res.summary.revision} (Tải về: ${res.summary.downloadedCount}, Đẩy lên: ${res.summary.uploadedCount}, Xung đột: ${res.summary.conflictsCount})`,
-      );
+      if (res.pausedAlert) {
+        zoneViewCacheRef.current.delete(fresh.activeZoneId || 'default-zone');
+        setState(fresh);
+        setStatusMessage(`⚠️ ${res.pausedAlert.message}`);
+      } else {
+        zoneViewCacheRef.current.set(fresh.activeZoneId || 'default-zone', {
+          doc: res.document,
+          uriMap: res.uriMap,
+        });
+        setState(fresh);
+        setStatusMessage(
+          `✅ Đồng bộ xong Rev #${res.summary.revision} (Tải về: ${res.summary.downloadedCount}, Đẩy lên: ${res.summary.uploadedCount}, Xung đột: ${res.summary.conflictsCount})`,
+        );
+      }
     } catch (err) {
       setStatusMessage(`❌ ${err instanceof Error ? err.message : 'Lỗi đồng bộ'}`);
     } finally {
@@ -228,6 +379,70 @@ export default function App() {
       setSyncing(false);
     }
   }, []);
+
+  const handleResolveSafetyAlert = useCallback(
+    async (alert: ZoneSafetyAlert, action: ZoneSafetyResolutionAction) => {
+      if (resolvingSafetyAction || syncingRef.current) return;
+      const usesPicker = action === 'RECREATE_AND_RESTORE' || action === 'REBIND_FOLDER';
+      if (usesPicker) {
+        suppressForegroundSyncRef.current = true;
+      }
+      setResolvingSafetyAction(true);
+      try {
+        const res = await resolveAndroidZoneSafetyAlert(alert.zoneId, action, (p) => {
+          setSyncProgress(p);
+          if (p?.message) {
+            setStatusMessage(`⏳ ${p.message}`);
+          }
+        });
+        if (res.cancelled) {
+          setStatusMessage('ℹ️ Đã hủy chọn lại thư mục.');
+          return;
+        }
+        setConfirmSafetyAction(null);
+        setState(res.updatedState);
+
+        if (action === 'LEAVE_ZONE') {
+          zoneViewCacheRef.current.delete(alert.zoneId);
+          await reloadLocalState(res.updatedState);
+          setStatusMessage(`👋 Đã rời khỏi vùng "${alert.zoneName}".`);
+          return;
+        }
+
+        if (res.pausedAlert) {
+          setDoc(res.document ?? null);
+          setStatusMessage(`⚠️ ${res.pausedAlert.message}`);
+          return;
+        }
+
+        if (res.document && res.uriMap) {
+          const zKey = res.updatedState.activeZoneId || 'default-zone';
+          zoneViewCacheRef.current.set(zKey, { doc: res.document, uriMap: res.uriMap });
+          uriMapRef.current = res.uriMap;
+          setDoc(res.document);
+        }
+        setStatusMessage(
+          res.summary
+            ? `✅ Đã xử lý an toàn & đồng bộ xong Rev #${res.summary.revision} (Tải về: ${res.summary.downloadedCount}, Đẩy lên: ${res.summary.uploadedCount}).`
+            : `✅ Đã xử lý cảnh báo vùng "${alert.zoneName}".`,
+        );
+      } catch (err) {
+        setStatusMessage(
+          `❌ ${err instanceof Error ? err.message : 'Không thể xử lý cảnh báo an toàn'}`,
+        );
+        setConfirmSafetyAction(null);
+      } finally {
+        setSyncProgress(null);
+        setResolvingSafetyAction(false);
+        if (usesPicker) {
+          setTimeout(() => {
+            suppressForegroundSyncRef.current = false;
+          }, 400);
+        }
+      }
+    },
+    [reloadLocalState, resolvingSafetyAction],
+  );
 
   // Auto-sync when user opens app from background (e.g., after tapping Telegram notification)
   useEffect(() => {
@@ -671,6 +886,17 @@ export default function App() {
     setMemberSearchQuery('');
     setSelectedMembersToRemove([]);
     setConfirmRemoveMembers(null);
+    setEditingZoneName(false);
+    setConfirmZoneAction(null);
+  };
+  const openManageZoneScreen = (zone: { zoneId: string; zoneName: string }) => {
+    setManagingMembersZoneId(zone.zoneId);
+    setMemberSearchQuery('');
+    setSelectedMembersToRemove([]);
+    setConfirmRemoveMembers(null);
+    setEditingZoneName(false);
+    setRenameZoneDraft(zone.zoneName);
+    setConfirmZoneAction(null);
   };
   const managingZoneObj = managingMembersZoneId
     ? (state.zones ?? []).find((z) => z.zoneId === managingMembersZoneId) ?? null
@@ -693,16 +919,27 @@ export default function App() {
 
   const handleConfirmRemoveMembers = async () => {
     if (!managingZoneObj || !confirmRemoveMembers || confirmRemoveMembers.length === 0) return;
+    const targetZoneId = managingZoneObj.zoneId;
+    const targetZoneName = managingZoneObj.zoneName;
     setRemovingMembers(true);
     try {
-      const res = await removeAndroidZoneDevices(managingZoneObj.zoneId, confirmRemoveMembers);
+      const res = await removeAndroidZoneDevices(targetZoneId, confirmRemoveMembers);
       setState(res.updatedState);
       setSelectedMembersToRemove([]);
       setConfirmRemoveMembers(null);
-      await reloadLocalState();
-      setStatusMessage(
-        `✅ Đã gỡ ${res.removedDevices.length} thiết bị khỏi "${managingZoneObj.zoneName}" · Tự hủy ${res.purgedRelayCount} file tạm & dọn ${res.purgedTombstoneCount} dòng DELETED.`,
-      );
+      if (res.zoneDeleted) {
+        zoneViewCacheRef.current.delete(targetZoneId);
+        setManagingMembersZoneId(null);
+        await reloadLocalState(res.updatedState);
+        setStatusMessage(
+          `🗑️ Vùng "${targetZoneName}" đã đủ đồng thuận xóa >= 2/3 sau khi gỡ thành viên và đã được gỡ khỏi Cloud (file trên máy vẫn giữ nguyên).`,
+        );
+      } else {
+        await reloadLocalState(res.updatedState);
+        setStatusMessage(
+          `✅ Đã gỡ ${res.removedDevices.length} thiết bị khỏi "${targetZoneName}" · Tự hủy ${res.purgedRelayCount} file tạm & dọn ${res.purgedTombstoneCount} dòng DELETED.`,
+        );
+      }
     } catch (err) {
       setStatusMessage(`❌ ${err instanceof Error ? err.message : 'Không thể gỡ thiết bị'}`);
       setConfirmRemoveMembers(null);
@@ -710,8 +947,81 @@ export default function App() {
       setRemovingMembers(false);
     }
   };
-  const activeZoneObj = (state.zones ?? []).find((z) => z.zoneId === state.activeZoneId);
+
+  const handleSaveZoneRename = async () => {
+    if (!managingZoneObj) return;
+    const trimmed = renameZoneDraft.trim();
+    if (!trimmed || trimmed === managingZoneObj.zoneName) {
+      setEditingZoneName(false);
+      return;
+    }
+    setRenamingZone(true);
+    try {
+      const updated = await renameAndroidZone(managingZoneObj.zoneId, trimmed);
+      setState(updated);
+      setEditingZoneName(false);
+      setStatusMessage(`✅ Đã đổi tên vùng thành "${trimmed}".`);
+    } catch (err) {
+      setStatusMessage(`❌ ${err instanceof Error ? err.message : 'Không thể đổi tên vùng'}`);
+    } finally {
+      setRenamingZone(false);
+    }
+  };
+
+  const handleConfirmZoneDeleteVote = async (approve: boolean) => {
+    if (!managingZoneObj) return;
+    const targetZoneId = managingZoneObj.zoneId;
+    const targetZoneName = managingZoneObj.zoneName;
+    setZoneActionBusy(true);
+    try {
+      const res = await voteDeleteAndroidZone(targetZoneId, approve);
+      setState(res.updatedState);
+      setConfirmZoneAction(null);
+      if (res.deleted) {
+        zoneViewCacheRef.current.delete(targetZoneId);
+        setManagingMembersZoneId(null);
+        await reloadLocalState(res.updatedState);
+        setStatusMessage(
+          `🗑️ Vùng "${targetZoneName}" đã đạt ${res.quorum.voteCount}/${res.quorum.requiredVotes} đồng thuận (>= 2/3) và đã được xóa khỏi Cloud (file trên máy vẫn giữ nguyên).`,
+        );
+      } else {
+        setStatusMessage(
+          approve
+            ? `🗳️ Đã gửi phiếu đồng ý xóa "${targetZoneName}" (${res.quorum.voteCount}/${res.quorum.requiredVotes}).`
+            : `↩️ Đã rút lại phiếu xóa "${targetZoneName}" (${res.quorum.voteCount}/${res.quorum.requiredVotes}).`,
+        );
+      }
+    } catch (err) {
+      setStatusMessage(`❌ ${err instanceof Error ? err.message : 'Không thể gửi phiếu xóa vùng'}`);
+      setConfirmZoneAction(null);
+    } finally {
+      setZoneActionBusy(false);
+    }
+  };
+
+  const handleConfirmLeaveZone = async () => {
+    if (!managingZoneObj) return;
+    const targetZoneId = managingZoneObj.zoneId;
+    const targetZoneName = managingZoneObj.zoneName;
+    setZoneActionBusy(true);
+    try {
+      const updated = await leaveAndroidZone(targetZoneId);
+      setState(updated);
+      setConfirmZoneAction(null);
+      setManagingMembersZoneId(null);
+      await reloadLocalState(updated);
+      setStatusMessage(`👋 Đã rời khỏi vùng "${targetZoneName}".`);
+    } catch (err) {
+      setStatusMessage(`❌ ${err instanceof Error ? err.message : 'Không thể rời vùng'}`);
+      setConfirmZoneAction(null);
+    } finally {
+      setZoneActionBusy(false);
+    }
+  };
+  const activeZoneId = state.activeZoneId || DEFAULT_ZONE_ID;
+  const activeZoneObj = (state.zones ?? []).find((z) => z.zoneId === activeZoneId);
   const activeZoneTitle = activeZoneObj?.zoneName || state.activeZoneId || 'default-zone';
+  const activeSafetyAlert = state.safetyAlerts?.[activeZoneId] ?? null;
   const isGoogleConnected = Boolean(
     state.googleAuth.accessToken || state.googleAuth.refreshToken,
   );
@@ -799,27 +1109,15 @@ export default function App() {
         >
           {joinedZones.map((z) => {
             const isSelected = z.zoneId === (state.activeZoneId || 'default-zone');
+            const hasAlert = Boolean(state.safetyAlerts?.[z.zoneId]);
             return (
               <TouchableOpacity
                 key={z.zoneId}
                 style={[styles.zonePill, isSelected && styles.zonePillActive]}
-                onPress={async () => {
-                  if (isSelected) return;
-                  try {
-                    const updated = await activateAndroidZone(z.zoneId);
-                    setState(updated);
-                    setCurrentSubDir('');
-                    await reloadLocalState();
-                    setStatusMessage(`✅ Đã chuyển sang vùng "${z.zoneName}".`);
-                  } catch (err) {
-                    setStatusMessage(
-                      `❌ ${err instanceof Error ? err.message : 'Không thể chuyển vùng'}`,
-                    );
-                  }
-                }}
+                onPress={() => void handleSwitchActiveZone(z.zoneId, z.zoneName)}
               >
                 <Text style={[styles.zonePillText, isSelected && styles.zonePillTextActive]}>
-                  {isSelected ? '✨ ' : '📁 '}
+                  {hasAlert ? '⚠️ ' : isSelected ? '✨ ' : '📁 '}
                   {z.zoneName}
                 </Text>
               </TouchableOpacity>
@@ -997,6 +1295,141 @@ export default function App() {
         ) : null}
       </View>
 
+      {/* Safety Alert Card when Missing Local Folder or Mass Delete Guard is triggered */}
+      {activeSafetyAlert ? (
+        <View style={styles.safetyAlertCard}>
+          <Text style={styles.safetyAlertTitle}>
+            {activeSafetyAlert.kind === 'MISSING_LOCAL_FOLDER'
+              ? `⚠️ Mất thư mục vùng "${activeSafetyAlert.zoneName}"`
+              : `🛡️ Chặn xóa hàng loạt — "${activeSafetyAlert.zoneName}"`}
+          </Text>
+          <Text style={styles.safetyAlertBody}>{activeSafetyAlert.message}</Text>
+          {activeSafetyAlert.sampleMissingPaths.length > 0 ? (
+            <Text style={[styles.fileMeta, { color: '#fcd34d', marginBottom: 4 }]} numberOfLines={2}>
+              Đã mất ({activeSafetyAlert.missingCount}):{' '}
+              {activeSafetyAlert.sampleMissingPaths.slice(0, 4).join(', ')}
+            </Text>
+          ) : null}
+          {activeSafetyAlert.sampleAddedPaths.length > 0 ? (
+            <Text style={[styles.fileMeta, { color: '#6ee7b7', marginBottom: 6 }]} numberOfLines={2}>
+              Mới thêm ({activeSafetyAlert.addedCount}):{' '}
+              {activeSafetyAlert.sampleAddedPaths.slice(0, 4).join(', ')}
+            </Text>
+          ) : null}
+
+          {confirmSafetyAction === 'CONFIRM_REPLACE_DELETE' ? (
+            <View style={[styles.confirmBox, { marginTop: 6, marginBottom: 4 }]}>
+              <Text style={styles.confirmTitle}>
+                Xác nhận xóa {activeSafetyAlert.missingCount} file cũ trên Cloud & mọi máy khác?
+              </Text>
+              <View style={styles.rowGap}>
+                <TouchableOpacity
+                  style={[styles.secondaryBtn, { flex: 1, paddingVertical: 8 }]}
+                  disabled={resolvingSafetyAction}
+                  onPress={() => setConfirmSafetyAction(null)}
+                >
+                  <Text style={styles.secondaryBtnText}>Hủy</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.dangerSolidBtn, { flex: 1, paddingVertical: 8 }]}
+                  disabled={resolvingSafetyAction}
+                  onPress={() =>
+                    void handleResolveSafetyAlert(activeSafetyAlert, 'CONFIRM_REPLACE_DELETE')
+                  }
+                >
+                  <Text style={styles.primaryBtnText}>
+                    {resolvingSafetyAction ? 'Đang xử lý...' : 'Đồng bộ xóa'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : null}
+
+          {confirmSafetyAction === 'LEAVE_ZONE' ? (
+            <View style={[styles.confirmBox, { marginTop: 6, marginBottom: 4 }]}>
+              <Text style={styles.confirmTitle}>
+                Rời khỏi vùng &ldquo;{activeSafetyAlert.zoneName}&rdquo;?
+              </Text>
+              <View style={styles.rowGap}>
+                <TouchableOpacity
+                  style={[styles.secondaryBtn, { flex: 1, paddingVertical: 8 }]}
+                  disabled={resolvingSafetyAction}
+                  onPress={() => setConfirmSafetyAction(null)}
+                >
+                  <Text style={styles.secondaryBtnText}>Hủy</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.zoneLeaveBtn, { flex: 1, paddingVertical: 8 }]}
+                  disabled={resolvingSafetyAction}
+                  onPress={() => void handleResolveSafetyAlert(activeSafetyAlert, 'LEAVE_ZONE')}
+                >
+                  <Text style={styles.primaryBtnText}>
+                    {resolvingSafetyAction ? 'Đang rời...' : 'Xác nhận rời'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : null}
+
+          {activeSafetyAlert.kind === 'MISSING_LOCAL_FOLDER' ? (
+            <View style={[styles.rowGap, { marginTop: 6 }]}>
+              <TouchableOpacity
+                style={[styles.primaryBtn, { flex: 1, paddingVertical: 8 }]}
+                disabled={resolvingSafetyAction}
+                onPress={() =>
+                  void handleResolveSafetyAlert(activeSafetyAlert, 'RECREATE_AND_RESTORE')
+                }
+              >
+                <Text style={[styles.primaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
+                  {isWebSimulator() ? '🔄 Tạo lại & Khôi phục' : '📂 Chọn lại & Khôi phục'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.secondaryBtn, { paddingVertical: 8, paddingHorizontal: 10 }]}
+                disabled={resolvingSafetyAction}
+                onPress={() => void handleResolveSafetyAlert(activeSafetyAlert, 'REBIND_FOLDER')}
+              >
+                <Text style={[styles.secondaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
+                  Đổi thư mục
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.dangerOutlineBtn, { paddingVertical: 8, paddingHorizontal: 10 }]}
+                disabled={resolvingSafetyAction}
+                onPress={() => setConfirmSafetyAction('LEAVE_ZONE')}
+              >
+                <Text style={[styles.dangerBtnText, { fontSize: 11 }]} numberOfLines={1}>
+                  Rời vùng
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={[styles.rowGap, { marginTop: 6 }]}>
+              <TouchableOpacity
+                style={[styles.primaryBtn, { flex: 1, paddingVertical: 8 }]}
+                disabled={resolvingSafetyAction}
+                onPress={() =>
+                  void handleResolveSafetyAlert(activeSafetyAlert, 'RESTORE_MISSING_KEEP_NEW')
+                }
+              >
+                <Text style={[styles.primaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
+                  🔀 Khôi phục file cũ & Giữ file mới
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.dangerSolidBtn, { paddingVertical: 8, paddingHorizontal: 10 }]}
+                disabled={resolvingSafetyAction}
+                onPress={() => setConfirmSafetyAction('CONFIRM_REPLACE_DELETE')}
+              >
+                <Text style={[styles.primaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
+                  🗑️ Xóa thay thế
+                </Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+      ) : null}
+
       {/* list-file.md File Explorer */}
       <View style={[styles.card, { flex: 1, marginBottom: 0 }]}>
         <View style={styles.explorerHeaderRow}>
@@ -1172,6 +1605,8 @@ export default function App() {
             setMemberSearchQuery('');
             setSelectedMembersToRemove([]);
             setConfirmRemoveMembers(null);
+            setEditingZoneName(false);
+            setConfirmZoneAction(null);
             return;
           }
           closeZonesModal();
@@ -1181,6 +1616,7 @@ export default function App() {
           <ScrollView style={styles.modalScroll} contentContainerStyle={styles.modalCard}>
             {managingZoneObj ? (
               <>
+                {/* Top Navigation Bar */}
                 <View style={styles.modalHeaderRow}>
                   <TouchableOpacity
                     style={styles.miniChipBtn}
@@ -1189,23 +1625,68 @@ export default function App() {
                       setMemberSearchQuery('');
                       setSelectedMembersToRemove([]);
                       setConfirmRemoveMembers(null);
+                      setEditingZoneName(false);
+                      setConfirmZoneAction(null);
                     }}
                   >
-                    <Text style={styles.miniChipText}>← Vùng</Text>
+                    <Text style={styles.miniChipText}>← Danh sách vùng</Text>
                   </TouchableOpacity>
-                  <Text
-                    style={[styles.modalTitle, { flex: 1, marginHorizontal: 8, marginBottom: 0 }]}
-                    numberOfLines={1}
-                  >
-                    👥 Thành viên ({sortedManagingMembers.length})
-                  </Text>
                   <TouchableOpacity style={styles.modalCloseBtn} onPress={closeZonesModal}>
                     <Text style={styles.modalCloseText}>✕</Text>
                   </TouchableOpacity>
                 </View>
 
-                <Text style={[styles.fileMeta, { marginTop: 6, marginBottom: 10 }]}>
-                  Vùng: {managingZoneObj.zoneName} ({managingZoneObj.zoneId}). Gỡ bỏ Simulator hoặc máy hỏng để tự hủy file tạm đang chờ trên Drive.
+                {/* Clickable Zone Title -> Inline Rename */}
+                {editingZoneName ? (
+                  <View style={styles.zoneRenameBox}>
+                    <TextInput
+                      style={[styles.input, { marginBottom: 8 }]}
+                      value={renameZoneDraft}
+                      onChangeText={setRenameZoneDraft}
+                      placeholder="Nhập tên vùng mới..."
+                      placeholderTextColor="#64748b"
+                    />
+                    <View style={styles.rowGap}>
+                      <TouchableOpacity
+                        style={[styles.secondaryBtn, { flex: 1, paddingVertical: 8 }]}
+                        disabled={renamingZone}
+                        onPress={() => setEditingZoneName(false)}
+                      >
+                        <Text style={styles.secondaryBtnText}>Hủy</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.primaryBtn, { flex: 1, paddingVertical: 8 }]}
+                        disabled={renamingZone || !renameZoneDraft.trim()}
+                        onPress={() => void handleSaveZoneRename()}
+                      >
+                        <Text style={styles.primaryBtnText}>
+                          {renamingZone ? 'Đang lưu...' : '💾 Lưu tên vùng'}
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ) : (
+                  <TouchableOpacity
+                    style={styles.zoneTitleTapBtn}
+                    onPress={() => {
+                      setRenameZoneDraft(managingZoneObj.zoneName);
+                      setEditingZoneName(true);
+                    }}
+                  >
+                    <View style={styles.rowGap}>
+                      <Text style={[styles.modalTitle, { flex: 1, marginBottom: 0 }]} numberOfLines={2}>
+                        {managingZoneObj.zoneName}
+                      </Text>
+                      <Text style={{ fontSize: 15 }}>✏️</Text>
+                    </View>
+                    <Text style={styles.fileMeta}>
+                      Nhấn vào tên vùng để đổi tên · Mã: {managingZoneObj.zoneId}
+                    </Text>
+                  </TouchableOpacity>
+                )}
+
+                <Text style={[styles.label, { marginTop: 12, marginBottom: 6 }]}>
+                  Thành viên ({sortedManagingMembers.length}):
                 </Text>
 
                 <View style={[styles.searchBox, { marginTop: 0, marginBottom: 8 }]}>
@@ -1250,7 +1731,10 @@ export default function App() {
                     </TouchableOpacity>
                     {selectedMembersToRemove.length > 0 ? (
                       <TouchableOpacity
-                        style={[styles.dangerOutlineBtn, { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 }]}
+                        style={[
+                          styles.dangerOutlineBtn,
+                          { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 },
+                        ]}
                         disabled={removingMembers}
                         onPress={() => setConfirmRemoveMembers([...selectedMembersToRemove])}
                       >
@@ -1303,6 +1787,7 @@ export default function App() {
                   filteredManagingMembers.map((dev) => {
                     const isSelf = dev === state.deviceName;
                     const checked = selectedMembersToRemove.includes(dev);
+                    const votedDelete = (managingZoneObj.deleteVotes ?? []).includes(dev);
                     return (
                       <View
                         key={dev}
@@ -1324,20 +1809,27 @@ export default function App() {
                           <Text style={{ fontSize: 14 }}>
                             {isSelf ? '📱' : checked ? '☑️' : '☐'}
                           </Text>
-                          <Text style={[styles.modeTitle, { flex: 1 }]} numberOfLines={1}>
-                            {dev}
-                          </Text>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.modeTitle} numberOfLines={1}>
+                              {dev}
+                            </Text>
+                            {votedDelete ? (
+                              <Text style={{ color: '#fbbf24', fontSize: 10, fontWeight: '600' }}>
+                                🗳️ Đồng ý xóa vùng
+                              </Text>
+                            ) : null}
+                          </View>
                           {isSelf ? (
                             <Text style={styles.selfBadgeText}>Máy này</Text>
                           ) : null}
                         </TouchableOpacity>
                         {!isSelf ? (
                           <TouchableOpacity
-                            style={styles.memberRemoveMiniBtn}
+                            style={styles.memberRemoveSolidBtn}
                             disabled={removingMembers}
                             onPress={() => setConfirmRemoveMembers([dev])}
                           >
-                            <Text style={styles.memberRemoveMiniText}>Gỡ</Text>
+                            <Text style={styles.memberRemoveSolidText}>Gỡ</Text>
                           </TouchableOpacity>
                         ) : null}
                       </View>
@@ -1345,12 +1837,159 @@ export default function App() {
                   })
                 )}
 
-                <TouchableOpacity
-                  style={[styles.secondaryBtn, { marginTop: 12, alignItems: 'center' }]}
-                  onPress={closeZonesModal}
-                >
-                  <Text style={styles.secondaryBtnText}>Đóng</Text>
-                </TouchableOpacity>
+                {/* Hai nút đáy đúng wireframe: Xóa vùng (>= 2/3) & Rời vùng */}
+                {(() => {
+                  const isDefault = managingZoneObj.zoneId === DEFAULT_ZONE_ID;
+                  const quorum = computeZoneDeleteQuorum(
+                    managingZoneObj.memberDevices ?? [],
+                    managingZoneObj.deleteVotes,
+                  );
+                  const hasVoted = quorum.validVotes.includes(state.deviceName);
+                  return (
+                    <View style={styles.zoneManageFooter}>
+                      {!isDefault ? (
+                        <Text style={[styles.fileMeta, { marginBottom: 8 }]}>
+                          🗳️ Xóa vùng cần tối thiểu 2/3 thành viên đồng ý (hiện có {quorum.voteCount}/
+                          {quorum.requiredVotes} phiếu). File trên điện thoại vẫn được giữ nguyên.
+                        </Text>
+                      ) : (
+                        <Text style={[styles.fileMeta, { marginBottom: 8 }]}>
+                          🔒 Vùng Mặc Định (Default) chỉ hỗ trợ đổi tên & rời vùng, không xóa khỏi hệ thống.
+                        </Text>
+                      )}
+
+                      {confirmZoneAction === 'VOTE_DELETE' ? (
+                        <View style={styles.confirmBox}>
+                          <Text style={styles.confirmTitle}>
+                            {quorum.voteCount + 1 >= quorum.requiredVotes
+                              ? `Xác nhận đồng ý XÓA VÙNG "${managingZoneObj.zoneName}"? (${quorum.voteCount + 1}/${quorum.requiredVotes})`
+                              : `Gửi phiếu đồng ý xóa "${managingZoneObj.zoneName}"? (cần ${quorum.requiredVotes} phiếu)`}
+                          </Text>
+                          <Text style={styles.fileMeta}>
+                            Khi đạt đủ &ge; 2/3 thành viên, vùng sẽ xóa khỏi Cloud (file trên máy vẫn giữ an toàn).
+                          </Text>
+                          <View style={[styles.rowGap, { marginTop: 10 }]}>
+                            <TouchableOpacity
+                              style={[styles.secondaryBtn, { flex: 1, paddingVertical: 8 }]}
+                              disabled={zoneActionBusy}
+                              onPress={() => setConfirmZoneAction(null)}
+                            >
+                              <Text style={styles.secondaryBtnText}>Hủy</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              style={[styles.dangerSolidBtn, { flex: 1, paddingVertical: 8 }]}
+                              disabled={zoneActionBusy}
+                              onPress={() => void handleConfirmZoneDeleteVote(true)}
+                            >
+                              <Text style={styles.primaryBtnText}>
+                                {zoneActionBusy ? 'Đang gửi...' : 'Đồng ý xóa'}
+                              </Text>
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+                      ) : null}
+
+                      {confirmZoneAction === 'LEAVE' ? (
+                        <View style={styles.confirmBox}>
+                          <Text style={styles.confirmTitle}>
+                            Xác nhận rời khỏi vùng &ldquo;{managingZoneObj.zoneName}&rdquo;?
+                          </Text>
+                          <Text style={styles.fileMeta}>
+                            Thư mục trên điện thoại vẫn giữ nguyên, thiết bị sẽ rút tên khỏi vùng trên Cloud.
+                          </Text>
+                          <View style={[styles.rowGap, { marginTop: 10 }]}>
+                            <TouchableOpacity
+                              style={[styles.secondaryBtn, { flex: 1, paddingVertical: 8 }]}
+                              disabled={zoneActionBusy}
+                              onPress={() => setConfirmZoneAction(null)}
+                            >
+                              <Text style={styles.secondaryBtnText}>Hủy</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              style={[styles.zoneLeaveBtn, { flex: 1, paddingVertical: 8 }]}
+                              disabled={zoneActionBusy}
+                              onPress={() => void handleConfirmLeaveZone()}
+                            >
+                              <Text style={styles.primaryBtnText}>
+                                {zoneActionBusy ? 'Đang rời...' : 'Xác nhận rời'}
+                              </Text>
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+                      ) : null}
+
+                      <View style={styles.rowGap}>
+                        <TouchableOpacity
+                          style={[
+                            hasVoted ? styles.zoneWithdrawVoteBtn : styles.zoneDeleteVoteBtn,
+                            { flex: 1, opacity: isDefault ? 0.45 : 1 },
+                          ]}
+                          disabled={isDefault || zoneActionBusy}
+                          onPress={() => {
+                            if (hasVoted) {
+                              void handleConfirmZoneDeleteVote(false);
+                            } else {
+                              setConfirmZoneAction('VOTE_DELETE');
+                            }
+                          }}
+                        >
+                          <Text style={styles.primaryBtnText}>
+                            {isDefault
+                              ? 'Vùng mặc định'
+                              : hasVoted
+                                ? `↩️ Hủy xóa (${quorum.voteCount}/${quorum.requiredVotes})`
+                                : `🗑️ Xóa vùng (${quorum.voteCount}/${quorum.requiredVotes})`}
+                          </Text>
+                        </TouchableOpacity>
+
+                        {managingZoneObj.joined ? (
+                          <TouchableOpacity
+                            style={[styles.zoneLeaveBtn, { flex: 1 }]}
+                            disabled={zoneActionBusy}
+                            onPress={() => setConfirmZoneAction('LEAVE')}
+                          >
+                            <Text style={styles.primaryBtnText}>👋 Rời vùng</Text>
+                          </TouchableOpacity>
+                        ) : (
+                          <TouchableOpacity
+                            style={[styles.primaryBtn, { flex: 1 }]}
+                            disabled={zoneActionBusy}
+                            onPress={async () => {
+                              const z = managingZoneObj;
+                              suppressForegroundSyncRef.current = true;
+                              let joinedOk = false;
+                              try {
+                                const updated = await joinOrCreateAndroidZone({
+                                  zoneId: z.zoneId,
+                                  zoneName: z.zoneName,
+                                  description: z.description,
+                                });
+                                if (updated) {
+                                  setState(updated);
+                                  await reloadLocalState(updated);
+                                  closeZonesModal();
+                                  joinedOk = true;
+                                }
+                              } catch (err) {
+                                closeZonesModal();
+                                setStatusMessage(
+                                  `❌ ${err instanceof Error ? err.message : 'Lỗi tham gia vùng'}`,
+                                );
+                              } finally {
+                                suppressForegroundSyncRef.current = false;
+                              }
+                              if (joinedOk) {
+                                void handleSyncNow('ZONE_JOINED');
+                              }
+                            }}
+                          >
+                            <Text style={styles.primaryBtnText}>🤝 Tham gia</Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    </View>
+                  );
+                })()}
               </>
             ) : (
               <>
@@ -1450,6 +2089,7 @@ export default function App() {
 
               {filteredModalZones.map((z) => {
                 const isActive = z.zoneId === state.activeZoneId && z.joined;
+                const hasZoneAlert = Boolean(state.safetyAlerts?.[z.zoneId]);
                 return (
                   <View
                     key={z.zoneId}
@@ -1461,7 +2101,13 @@ export default function App() {
                   >
                     <Text style={styles.modeTitle}>
                       {z.zoneName} ({z.zoneId}){' '}
-                      {isActive ? '✨ Đang chọn' : z.joined ? '✅ Đã tham gia' : '⚪ Chưa tham gia'}
+                      {hasZoneAlert
+                        ? '⚠️ Tạm dừng'
+                        : isActive
+                          ? '✨ Đang chọn'
+                          : z.joined
+                            ? '✅ Đã tham gia'
+                            : '⚪ Chưa tham gia'}
                     </Text>
                     <View style={styles.memberSummaryRow}>
                       <Text style={[styles.fileMeta, { flex: 1 }]} numberOfLines={1}>
@@ -1472,21 +2118,15 @@ export default function App() {
                             : `${z.memberDevices.slice(0, 3).join(', ')} +${z.memberDevices.length - 3}`
                           : 'Chưa có'}
                       </Text>
-                      {(z.memberDevices?.length || 0) > 0 ? (
-                        <TouchableOpacity
-                          style={styles.miniChipBtn}
-                          onPress={() => {
-                            setManagingMembersZoneId(z.zoneId);
-                            setMemberSearchQuery('');
-                            setSelectedMembersToRemove([]);
-                            setConfirmRemoveMembers(null);
-                          }}
-                        >
-                          <Text style={styles.miniChipText}>
-                            👥 Quản lý ({z.memberDevices?.length || 0})
+                      {(() => {
+                        const q = computeZoneDeleteQuorum(z.memberDevices ?? [], z.deleteVotes);
+                        if (q.voteCount === 0) return null;
+                        return (
+                          <Text style={styles.zoneVoteBadgeText}>
+                            🗳️ Xóa {q.voteCount}/{q.requiredVotes}
                           </Text>
-                        </TouchableOpacity>
-                      ) : null}
+                        );
+                      })()}
                     </View>
                     {z.joined && z.localFolderPath ? (
                       <Text style={styles.fileMeta} numberOfLines={2}>
@@ -1494,36 +2134,35 @@ export default function App() {
                       </Text>
                     ) : null}
 
-                    <View style={[styles.rowGap, { marginTop: 8 }]}>
+                    {/* Card vùng gọn 2 nút: Xem/Tham gia + Quản lý */}
+                    <View style={[styles.rowGap, { marginTop: 10 }]}>
                       {z.joined ? (
-                        <>
-                          {!isActive && (
-                            <TouchableOpacity
-                              style={[styles.primaryBtn, { flex: 1, paddingVertical: 8 }]}
-                              onPress={async () => {
-                                const updated = await activateAndroidZone(z.zoneId);
-                                setState(updated);
-                                await reloadLocalState();
-                                closeZonesModal();
-                              }}
-                            >
-                              <Text style={styles.primaryBtnText}>Xem Vùng Này</Text>
-                            </TouchableOpacity>
-                          )}
-                          <TouchableOpacity
-                            style={[styles.secondaryBtn, { paddingVertical: 8 }]}
-                            onPress={async () => {
-                              const updated = await leaveAndroidZone(z.zoneId);
-                              setState(updated);
-                              await reloadLocalState();
-                            }}
-                          >
-                            <Text style={styles.secondaryBtnText}>👋 Rời vùng</Text>
-                          </TouchableOpacity>
-                        </>
+                        <TouchableOpacity
+                          style={[
+                            styles.primaryBtn,
+                            {
+                              flex: 1,
+                              paddingVertical: 9,
+                              backgroundColor: isActive ? '#312e81' : '#4f46e5',
+                              opacity: isActive ? 0.85 : 1,
+                            },
+                          ]}
+                          disabled={isActive}
+                          onPress={() => {
+                            closeZonesModal();
+                            void handleSwitchActiveZone(z.zoneId, z.zoneName);
+                          }}
+                        >
+                          <Text style={styles.primaryBtnText} numberOfLines={1}>
+                            {isActive ? '✨ Đang xem' : '👁️ Xem vùng'}
+                          </Text>
+                        </TouchableOpacity>
                       ) : (
                         <TouchableOpacity
-                          style={[styles.primaryBtn, { flex: 1, paddingVertical: 8 }]}
+                          style={[
+                            styles.primaryBtn,
+                            { flex: 1, paddingVertical: 9, backgroundColor: '#059669' },
+                          ]}
                           onPress={async () => {
                             suppressForegroundSyncRef.current = true;
                             let joinedOk = false;
@@ -1535,7 +2174,7 @@ export default function App() {
                               });
                               if (updated) {
                                 setState(updated);
-                                await reloadLocalState();
+                                await reloadLocalState(updated);
                                 closeZonesModal();
                                 joinedOk = true;
                               }
@@ -1552,11 +2191,20 @@ export default function App() {
                             }
                           }}
                         >
-                          <Text style={styles.primaryBtnText}>
-                            🤝 Tham gia vùng (Chọn thư mục Android)
+                          <Text style={styles.primaryBtnText} numberOfLines={1}>
+                            🤝 Tham gia
                           </Text>
                         </TouchableOpacity>
                       )}
+
+                      <TouchableOpacity
+                        style={[styles.secondaryBtn, { flex: 1, paddingVertical: 9 }]}
+                        onPress={() => openManageZoneScreen(z)}
+                      >
+                        <Text style={styles.secondaryBtnText} numberOfLines={1}>
+                          ⚙️ Quản lý
+                        </Text>
+                      </TouchableOpacity>
                     </View>
                   </View>
                 );
@@ -2924,5 +3572,88 @@ const styles = StyleSheet.create({
     color: '#fda4af',
     fontSize: 11,
     fontWeight: '700',
+  },
+  zoneTitleTapBtn: {
+    marginTop: 10,
+    padding: 10,
+    borderRadius: 12,
+    backgroundColor: '#020617',
+    borderWidth: 1,
+    borderColor: '#1e293b',
+  },
+  zoneRenameBox: {
+    marginTop: 10,
+    padding: 10,
+    borderRadius: 12,
+    backgroundColor: '#020617',
+    borderWidth: 1,
+    borderColor: '#4f46e5',
+  },
+  memberRemoveSolidBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#dc2626',
+  },
+  memberRemoveSolidText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  zoneVoteBadgeText: {
+    color: '#fbbf24',
+    fontSize: 10,
+    fontWeight: '700',
+    backgroundColor: 'rgba(245,158,11,0.14)',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  zoneManageFooter: {
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#1e293b',
+  },
+  zoneDeleteVoteBtn: {
+    backgroundColor: '#e11d48',
+    borderRadius: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+  },
+  zoneWithdrawVoteBtn: {
+    backgroundColor: '#d97706',
+    borderRadius: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+  },
+  zoneLeaveBtn: {
+    backgroundColor: '#ea580c',
+    borderRadius: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+  },
+  safetyAlertCard: {
+    backgroundColor: 'rgba(120,53,15,0.35)',
+    borderRadius: 16,
+    padding: 12,
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(245,158,11,0.55)',
+  },
+  safetyAlertTitle: {
+    color: '#fde68a',
+    fontSize: 13,
+    fontWeight: '700',
+    marginBottom: 4,
+  },
+  safetyAlertBody: {
+    color: '#f8fafc',
+    fontSize: 11,
+    lineHeight: 16,
+    marginBottom: 6,
   },
 });
