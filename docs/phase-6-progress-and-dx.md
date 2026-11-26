@@ -1,6 +1,6 @@
 # Chi Tiết Phase 6: Tiến Độ Đồng Bộ 2 Thanh (Dual-Bar Progress), Lệnh Ngắn Mobile Expo & Đồng Bộ Tài Liệu
 
-> **Trạng thái**: ✅ Đã hoàn thành toàn bộ Phase 6 (`Task 6.1` -> `Task 6.8`)
+> **Trạng thái**: ✅ Đã hoàn thành toàn bộ Phase 6 (`Task 6.1` -> `Task 6.11`)
 > **Mục tiêu giai đoạn**:
 > 1. Bổ sung thanh **Tiến độ tổng** song song với thanh **Chi tiết byte cho file đang xử lý** trên cả Desktop (`@foldersync/desktop-agent` + `@foldersync/web-ui`) và Mobile (`@foldersync/mobile-app` Android thật & Web Simulator).
 > 2. Rút gọn lệnh khởi chạy Expo Mobile thật từ thư mục gốc monorepo (`pnpm mobile`) thay cho câu lệnh `npx --yes expo@...` dài dòng trước đây.
@@ -80,3 +80,39 @@
 - **UI hỗ trợ số lượng thành viên lớn ([`SyncZonesPanel.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/components/SyncZonesPanel.tsx) & [`packages/mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx))**:
   - Thẻ vùng chỉ hiển thị tóm tắt tối đa 3 thiết bị đầu (`+N khác`) tránh vỡ layout.
   - Nút **`Quản lý`** mở giao diện chuyên biệt cho từng vùng (Modal Portal trên Web / sub-view trong Modal Vùng trên Mobile) hỗ trợ tìm kiếm theo tên máy, ghim `"Máy này"` lên đầu, **chọn nhiều thiết bị / chọn tất cả theo từ khóa lọc** và **gỡ hàng loạt trong 1 thao tác**.
+
+---
+
+## 7. Khắc Phục Lag & Race Condition Khi Chuyển Vùng Liên Tục Trên Mobile (`Task 6.9`)
+
+- **Nguyên nhân trước đây**: Mỗi lần bấm đổi vùng, `reloadLocalState` gọi `scanAndroidLocalFolder` đọc toàn bộ file sang Base64 + tính `SHA-256` trên JS thread, và không hủy lượt quét cũ khi bấm liên tiếp.
+- **Giải pháp ([`platform-fs.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/platform-fs.ts), [`vite.mobile.config.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/vite.mobile.config.ts), [`android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts), [`packages/mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx))**:
+  - Bổ sung [`scanPlatformDirectoryFast`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/platform-fs.ts) (route `/__mobile_dev_fs/list` trên Web Simulator) + [`readAndroidLocalListFast`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts) chỉ quét cấu trúc URI và đọc duy nhất file text `list-file.md` khi duyệt xem/chuyển vùng (giữ nguyên full Base64/SHA-256 chỉ chạy khi thực sự Đồng bộ).
+  - Bổ sung RAM cache `zoneViewCacheRef` theo `zoneId` (hiển thị danh sách tức thì `0ms`), cơ chế optimistic switch (`handleSwitchActiveZone`), và `reloadSeqRef` latest-wins hủy kết quả của các lượt quét cũ khi người dùng bấm chuyển vùng liên tục.
+
+---
+
+## 8. Card Vùng 2 Nút, Đổi Tên Vùng & Xóa Vùng Theo Đồng Thuận `>= 2/3` (`Task 6.10`)
+
+- **Cấu trúc đồng thuận tại `@foldersync/shared` ([`types.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/types.ts), [`list-file-codec.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/list-file-codec.ts))**:
+  - Thêm `deleteVotes?: string[]` vào `SyncZoneMetadata` & `LocalZoneBinding`, kèm [`computeZoneDeleteQuorum`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/list-file-codec.ts) tính ngưỡng `Math.ceil((memberCount * 2) / 3)` (tự loại bỏ phiếu không còn nằm trong `memberDevices`).
+- **Backend & Engine ([`SyncCoordinator`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/sync-coordinator.ts), [`server.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/server.ts), [`android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts))**:
+  - `POST /api/zones/rename` / `renameAndroidZone`: đổi `zoneName` trên `zones-registry.json` & cấu hình cục bộ mà giữ nguyên `zoneId` và `driveFolderId`.
+  - `POST /api/zones/vote-delete` / `voteDeleteAndroidZone`: bỏ phiếu/rút phiếu xóa vùng; khóa không cho xóa `default-zone`; khi đủ `>= 2/3` thành viên (hoặc khi gỡ/rời bớt thành viên làm tỷ lệ phiếu đạt `>= 2/3`), xóa thư mục `Zone_<zoneId>` trên Drive + xóa khỏi `zones-registry.json` và **giữ nguyên toàn bộ file dữ liệu cá nhân trên ổ cứng/điện thoại**. Các máy khác tự gỡ vùng đã xóa khi gọi `discoverZones` / `discoverAndroidZones`.
+- **Giao diện đồng nhất trên Mobile & Web ([`SyncZonesPanel.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/components/SyncZonesPanel.tsx), [`packages/mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx))**:
+  - Mỗi card vùng thu gọn còn đúng **2 nút**: **`Xem vùng`** *(hoặc `Đang xem` / `Tham gia vùng`)* và **`Quản lý`** *(rút gọn để không bị xuống dòng trên màn hình nhỏ)*.
+  - Màn hình **`Quản lý vùng`**: bấm trực tiếp vào **Tên vùng** để sửa tên tại chỗ, xem/tìm kiếm/chọn nhiều/gỡ thành viên (nút **`Gỡ`** đỏ từng dòng), cùng 2 nút đáy **`Xóa vùng (X/Y)`** và **`Rời vùng`**.
+
+---
+
+## 9. Lớp Bảo Vệ Mất Thư Mục Gốc, Chống Xóa Hàng Loạt & Rút Gọn Nút Quản Lý (`Task 6.11`)
+
+- **Dùng `baselineHashes` làm trí nhớ chống mất `list-file.md` ([`list-file-codec.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/list-file-codec.ts))**:
+  - Khi một file cũ biến mất khỏi đĩa kèm theo việc `list-file.md` cục bộ bị xóa (VD: `Ctrl+A -> Delete` toàn bộ nội dung thư mục), `diffListFiles` đối chiếu `baselineHashes` lưu ngoài thư mục sync: nếu bản trên Cloud vẫn khớp hash cũ (`remote.sha256 === baseHash`) thì nhận diện đúng là đã xóa cục bộ (`toMarkDeletedRemotely`) thay vì tự ý tải ngược lại gây trộn lẫn; nếu Cloud đã có sửa đổi mới hơn (`remote.sha256 !== baseHash`) thì ưu tiên tải bản mới để tránh mất dữ liệu.
+- **Khóa bảo vệ an toàn ([`sync-safety.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/sync-safety.ts), [`SyncCoordinator`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/sync-coordinator.ts), [`android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts))**:
+  - **`MISSING_LOCAL_FOLDER`**: Đối với vùng đã từng đồng bộ (`baselineCount > 0` hoặc `lastSyncedRevision > 0`), nếu thư mục gốc không còn tồn tại hoặc mất quyền Android SAF, hệ thống **tuyệt đối không tự tạo lại thư mục rỗng**, tạm dừng đồng bộ riêng vùng đó và phát cảnh báo cho người dùng chọn: **`Tạo lại & Khôi phục`** / **`Chọn lại thư mục`** / **`Rời vùng`**.
+  - **`MASS_DELETE_GUARD`**: Nếu phát hiện xóa sạch toàn bộ file cũ (với vùng có `>= 3` file baseline) hoặc xóa `>= 80%` (với vùng có `>= 5` file baseline) — kể cả trường hợp xóa hết rồi copy loạt file mới vào — hệ thống tạm dừng trước khi ghi lên Drive, hiển thị thông báo kèm 2 lựa chọn: **`Khôi phục file cũ & Giữ file mới`** (`RESTORE_MISSING_KEEP_NEW`) hoặc **`Xác nhận thay thế / Đồng bộ xóa`** (`CONFIRM_REPLACE_DELETE`).
+- **Tự phục hồi Watcher (`chokidar`) ([`folder-watcher.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/folder-watcher.ts))**:
+  - Lắng nghe `unlinkDir` và kiểm tra tồn tại thư mục trước khi quét; hỗ trợ `reattachZoneWatcher` gắn lại `chokidar` khi thư mục bị xóa rồi tạo lại/chọn lại (hoặc tự phục hồi trong `pollRemoteChangesOnce` khi ổ đĩa gắn lại).
+- **UI & API ([`server.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/server.ts), [`web-ui/src/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/App.tsx), [`SyncZonesPanel.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/components/SyncZonesPanel.tsx), [`mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx))**:
+  - Thêm `POST /api/zones/resolve-safety`, sự kiện WebSocket `safetyAlertChanged`, Banner/Card cảnh báo an toàn trên Web UI & Mobile App, đồng thời rút gọn nút card vùng thành **`Quản lý`** (`numberOfLines={1}`) cho gọn đẹp trên màn hình nhỏ.
