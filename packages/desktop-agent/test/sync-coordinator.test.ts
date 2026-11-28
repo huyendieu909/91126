@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import os from 'node:os';
+import type http from 'node:http';
 import { ConfigService } from '../src/services/config-service.js';
 import { FolderService } from '../src/services/folder-service.js';
 import { FileIndexer } from '../src/services/file-indexer.js';
@@ -9,6 +11,7 @@ import { FolderWatcher } from '../src/services/folder-watcher.js';
 import { InMemoryCloudProvider } from '../src/services/cloud-storage.js';
 import { TelegramService } from '../src/services/telegram-service.js';
 import { SyncCoordinator } from '../src/services/sync-coordinator.js';
+import { createAgentHttpServer } from '../src/server.js';
 
 interface TestNode {
   name: string;
@@ -944,5 +947,360 @@ describe('Phase 4: Multi-Device SyncCoordinator (list-file.md + Cloud + Telegram
     await expect(fs.stat(path.join(nodeB.syncDir, 'new-1.txt'))).rejects.toThrow();
     await expect(fs.stat(path.join(nodeB.syncDir, 'new-2.txt'))).rejects.toThrow();
     expect(await fs.readFile(path.join(nodeB.syncDir, 'only-new.txt'), 'utf-8')).toBe('Fresh Set');
+  });
+
+  async function startLanServerForNode(node: TestNode): Promise<{ server: http.Server; url: string }> {
+    const server = createAgentHttpServer({
+      configService: node.configService,
+      folderService: node.folderService,
+      fileIndexer: node.fileIndexer,
+      folderWatcher: node.folderWatcher,
+      googleDriveProvider: undefined,
+      telegramService: node.telegramService,
+      syncCoordinator: node.coordinator,
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.address();
+    if (!addr || typeof addr !== 'object') {
+      throw new Error('Failed to bind ephemeral LAN test server');
+    }
+    const url = `http://127.0.0.1:${addr.port}`;
+    node.coordinator.setListeningPort(addr.port);
+    node.coordinator.setLanEndpointsForTesting([url]);
+    return { server, url };
+  }
+
+  async function closeHttpServer(server: http.Server): Promise<void> {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  }
+
+  it('transfers files directly over LAN HTTP in AUTO mode with 0 Cloud blobs uploaded, and supports LAN pull when driveFileId is "-"', async () => {
+    const srvA = await startLanServerForNode(nodeA);
+    const srvB = await startLanServerForNode(nodeB);
+    try {
+      // 1. Khởi tạo để cả 2 máy đăng ký địa chỉ LAN & lanAuthSecret chung lên zones-registry.json
+      await nodeA.coordinator.syncNow('LAN_INIT_A');
+      await nodeB.coordinator.syncNow('LAN_INIT_B');
+
+      // 2. Node A tạo file mới (trong thư mục con) và sync ở chế độ AUTO -> đẩy trực tiếp qua LAN tới Node B
+      await fs.mkdir(path.join(nodeA.syncDir, 'lan-sub'), { recursive: true });
+      await fs.writeFile(
+        path.join(nodeA.syncDir, 'lan-sub', 'fast-video.txt'),
+        'Direct LAN Payload v1',
+        'utf-8',
+      );
+
+      const sumA = await nodeA.coordinator.syncNow('LAN_PUSH_AUTO');
+      expect(sumA?.transportUsed).toBe('LAN');
+      expect(sumA?.lanFilesCount).toBe(1);
+      expect(sumA?.cloudFilesCount).toBe(0);
+      // Không có bất kỳ blob nào được đẩy lên Google Drive trung chuyển!
+      expect(sharedCloud.getStoredFileCount()).toBe(0);
+
+      // File đã có mặt ngay trên ổ cứng Node B với đúng nội dung
+      expect(
+        await fs.readFile(path.join(nodeB.syncDir, 'lan-sub', 'fast-video.txt'), 'utf-8'),
+      ).toBe('Direct LAN Payload v1');
+
+      // 3. Kiểm tra chiều kéo ngược qua GET /api/lan/file khi driveFileId === '-' (máy B xóa mất hoặc máy mới vào)
+      await fs.unlink(path.join(nodeB.syncDir, 'lan-sub', 'fast-video.txt'));
+      const nodeBStateFile = path.join(path.dirname(nodeB.configService.getConfigFilePath()), 'sync-state.json');
+      await fs.writeFile(
+        nodeBStateFile,
+        JSON.stringify({ folderPath: nodeB.syncDir, baselineHashes: {}, lastSyncedAt: null }),
+        'utf-8',
+      );
+      const sumB = await nodeB.coordinator.syncNow('LAN_PULL_DIRECT');
+      expect(sumB?.downloadedCount).toBe(1);
+      expect(sumB?.transportUsed).toBe('LAN');
+      expect(sumB?.lanFilesCount).toBe(1);
+      expect(sharedCloud.getStoredFileCount()).toBe(0);
+      expect(
+        await fs.readFile(path.join(nodeB.syncDir, 'lan-sub', 'fast-video.txt'), 'utf-8'),
+      ).toBe('Direct LAN Payload v1');
+    } finally {
+      await closeHttpServer(srvA.server);
+      await closeHttpServer(srvB.server);
+    }
+  });
+
+  it('respects manual CLOUD_ONLY mode even when LAN peers are reachable', async () => {
+    const srvA = await startLanServerForNode(nodeA);
+    const srvB = await startLanServerForNode(nodeB);
+    try {
+      await nodeA.coordinator.syncNow('INIT_A');
+      await nodeB.coordinator.syncNow('INIT_B');
+
+      await nodeA.configService.saveConfig({ transferMode: 'CLOUD_ONLY' });
+      await fs.writeFile(path.join(nodeA.syncDir, 'cloud-only.txt'), 'Via Cloud Relay', 'utf-8');
+
+      const sumA = await nodeA.coordinator.syncNow('TEST_CLOUD_ONLY');
+      expect(sumA?.transportUsed).toBe('CLOUD');
+      expect(sumA?.cloudFilesCount).toBe(1);
+      expect(sumA?.lanFilesCount).toBe(0);
+      expect(sharedCloud.getStoredFileCount()).toBe(1);
+    } finally {
+      await closeHttpServer(srvA.server);
+      await closeHttpServer(srvB.server);
+    }
+  });
+
+  it('falls back to Cloud in AUTO mode when LAN peer is offline, while LAN_ONLY skips Cloud upload', async () => {
+    const srvA = await startLanServerForNode(nodeA);
+    const srvB = await startLanServerForNode(nodeB);
+    let srvBClosed = false;
+    try {
+      await nodeA.coordinator.syncNow('INIT_A');
+      await nodeB.coordinator.syncNow('INIT_B');
+
+      // Đóng server Node B để giả lập máy B rời mạng LAN
+      await closeHttpServer(srvB.server);
+      srvBClosed = true;
+
+      // Chế độ AUTO tự fallback sang Google Drive
+      await fs.writeFile(path.join(nodeA.syncDir, 'fallback-cloud.txt'), 'Fallback OK', 'utf-8');
+      const sumAuto = await nodeA.coordinator.syncNow('TEST_AUTO_FALLBACK');
+      expect(sumAuto?.transportUsed).toBe('CLOUD');
+      expect(sumAuto?.cloudFilesCount).toBe(1);
+      expect(sharedCloud.getStoredFileCount()).toBe(1);
+
+      // Chế độ LAN_ONLY tuyệt đối không đẩy file lên Google Drive khi không thấy LAN peer
+      await nodeA.configService.saveConfig({ transferMode: 'LAN_ONLY' });
+      await fs.writeFile(path.join(nodeA.syncDir, 'lan-only-offline.txt'), 'Wait LAN', 'utf-8');
+      const sumLanOnly = await nodeA.coordinator.syncNow('TEST_LAN_ONLY_OFFLINE');
+      expect(sumLanOnly?.lanFilesCount).toBe(0);
+      expect(sumLanOnly?.cloudFilesCount).toBe(0);
+      expect(sharedCloud.getStoredFileCount()).toBe(1);
+    } finally {
+      await closeHttpServer(srvA.server);
+      if (!srvBClosed) {
+        await closeHttpServer(srvB.server);
+      }
+    }
+  });
+
+  it('C1: rejects LAN upload with 409 when both peers edited after baseline and resolves via Cloud conflict', async () => {
+    const srvA = await startLanServerForNode(nodeA);
+    const srvB = await startLanServerForNode(nodeB);
+    try {
+      await nodeA.configService.saveConfig({ transferMode: 'LAN_PREFERRED' });
+      await nodeB.configService.saveConfig({ transferMode: 'LAN_PREFERRED' });
+
+      // Tạo baseline v1 đồng bộ qua LAN trước
+      await fs.writeFile(path.join(nodeA.syncDir, 'shared-lan.txt'), 'v1-base', 'utf-8');
+      await nodeA.coordinator.syncNow('C1_BASE');
+      const baselineHash = nodeA.coordinator.getZoneBaselineHash('default-zone', 'shared-lan.txt');
+      expect(baselineHash).toBeTruthy();
+
+      // Cả A và B đều sửa cùng file khi chưa sync lại (2-way diverge)
+      await fs.writeFile(path.join(nodeA.syncDir, 'shared-lan.txt'), 'v2-from-A', 'utf-8');
+      await fs.writeFile(path.join(nodeB.syncDir, 'shared-lan.txt'), 'v2-from-B', 'utf-8');
+
+      // Node A sync: LAN upload sẽ bị Node B trả 409 Conflict, A fallback lên Cloud để bảo toàn dữ liệu
+      await nodeA.coordinator.syncNow('C1_A_SYNC');
+      await nodeB.coordinator.syncNow('C1_B_SYNC');
+
+      // Cả 2 bản sửa phải được giữ lại (1 bản chính + 1 file .conflict-*)
+      const entriesB = await fs.readdir(nodeB.syncDir);
+      const conflictFiles = entriesB.filter((name) => name.includes('.conflict-'));
+      expect(conflictFiles.length).toBeGreaterThanOrEqual(1);
+      const contentsB = await Promise.all(
+        entriesB
+          .filter((n) => n === 'shared-lan.txt' || n.includes('.conflict-'))
+          .map((n) => fs.readFile(path.join(nodeB.syncDir, n), 'utf-8')),
+      );
+      expect(contentsB).toContain('v2-from-A');
+      expect(contentsB).toContain('v2-from-B');
+    } finally {
+      await closeHttpServer(srvA.server);
+      await closeHttpServer(srvB.server);
+    }
+  });
+
+  it('C2: LAN_ONLY with @NEED_UPLOAD does not increment revision or spam Telegram across repeated syncs', async () => {
+    await nodeA.configService.saveConfig({ transferMode: 'LAN_ONLY' });
+    await fs.writeFile(path.join(nodeA.syncDir, 'offline-lan-only.txt'), 'stay-local', 'utf-8');
+
+    await nodeA.coordinator.syncNow('C2_RUN_1');
+    const cfg1 = await nodeA.configService.loadConfig();
+    const rev1 = cfg1.currentRevision;
+    const tgCount1 = telegramMessages.length;
+
+    await nodeA.coordinator.syncNow('C2_RUN_2');
+    await nodeA.coordinator.syncNow('C2_RUN_3');
+    const cfg3 = await nodeA.configService.loadConfig();
+
+    expect(cfg3.currentRevision).toBe(rev1);
+    expect(telegramMessages.length).toBe(tgCount1);
+    expect(sharedCloud.getStoredFileCount()).toBe(0);
+  });
+
+  it('H1: aborts hung LAN TCP upload via idle timeout and falls back to Cloud', async () => {
+    const sockets = new Set<net.Socket>();
+    const hungServer = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      // Nhận request nhưng cố tình không gửi HTTP response để mô phỏng peer treo giữa chừng
+    });
+
+    await new Promise<void>((resolve) => hungServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = hungServer.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Cannot bind hung TCP server');
+    }
+
+    // Đặt idle timeout ngắn cho test và trỏ peer tới server treo
+    nodeA.coordinator.setLanIdleTimeoutMsForTesting(250);
+    await nodeA.configService.saveConfig({
+      transferMode: 'LAN_PREFERRED',
+      lanEndpoints: [],
+    });
+
+    // Chạy 1 lần sync trước để đảm bảo lanAuthSecret được khởi tạo
+    await nodeA.coordinator.syncNow('H1_INIT');
+
+    // Ghi đè peer giả lập đang nghe trên cổng treo vào registry qua nodeB
+    await nodeB.configService.saveConfig({
+      lanEndpoints: [`http://127.0.0.1:${addr.port}`],
+    });
+    await nodeB.coordinator.syncNow('H1_PUBLISH_HUNG_PEER');
+
+    // Thay vì kết nối tới nodeB, test trực tiếp uploadFileToLanPeer / hoặc qua coordinator khi probe thấy endpoint
+    // Vì hungServer không trả /api/lan/ping nên ta kiểm tra trực tiếp lan-transfer-service + fallback coordinator:
+    const { uploadFileToLanPeer } = await import('../src/services/lan-transfer-service.js');
+    const tempFile = path.join(nodeA.syncDir, 'hung-upload.txt');
+    await fs.writeFile(tempFile, 'hello-hung-peer', 'utf-8');
+
+    try {
+      let rejectedOrFailed = false;
+      try {
+        const lanRes = await uploadFileToLanPeer({
+          endpoint: `http://127.0.0.1:${addr.port}`,
+          lanAuthSecret: 'test-secret',
+          zoneId: 'default-zone',
+          relativePath: 'hung-upload.txt',
+          localFilePath: tempFile,
+          sha256: '0'.repeat(64),
+          modifiedAt: new Date().toISOString(),
+          updatedBy: 'PC-A',
+          idleTimeoutMs: 200,
+        });
+        rejectedOrFailed = !lanRes.ok;
+      } catch (err) {
+        rejectedOrFailed = /idle|timeout|abort/i.test(err instanceof Error ? err.message : String(err));
+      }
+      expect(rejectedOrFailed).toBe(true);
+
+      // Coordinator khi không chuyển được qua LAN vẫn fallback lên Cloud bình thường
+      const sum = await nodeA.coordinator.syncNow('H1_CLOUD_FALLBACK');
+      expect(sum?.cloudFilesCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      nodeA.coordinator.setLanIdleTimeoutMsForTesting(null);
+      for (const s of sockets) {
+        s.destroy();
+      }
+      await new Promise<void>((resolve) => hungServer.close(() => resolve()));
+    }
+  });
+
+  it('H2: POST /api/lan/file returns 409 and does not recreate missing local folder when zone is paused', async () => {
+    const srvB = await startLanServerForNode(nodeB);
+    try {
+      await fs.writeFile(path.join(nodeB.syncDir, 'seed.txt'), 'seed-for-baseline', 'utf-8');
+      await nodeB.coordinator.syncNow('H2_INIT');
+      const cfgB = await nodeB.configService.loadConfig();
+      const secretB = cfgB.lanAuthSecret;
+      expect(secretB).toBeTruthy();
+
+      // Xoá thư mục đồng bộ của nodeB để kích hoạt MISSING_LOCAL_FOLDER
+      await fs.rm(nodeB.syncDir, { recursive: true, force: true });
+      await nodeB.coordinator.syncNow('H2_DETECT_MISSING');
+      expect(nodeB.coordinator.hasSafetyAlert('default-zone')).toBe(true);
+
+      const res = await fetch(
+        `${srvB.url}/api/lan/file?zoneId=default-zone&path=${encodeURIComponent('should-not-write.txt')}`,
+        {
+          method: 'POST',
+          headers: {
+            'x-foldersync-lan-token': secretB!,
+            'content-type': 'application/octet-stream',
+          },
+          body: Buffer.from('blocked-content', 'utf-8'),
+        },
+      );
+      expect(res.status).toBe(409);
+
+      // Thư mục đã xoá tuyệt đối không bị tạo lại
+      await expect(fs.stat(nodeB.syncDir)).rejects.toThrow();
+    } finally {
+      await closeHttpServer(srvB.server);
+    }
+  });
+
+  it('H3: POST /api/lan/file rejects list-file.md and ignored sync paths with 400', async () => {
+    const srvB = await startLanServerForNode(nodeB);
+    try {
+      await nodeB.coordinator.syncNow('H3_INIT');
+      const cfgB = await nodeB.configService.loadConfig();
+      const secretB = cfgB.lanAuthSecret!;
+
+      for (const forbiddenPath of ['list-file.md', '.sync_tmp/x.tmp']) {
+        const res = await fetch(
+          `${srvB.url}/api/lan/file?zoneId=default-zone&path=${encodeURIComponent(forbiddenPath)}`,
+          {
+            method: 'POST',
+            headers: {
+              'x-foldersync-lan-token': secretB,
+              'content-type': 'application/octet-stream',
+            },
+            body: Buffer.from('forbidden', 'utf-8'),
+          },
+        );
+        expect(res.status).toBe(400);
+      }
+    } finally {
+      await closeHttpServer(srvB.server);
+    }
+  });
+
+  it('Issue #2: pollRemoteChangesOnce merges new memberDevices from zones-registry.json and emits zonesUpdated', async () => {
+    await nodeA.coordinator.syncNow('ISSUE2_INIT');
+
+    let zonesUpdatedEvents = 0;
+    nodeA.coordinator.on('zonesUpdated', () => {
+      zonesUpdatedEvents += 1;
+    });
+
+    // Giả lập thiết bị mới (Mobile-New) tự ghi mình vào zones-registry.json trên Cloud
+    const registry = await sharedCloud.readZonesRegistry();
+    let defaultZone = registry.zones.find((z) => z.zoneId === 'default-zone');
+    if (!defaultZone) {
+      defaultZone = {
+        zoneId: 'default-zone',
+        zoneName: 'Default',
+        createdAt: new Date().toISOString(),
+        createdBy: 'PC-A',
+        memberDevices: ['PC-A'],
+        driveFolderId: 'mem_folder_default-zone',
+        lastRevision: 0,
+      };
+      registry.zones.push(defaultZone);
+    }
+    defaultZone.memberDevices = Array.from(new Set([...(defaultZone.memberDevices ?? []), 'Mobile-New']));
+    registry.updatedAt = new Date().toISOString();
+    await sharedCloud.writeZonesRegistry(registry);
+
+    // Cho phép pollRemoteChangesOnce đọc registry ngay thay vì chờ 30s throttle
+    (nodeA.coordinator as unknown as { lastRegistryRefreshAt: number }).lastRegistryRefreshAt = 0;
+    await nodeA.coordinator.pollRemoteChangesOnce();
+
+    const cfgAfter = await nodeA.configService.loadConfig();
+    const zoneAfter = cfgAfter.zones.find((z) => z.zoneId === 'default-zone');
+    expect(zoneAfter?.memberDevices).toContain('Mobile-New');
+    expect(zonesUpdatedEvents).toBeGreaterThanOrEqual(1);
   });
 });

@@ -158,6 +158,11 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({
     setMemberActionBanner(null);
     setEditingZoneName(false);
     setRenameZoneDraft(z?.zoneName ?? '');
+    // Tự động làm mới danh sách thành viên vùng từ Cloud ngay khi mở hộp thoại Quản lý
+    void api
+      .getZones()
+      .then(() => onZonesUpdated())
+      .catch(() => undefined);
   };
 
   const handleRenameZone = async (zone: LocalZoneBinding) => {

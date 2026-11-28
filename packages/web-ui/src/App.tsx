@@ -25,6 +25,7 @@ import {
   type SyncLogEntry,
   type SyncProgress,
   type SyncStatusSnapshot,
+  type TransferRuntimeStatus,
   type ZoneSafetyAlert,
   type ZoneSafetyResolutionAction,
 } from '@foldersync/shared';
@@ -111,6 +112,11 @@ export const App: React.FC = () => {
         // Cập nhật ngay danh sách cảnh báo Safety Guard để banner hiện/ẩn tức thì
         const nextAlerts = (msg.payload as ZoneSafetyAlert[] | undefined) ?? [];
         setSyncStatus((prev) => (prev ? { ...prev, safetyAlerts: nextAlerts } : prev));
+      } else if (msg.type === 'transferStatusChanged') {
+        const nextTransfer = msg.payload as TransferRuntimeStatus | undefined;
+        if (nextTransfer) {
+          setSyncStatus((prev) => (prev ? { ...prev, transfer: nextTransfer } : prev));
+        }
       } else if (msg.type === 'syncStarted') {
         setSyncStatus((prev) => (prev ? { ...prev, isSyncing: true } : prev));
       } else if (msg.type === 'syncCompleted' || msg.type === 'syncError') {
@@ -118,6 +124,7 @@ export const App: React.FC = () => {
         void refreshAll();
       } else if (
         msg.type === 'indexUpdated' ||
+        msg.type === 'zonesUpdated' ||
         msg.type === 'telegramPaired'
       ) {
         void refreshAll();
@@ -234,6 +241,38 @@ export const App: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-3">
+            {(() => {
+              const t = syncStatus?.transfer;
+              const mode = t?.preferredMode ?? config.transferMode ?? 'AUTO';
+              const active = t?.activeTransport ?? 'IDLE';
+              if (mode === 'CLOUD_ONLY') {
+                return (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-sky-500/10 text-sky-300 border border-sky-500/25">
+                    ☁️ Chỉ Drive
+                  </span>
+                );
+              }
+              if (active === 'LAN' || (t?.reachablePeers?.length ?? 0) > 0) {
+                return (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    ⚡ LAN ({t?.reachablePeers?.length ?? 1} máy)
+                  </span>
+                );
+              }
+              if (mode === 'LAN_ONLY') {
+                return (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-amber-500/10 text-amber-300 border border-amber-500/25">
+                    📡 Chỉ LAN
+                  </span>
+                );
+              }
+              return (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-slate-800/80 text-slate-300 border border-slate-700">
+                  ☁️ Drive
+                </span>
+              );
+            })()}
+
             {syncStatus?.cloudReady ? (
               <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
                 <CheckCircle2 className="w-3.5 h-3.5" />
@@ -293,6 +332,17 @@ export const App: React.FC = () => {
                           <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">
                             Tiến độ tổng
                           </span>
+                          {syncProgress?.transport && (
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border shrink-0 ${
+                                syncProgress.transport === 'LAN'
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                  : 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                              }`}
+                            >
+                              {syncProgress.transport === 'LAN' ? '⚡ LAN' : '☁️ Drive'}
+                            </span>
+                          )}
                           <span className="text-sm font-semibold text-white truncate">
                             {overallCurrent}/{overallTotal} file
                           </span>
@@ -543,12 +593,18 @@ export const App: React.FC = () => {
           </button>
         </div>
 
-        {/* Google Auth & Telegram Bot Integrations */}
+        {/* Google Auth, Telegram Bot & Transport Integrations */}
         <IntegrationsPanel
           config={config}
+          transferStatus={syncStatus?.transfer ?? null}
           onConfigUpdated={(nextCfg) => {
             setConfig(nextCfg);
             void refreshAll();
+          }}
+          onTransferUpdated={(nextTransfer, nextStatus) => {
+            setSyncStatus((prev) =>
+              nextStatus ? nextStatus : prev ? { ...prev, transfer: nextTransfer } : prev,
+            );
           }}
         />
 

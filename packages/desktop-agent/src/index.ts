@@ -20,6 +20,7 @@ export * from './services/folder-watcher.js';
 export * from './services/cloud-storage.js';
 export * from './services/google-drive-service.js';
 export * from './services/telegram-service.js';
+export * from './services/lan-transfer-service.js';
 export * from './services/sync-coordinator.js';
 export * from './server.js';
 

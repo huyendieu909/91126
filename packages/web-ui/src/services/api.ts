@@ -17,6 +17,8 @@ import type {
   SyncStatusSnapshot,
   TelegramChatCandidate,
   TelegramPairingSession,
+  TransferModePreference,
+  TransferRuntimeStatus,
   ZoneSafetyAlert,
   ZoneSafetyResolutionAction,
 } from '@foldersync/shared';
@@ -56,9 +58,10 @@ export const api = {
     return requestJson<PublicAppConfig>('/api/config');
   },
 
-  /** Cập nhật tên thiết bị, thông tin xác thực Google hoặc cấu hình Telegram Bot. */
+  /** Cập nhật tên thiết bị, chế độ truyền tải hoặc thông tin xác thực Google / Telegram Bot. */
   updateConfig(payload: {
     deviceName?: string;
+    transferMode?: TransferModePreference;
     googleAuth?: {
       clientId?: string | null;
       clientSecret?: string | null;
@@ -144,6 +147,22 @@ export const api = {
   triggerSync(): Promise<{ summary: SyncRunSummary | null; status: SyncStatusSnapshot }> {
     return requestJson<{ summary: SyncRunSummary | null; status: SyncStatusSnapshot }>(
       '/api/sync/trigger',
+      { method: 'POST' },
+    );
+  },
+
+  /** Chủ động dò lại các thiết bị đang mở trong cùng mạng LAN nội bộ. */
+  probeLanPeers(): Promise<{ transfer: TransferRuntimeStatus; status: SyncStatusSnapshot }> {
+    return requestJson<{ transfer: TransferRuntimeStatus; status: SyncStatusSnapshot }>(
+      '/api/transfer/probe',
+      { method: 'POST' },
+    );
+  },
+
+  /** Tạo mã ghép nối 6 số tạm thời (5 phút) để điện thoại nhận cấu hình an toàn qua mạng LAN. */
+  createMobilePairCode(): Promise<{ code: string; expiresAt: number }> {
+    return requestJson<{ code: string; expiresAt: number }>(
+      '/api/auth/mobile-bridge/pair-code',
       { method: 'POST' },
     );
   },
@@ -392,6 +411,8 @@ export interface RealtimeWsMessage {
     | 'syncError'
     | 'syncProgress'
     | 'safetyAlertChanged'
+    | 'transferStatusChanged'
+    | 'zonesUpdated'
     | 'logAdded'
     | 'telegramPaired';
   payload: unknown;

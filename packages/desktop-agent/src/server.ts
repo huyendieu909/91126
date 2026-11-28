@@ -5,13 +5,20 @@
  */
 import http from 'node:http';
 import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { URL } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
+  DEFAULT_ZONE_ID,
+  LIST_FILE_NAME,
+  SYNC_TMP_DIR_NAME,
   serializeListFile,
+  shouldIgnoreSyncRelativePath,
   type ExistingDataStrategy,
   type SwitchFolderMode,
+  type TransferModePreference,
   type ZoneSafetyResolutionAction,
 } from '@foldersync/shared';
 import { ConfigService } from './services/config-service.js';
@@ -20,6 +27,11 @@ import { FileIndexer } from './services/file-indexer.js';
 import { FolderWatcher } from './services/folder-watcher.js';
 import { GoogleDriveProvider, GoogleOAuthService } from './services/google-drive-service.js';
 import { TelegramService } from './services/telegram-service.js';
+import {
+  LAN_AUTH_HEADER,
+  safeJoinInside,
+  timingSafeTokenEqual,
+} from './services/lan-transfer-service.js';
 import { SyncCoordinator } from './services/sync-coordinator.js';
 
 /** Tập hợp các service được truyền vào khi khởi tạo HTTP/WS server của Agent */
@@ -45,6 +57,28 @@ const MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
+const LOOPBACK_ORIGIN_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+
+/** Kiểm tra request có xuất phát từ chính máy host (loopback) hay không */
+function isLoopbackRequest(req: http.IncomingMessage): boolean {
+  const remote = req.socket?.remoteAddress ?? '';
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+}
+
+/** Áp dụng CORS an toàn: chỉ cho phép các origin localhost/127.0.0.1, chặn trang web ngoài đọc API cục bộ */
+function applyCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): void {
+  const origin = req.headers.origin;
+  if (origin && LOOPBACK_ORIGIN_REGEX.test(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    `Content-Type, Authorization, ${LAN_AUTH_HEADER}, x-foldersync-pair-code`,
+  );
+}
+
 /**
  * Khởi tạo HTTP server xử lý toàn bộ API `/api/*`, static Web UI và luồng WebSocket `/ws`.
  */
@@ -53,12 +87,10 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
   const oauth = ctx.googleOAuthService ?? new GoogleOAuthService(ctx.configService);
   const driveProvider =
     ctx.googleDriveProvider ?? new GoogleDriveProvider(ctx.configService, oauth);
+  let activeMobilePairCode: { code: string; expiresAt: number } | null = null;
 
   const server = http.createServer(async (req, res) => {
-    // Bật CORS để Web UI dev server và Mobile App trên mạng LAN có thể gọi API
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    applyCorsHeaders(req, res);
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -78,10 +110,11 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
-      // PUT /api/config — Cập nhật tên thiết bị hoặc thông tin kết nối Google/Telegram
+      // PUT /api/config — Cập nhật tên thiết bị, chế độ truyền tải hoặc thông tin kết nối Google/Telegram
       if (req.method === 'PUT' && pathname === '/api/config') {
         const body = await readJsonBody<{
           deviceName?: string;
+          transferMode?: TransferModePreference;
           googleAuth?: {
             clientId?: string | null;
             clientSecret?: string | null;
@@ -99,11 +132,23 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
           };
         }>(req);
 
+        const nextTransferMode =
+          body.transferMode === 'AUTO' ||
+          body.transferMode === 'LAN_ONLY' ||
+          body.transferMode === 'CLOUD_ONLY'
+            ? body.transferMode
+            : undefined;
+
         await ctx.configService.saveConfig({
           deviceName: body.deviceName,
+          transferMode: nextTransferMode,
           googleAuth: body.googleAuth,
           telegramBot: body.telegramBot,
         });
+
+        if (nextTransferMode && ctx.syncCoordinator) {
+          await ctx.syncCoordinator.onTransferModeChanged(nextTransferMode);
+        }
 
         const updatedPublic = await ctx.configService.getPublicConfig();
         sendJson(res, 200, updatedPublic);
@@ -284,15 +329,53 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
+      // POST /api/auth/mobile-bridge/pair-code — Sinh mã ghép nối 6 số (chỉ cho phép gọi từ localhost Web UI)
+      if (req.method === 'POST' && pathname === '/api/auth/mobile-bridge/pair-code') {
+        if (!isLoopbackRequest(req)) {
+          sendJson(res, 403, { error: 'Chỉ được tạo mã ghép nối từ trình duyệt trên chính máy PC này.' });
+          return;
+        }
+        const code = String(crypto.randomInt(100000, 999999));
+        const expiresAt = Date.now() + 5 * 60 * 1000;
+        activeMobilePairCode = { code, expiresAt };
+        sendJson(res, 200, { code, expiresAt });
+        return;
+      }
+
       // GET /api/auth/mobile-bridge — Chia sẻ nhanh OAuth refreshToken & cấu hình Telegram/Zone cho Mobile App
+      // Yêu cầu mã PIN 6 số khi gọi từ mạng LAN để tránh máy lạ tự ý lấy token.
       if (req.method === 'GET' && pathname === '/api/auth/mobile-bridge') {
+        if (!isLoopbackRequest(req)) {
+          const headerCode = req.headers['x-foldersync-pair-code'];
+          const providedCode =
+            reqUrl.searchParams.get('code')?.trim() ||
+            (Array.isArray(headerCode) ? headerCode[0] : headerCode)?.trim() ||
+            '';
+          const isValidPairCode =
+            Boolean(activeMobilePairCode) &&
+            Date.now() < activeMobilePairCode!.expiresAt &&
+            timingSafeTokenEqual(activeMobilePairCode!.code, providedCode);
+          if (!isValidPairCode) {
+            sendJson(res, 403, {
+              error:
+                'Cần mã ghép nối 6 số từ Web UI PC (Cài đặt -> Tạo mã ghép nối điện thoại) để liên kết qua mạng LAN.',
+            });
+            return;
+          }
+        }
         try {
           await oauth.getValidAccessToken();
         } catch {
           // Bỏ qua nếu chưa đăng nhập Google
         }
         const cfg = await ctx.configService.loadConfig();
+        const lanAuthSecret = ctx.syncCoordinator
+          ? await ctx.syncCoordinator.ensureLanAuthSecret()
+          : (cfg.lanAuthSecret ?? null);
+        const lanEndpoints = ctx.syncCoordinator ? ctx.syncCoordinator.getLocalLanEndpoints() : [];
         sendJson(res, 200, {
+          lanAuthSecret,
+          lanEndpoints,
           googleAuth: {
             clientId: cfg.googleAuth.clientId || process.env.GOOGLE_CLIENT_ID || null,
             clientSecret: cfg.googleAuth.clientSecret || process.env.GOOGLE_CLIENT_SECRET || null,
@@ -511,6 +594,250 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
         return;
       }
 
+      // POST /api/transfer/probe — Chủ động dò lại thiết bị cùng mạng LAN
+      if (req.method === 'POST' && pathname === '/api/transfer/probe') {
+        if (!ctx.syncCoordinator) {
+          sendJson(res, 400, { error: 'Bộ điều phối đồng bộ chưa được khởi tạo.' });
+          return;
+        }
+        const transfer = await ctx.syncCoordinator.probeLanPeersNow();
+        const status = await ctx.syncCoordinator.getStatus();
+        sendJson(res, 200, { transfer, status });
+        return;
+      }
+
+      // GET /api/lan/ping — Kiểm tra thiết bị cùng mạng LAN và trả danh sách vùng đang tham gia
+      if (req.method === 'GET' && pathname === '/api/lan/ping') {
+        const cfg = await ctx.configService.loadConfig();
+        const token = req.headers[LAN_AUTH_HEADER];
+        const provided = Array.isArray(token) ? token[0] : token;
+        if (!timingSafeTokenEqual(cfg.lanAuthSecret, provided)) {
+          sendJson(res, 401, { error: 'Unauthorized LAN token' });
+          return;
+        }
+        const zoneIds = Array.from(
+          new Set([
+            ...(cfg.zones ?? []).filter((z) => z.joined && z.localFolderPath).map((z) => z.zoneId),
+            ...(cfg.syncFolderPath && (cfg.zones ?? []).length === 0 ? [DEFAULT_ZONE_ID] : []),
+          ]),
+        );
+        sendJson(res, 200, { ok: true, deviceName: cfg.deviceName, zoneIds });
+        return;
+      }
+
+      // GET /api/lan/file?zoneId=...&path=... — Truyền trực tiếp file từ ổ cứng máy này sang máy cùng LAN
+      if (req.method === 'GET' && pathname === '/api/lan/file') {
+        const cfg = await ctx.configService.loadConfig();
+        const token = req.headers[LAN_AUTH_HEADER];
+        const provided = Array.isArray(token) ? token[0] : token;
+        if (!timingSafeTokenEqual(cfg.lanAuthSecret, provided)) {
+          sendJson(res, 401, { error: 'Unauthorized LAN token' });
+          return;
+        }
+        const zoneId = reqUrl.searchParams.get('zoneId')?.trim() || DEFAULT_ZONE_ID;
+        const rawRelPath = reqUrl.searchParams.get('path') || '';
+        const normalizedRelPath = rawRelPath.replace(/\\/g, '/').replace(/^\/+/, '');
+        const zone = (cfg.zones ?? []).find((z) => z.zoneId === zoneId && z.joined && z.localFolderPath);
+        const folderPath =
+          zone?.localFolderPath ||
+          (zoneId === (cfg.activeZoneId || DEFAULT_ZONE_ID) ? cfg.syncFolderPath : null);
+        if (!folderPath || !normalizedRelPath) {
+          sendJson(res, 404, { error: 'Zone or path not found' });
+          return;
+        }
+        if (
+          normalizedRelPath === LIST_FILE_NAME ||
+          shouldIgnoreSyncRelativePath(normalizedRelPath)
+        ) {
+          sendJson(res, 400, { error: 'Đường dẫn hệ thống không được phép truyền qua LAN' });
+          return;
+        }
+        const fullPath = safeJoinInside(folderPath, normalizedRelPath);
+        const st = await fs.stat(fullPath).catch(() => null);
+        if (!st || !st.isFile()) {
+          sendJson(res, 404, { error: 'File not found' });
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(st.size),
+        });
+        const stream = createReadStream(fullPath);
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            sendJson(res, 500, { error: 'Failed to read file' });
+          } else {
+            res.end();
+          }
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      // POST /api/lan/file?zoneId=...&path=... — Nhận file trực tiếp từ máy cùng mạng LAN, ghi nguyên tử + Anti-Loop
+      if (req.method === 'POST' && pathname === '/api/lan/file') {
+        const cfg = await ctx.configService.loadConfig();
+        const token = req.headers[LAN_AUTH_HEADER];
+        const provided = Array.isArray(token) ? token[0] : token;
+        if (!timingSafeTokenEqual(cfg.lanAuthSecret, provided)) {
+          sendJson(res, 401, { error: 'Unauthorized LAN token' });
+          return;
+        }
+        const zoneId = reqUrl.searchParams.get('zoneId')?.trim() || DEFAULT_ZONE_ID;
+        const rawRelPath = reqUrl.searchParams.get('path') || '';
+        const expectedSha256 = reqUrl.searchParams.get('sha256')?.trim() || '';
+        const baseSha256 = reqUrl.searchParams.get('baseSha256')?.trim() || '';
+        const modifiedAt = reqUrl.searchParams.get('modifiedAt')?.trim() || new Date().toISOString();
+        const updatedBy = reqUrl.searchParams.get('updatedBy')?.trim() || 'LAN-Peer';
+        const normalizedRelPath = rawRelPath.replace(/\\/g, '/').replace(/^\/+/, '');
+
+        const zone = (cfg.zones ?? []).find((z) => z.zoneId === zoneId && z.joined && z.localFolderPath);
+        const folderPath =
+          zone?.localFolderPath ||
+          (zoneId === (cfg.activeZoneId || DEFAULT_ZONE_ID) ? cfg.syncFolderPath : null);
+        if (!folderPath || !normalizedRelPath) {
+          sendJson(res, 400, { error: 'Invalid zoneId or path' });
+          return;
+        }
+        if (
+          normalizedRelPath === LIST_FILE_NAME ||
+          shouldIgnoreSyncRelativePath(normalizedRelPath)
+        ) {
+          sendJson(res, 400, { error: 'Đường dẫn hệ thống không được phép truyền qua LAN' });
+          return;
+        }
+        if (ctx.syncCoordinator?.hasSafetyAlert(zoneId)) {
+          sendJson(res, 409, {
+            error: 'Vùng đang tạm dừng bởi Safety Guard',
+            code: 'SAFETY_PAUSED',
+          });
+          return;
+        }
+        if (!(await indexer.directoryExists(folderPath))) {
+          sendJson(res, 409, {
+            error: 'Thư mục vùng không tồn tại trên máy nhận',
+            code: 'FOLDER_MISSING',
+          });
+          return;
+        }
+
+        const finalPath = safeJoinInside(folderPath, normalizedRelPath);
+        const tmpDir = path.join(folderPath, SYNC_TMP_DIR_NAME);
+        await fs.mkdir(tmpDir, { recursive: true });
+        const tmpPath = path.join(tmpDir, `lan_rx_${crypto.randomUUID()}.tmp`);
+
+        const fh = await fs.open(tmpPath, 'w');
+        const hash = crypto.createHash('sha256');
+        let size = 0;
+        let streamCompleted = false;
+        try {
+          for await (const chunk of req) {
+            const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+            await fh.write(buf);
+            hash.update(buf);
+            size += buf.byteLength;
+          }
+          streamCompleted = true;
+        } finally {
+          await fh.close().catch(() => undefined);
+          if (!streamCompleted) {
+            await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+          }
+        }
+
+        const actualSha256 = hash.digest('hex');
+        if (expectedSha256 && expectedSha256 !== '-' && actualSha256 !== expectedSha256) {
+          await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+          sendJson(res, 400, { error: 'SHA-256 mismatch on LAN transfer' });
+          return;
+        }
+
+        // C1: Kiểm tra xung đột trước khi ghi đè file cục bộ trên máy nhận
+        const receiverBaseline = ctx.syncCoordinator
+          ? await ctx.syncCoordinator.getZoneBaselineHash(zoneId, folderPath, normalizedRelPath)
+          : null;
+        const existingStat = await fs.stat(finalPath).catch(() => null);
+        if (existingStat?.isFile()) {
+          const existingSha = await indexer.computeFileSha256(finalPath);
+          if (existingSha === actualSha256) {
+            await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+            if (ctx.syncCoordinator) {
+              await ctx.syncCoordinator.recordLanReceivedFile(
+                zoneId,
+                folderPath,
+                normalizedRelPath,
+                actualSha256,
+                size,
+                modifiedAt,
+                updatedBy,
+              );
+            }
+            sendJson(res, 200, {
+              ok: true,
+              idempotent: true,
+              relativePath: normalizedRelPath,
+              sha256: actualSha256,
+              size,
+            });
+            return;
+          }
+          const safeToOverwrite =
+            (Boolean(baseSha256) && existingSha === baseSha256) ||
+            (Boolean(receiverBaseline) && existingSha === receiverBaseline);
+          if (!safeToOverwrite) {
+            await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+            sendJson(res, 409, {
+              error: 'Conflict: local file was modified independently',
+              code: 'LAN_CONFLICT',
+            });
+            return;
+          }
+        } else if (receiverBaseline && baseSha256 && receiverBaseline === baseSha256) {
+          // Máy nhận từng có phiên bản này và người dùng vừa xóa cục bộ -> từ chối ghi đè để giải quyết xung đột xóa/sửa
+          await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+          sendJson(res, 409, {
+            error: 'Conflict: local file was deleted',
+            code: 'LAN_CONFLICT',
+          });
+          return;
+        }
+
+        const commitFile = async () => {
+          await fs.mkdir(path.dirname(finalPath), { recursive: true });
+          await fs.rename(tmpPath, finalPath);
+          const mtimeDate = new Date(modifiedAt);
+          if (!Number.isNaN(mtimeDate.getTime())) {
+            await fs.utimes(finalPath, mtimeDate, mtimeDate);
+          }
+        };
+
+        if (ctx.folderWatcher) {
+          await ctx.folderWatcher.withWriteLock(normalizedRelPath, commitFile);
+        } else {
+          await commitFile();
+        }
+
+        if (ctx.syncCoordinator) {
+          await ctx.syncCoordinator.recordLanReceivedFile(
+            zoneId,
+            folderPath,
+            normalizedRelPath,
+            actualSha256,
+            size,
+            modifiedAt,
+            updatedBy,
+          );
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          relativePath: normalizedRelPath,
+          sha256: actualSha256,
+          size,
+        });
+        return;
+      }
+
       // POST /api/sync/trigger
       if (req.method === 'POST' && pathname === '/api/sync/trigger') {
         if (!ctx.syncCoordinator) {
@@ -624,8 +951,17 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
     ctx.syncCoordinator.on('syncError', (evt) => broadcast('syncError', evt));
     ctx.syncCoordinator.on('syncProgress', (evt) => broadcast('syncProgress', evt));
     ctx.syncCoordinator.on('safetyAlertChanged', (evt) => broadcast('safetyAlertChanged', evt));
+    ctx.syncCoordinator.on('transferStatusChanged', (evt) => broadcast('transferStatusChanged', evt));
+    ctx.syncCoordinator.on('zonesUpdated', (evt) => broadcast('zonesUpdated', evt));
     ctx.syncCoordinator.on('logAdded', (evt) => broadcast('logAdded', evt));
   }
+
+  server.on('listening', () => {
+    const addr = server.address();
+    if (addr && typeof addr === 'object' && addr.port && ctx.syncCoordinator) {
+      ctx.syncCoordinator.setListeningPort(addr.port);
+    }
+  });
 
   if (ctx.telegramService) {
     ctx.telegramService.on('telegramPaired', (evt) => broadcast('telegramPaired', evt));

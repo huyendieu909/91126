@@ -14,6 +14,7 @@ import {
   type AppConfig,
   type LocalZoneBinding,
   type PublicAppConfig,
+  type TransferModePreference,
 } from '@foldersync/shared';
 
 /**
@@ -85,6 +86,8 @@ export class ConfigService {
       lastSyncedRevision: 0,
       activeZoneId: DEFAULT_ZONE_ID,
       zones: [],
+      transferMode: 'AUTO',
+      lanAuthSecret: null,
       googleAuth: {
         clientId: process.env.GOOGLE_CLIENT_ID || null,
         clientSecret: process.env.GOOGLE_CLIENT_SECRET || null,
@@ -128,9 +131,16 @@ export class ConfigService {
         !parsed.telegramBot?.enabled &&
         !parsed.telegramBot?.pausedByUser;
 
+      const validTransferMode: TransferModePreference =
+        parsed.transferMode === 'LAN_ONLY' || parsed.transferMode === 'CLOUD_ONLY'
+          ? parsed.transferMode
+          : 'AUTO';
+
       this.cachedConfig = {
         ...defaults,
         ...parsed,
+        transferMode: validTransferMode,
+        lanAuthSecret: parsed.lanAuthSecret ?? defaults.lanAuthSecret ?? null,
         googleAuth: {
           ...defaults.googleAuth,
           ...(parsed.googleAuth ?? {}),
@@ -196,6 +206,8 @@ export class ConfigService {
     lastSyncedRevision?: number;
     activeZoneId?: string | null;
     zones?: LocalZoneBinding[];
+    transferMode?: TransferModePreference;
+    lanAuthSecret?: string | null;
     googleAuth?: Partial<AppConfig['googleAuth']>;
     telegramBot?: Partial<AppConfig['telegramBot']>;
   }): Promise<AppConfig> {
@@ -269,6 +281,14 @@ export class ConfigService {
       lastSyncedRevision: nextRevision,
       activeZoneId: nextActiveZoneId,
       zones: nextZones,
+      transferMode:
+        partial.transferMode !== undefined
+          ? partial.transferMode
+          : (current.transferMode ?? 'AUTO'),
+      lanAuthSecret:
+        partial.lanAuthSecret !== undefined
+          ? partial.lanAuthSecret
+          : (current.lanAuthSecret ?? null),
       googleAuth: {
         ...current.googleAuth,
         ...(partial.googleAuth ?? {}),
@@ -302,6 +322,7 @@ export class ConfigService {
       lastSyncedRevision: cfg.lastSyncedRevision,
       activeZoneId: cfg.activeZoneId || DEFAULT_ZONE_ID,
       zones: cfg.zones ?? [],
+      transferMode: cfg.transferMode ?? 'AUTO',
       isFirstRun: !isConfigured,
       googleAuth: {
         isConnected: Boolean(cfg.googleAuth.accessToken || cfg.googleAuth.refreshToken),
