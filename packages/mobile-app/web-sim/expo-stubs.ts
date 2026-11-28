@@ -13,6 +13,11 @@ export const EncodingType = {
   Base64: 'base64',
 } as const;
 
+export const FileSystemUploadType = {
+  BINARY_CONTENT: 0,
+  MULTIPART: 1,
+} as const;
+
 export const documentDirectory = 'file:///sim/';
 export const cacheDirectory = 'file:///sim/cache/';
 
@@ -62,6 +67,21 @@ export function createDownloadResumable(
     fileUri,
     async downloadAsync() {
       return { uri: fileUri, status: 200 };
+    },
+    async cancelAsync() {},
+  };
+}
+
+/** Stub `FileSystem.createUploadTask`. */
+export function createUploadTask(
+  _url: string,
+  _fileUri: string,
+  _options?: unknown,
+  _callback?: (data: { totalBytesSent: number; totalBytesExpectedToSend: number }) => void,
+) {
+  return {
+    async uploadAsync() {
+      return { status: 200, body: '{"ok":true}', headers: {}, mimeType: 'application/json' };
     },
     async cancelAsync() {},
   };
@@ -180,11 +200,16 @@ export async function launchImageLibraryAsync(options?: {
   };
 }
 
-/** Giả lập `DocumentPicker.getDocumentAsync` bằng hộp thoại chọn mọi loại tệp của trình duyệt. */
+/** Giả lập `DocumentPicker.getDocumentAsync` bằng hộp thoại chọn tệp của trình duyệt (hỗ trợ lọc MIME). */
 export async function getDocumentAsync(options?: {
+  type?: string | string[];
   multiple?: boolean;
+  copyToCacheDirectory?: boolean;
 }) {
-  const picked = await pickBrowserFiles('*/*', options?.multiple ?? true);
+  const accept = Array.isArray(options?.type)
+    ? options.type.join(',')
+    : options?.type || '*/*';
+  const picked = await pickBrowserFiles(accept, options?.multiple ?? true);
   if (picked.length === 0) {
     return { canceled: true, assets: null };
   }

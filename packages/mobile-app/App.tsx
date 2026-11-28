@@ -35,6 +35,7 @@ import {
   type ListFileDocument,
   type SwitchFolderMode,
   type SyncProgress,
+  type TransferModePreference,
   type ZoneSafetyAlert,
   type ZoneSafetyResolutionAction,
 } from '@foldersync/shared';
@@ -42,7 +43,7 @@ import {
   buildStandaloneGoogleAuthUrl,
   exchangeStandaloneGoogleCode,
   loadMobileConfig,
-  saveMobileConfig,
+  patchMobileConfig,
   syncAuthFromDesktopBridge,
   type MobileAppState,
 } from './src/storage/mobile-config';
@@ -52,6 +53,7 @@ import {
   joinOrCreateAndroidZone,
   leaveAndroidZone,
   pickAndSwitchAndroidSyncFolder,
+  probeAndroidLanPeers,
   readAndroidLocalListFast,
   removeAndroidZoneDevices,
   renameAndroidZone,
@@ -69,6 +71,7 @@ import {
   readPlatformFileBase64,
   readPlatformFileText,
   renamePlatformFile,
+  resolvePlatformFileUri,
   writePlatformFile,
   type MessengerUploadKind,
 } from './src/storage/platform-fs';
@@ -152,6 +155,9 @@ export default function App() {
   const [state, setState] = useState<MobileAppState | null>(null);
   const [doc, setDoc] = useState<ListFileDocument | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const [syncingZoneId, setSyncingZoneId] = useState<string | null>(null);
+  const [probingLan, setProbingLan] = useState(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [switchModalVisible, setSwitchModalVisible] = useState(false);
@@ -176,7 +182,9 @@ export default function App() {
     'CONFIRM_REPLACE_DELETE' | 'LEAVE_ZONE' | null
   >(null);
   const [standaloneCodeInput, setStandaloneCodeInput] = useState('');
+  const [pairCodeInput, setPairCodeInput] = useState('');
   const [showStandaloneBox, setShowStandaloneBox] = useState(false);
+  const [localAvailablePaths, setLocalAvailablePaths] = useState<Set<string>>(new Set());
   const [authLoading, setAuthLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [browseMode, setBrowseMode] = useState<'ALL' | 'FOLDER'>('ALL');
@@ -209,6 +217,7 @@ export default function App() {
   // Tạm khóa auto-sync khi AppState quay lại `active` lúc người dùng vừa thoát khỏi system picker (SAF/ImagePicker/app ngoài)
   const suppressForegroundSyncRef = useRef(false);
   const syncingRef = useRef(false);
+  const pendingSyncReasonRef = useRef<string | null>(null);
   const stateRef = useRef<MobileAppState | null>(null);
   const appStateRef = useRef(AppState.currentState);
 
@@ -231,6 +240,7 @@ export default function App() {
       const cached = zoneViewCacheRef.current.get(zoneKey);
       if (cached) {
         uriMapRef.current = cached.uriMap;
+        setLocalAvailablePaths(new Set(cached.uriMap.keys()));
         setDoc(cached.doc);
       }
 
@@ -249,13 +259,17 @@ export default function App() {
           if (seq !== reloadSeqRef.current) return;
           zoneViewCacheRef.current.set(zoneKey, scanned);
           uriMapRef.current = scanned.uriMap;
+          setLocalAvailablePaths(new Set(scanned.uriMap.keys()));
           setDoc(scanned.doc);
 
           if (loaded.safetyAlerts?.[zoneKey]?.kind === 'MISSING_LOCAL_FOLDER') {
             const nextAlerts = { ...(loaded.safetyAlerts ?? {}) };
             delete nextAlerts[zoneKey];
-            const cleanedState: MobileAppState = { ...loaded, safetyAlerts: nextAlerts };
-            await saveMobileConfig(cleanedState);
+            const cleanedState = await patchMobileConfig((latest) => {
+              const latestAlerts = { ...(latest.safetyAlerts ?? {}) };
+              delete latestAlerts[zoneKey];
+              return { ...latest, safetyAlerts: latestAlerts };
+            });
             if (seq === reloadSeqRef.current) {
               setState(cleanedState);
             }
@@ -283,14 +297,13 @@ export default function App() {
               sampleMissingPaths: baselineKeys.slice(0, 10),
               sampleAddedPaths: [],
             };
-            const nextState: MobileAppState = {
-              ...loaded,
+            const nextState = await patchMobileConfig((latest) => ({
+              ...latest,
               safetyAlerts: {
-                ...(loaded.safetyAlerts ?? {}),
+                ...(latest.safetyAlerts ?? {}),
                 [zoneKey]: alert,
               },
-            };
-            await saveMobileConfig(nextState);
+            }));
             if (seq === reloadSeqRef.current) {
               zoneViewCacheRef.current.delete(zoneKey);
               setState(nextState);
@@ -338,6 +351,7 @@ export default function App() {
       const cached = zoneViewCacheRef.current.get(zoneId);
       if (cached) {
         uriMapRef.current = cached.uriMap;
+        setLocalAvailablePaths(new Set(cached.uriMap.keys()));
         setDoc(cached.doc);
       }
 
@@ -359,15 +373,19 @@ export default function App() {
     void reloadLocalState();
   }, [reloadLocalState]);
 
-  /** Kích hoạt một chu kỳ đồng bộ 2 chiều và cập nhật Dual-Bar Progress + cache vùng sau khi hoàn tất. */
+  /** Kích hoạt một chu kỳ đồng bộ 2 chiều chạy nền không khóa thao tác UI và tự chạy bù nếu phát sinh thay đổi giữa chừng. */
   const handleSyncNow = useCallback(async (reason = 'MANUAL') => {
     if (syncingRef.current) {
+      // Xếp hàng lý do mới nhất (VD vừa sửa/tải file trong lúc sync) để tự chạy tiếp ngay sau khi xong
+      pendingSyncReasonRef.current = reason;
       return;
     }
+    const targetZoneId = stateRef.current?.activeZoneId || DEFAULT_ZONE_ID;
     syncingRef.current = true;
     setSyncing(true);
+    setSyncingZoneId(targetZoneId);
     setSyncProgress(null);
-    setStatusMessage('⏳ Đang kiểm tra list-file.md và đồng bộ...');
+    setStatusMessage('⏳ Đang đồng bộ nền...');
     try {
       const res = await runAndroidSyncNow(reason, (progress) => {
         setSyncProgress(progress);
@@ -375,29 +393,75 @@ export default function App() {
           setStatusMessage(`⏳ ${progress.message}`);
         }
       });
-      uriMapRef.current = res.uriMap;
-      setDoc(res.document);
       const fresh = await loadMobileConfig();
+      const currentViewingZoneId = stateRef.current?.activeZoneId || DEFAULT_ZONE_ID;
+      const isSameViewingZone = currentViewingZoneId === res.zoneId;
+
       if (res.pausedAlert) {
-        zoneViewCacheRef.current.delete(fresh.activeZoneId || 'default-zone');
-        setState(fresh);
-        setStatusMessage(`⚠️ ${res.pausedAlert.message}`);
+        zoneViewCacheRef.current.delete(res.zoneId);
+        if (isSameViewingZone) {
+          setState(fresh);
+          setStatusMessage(`⚠️ ${res.pausedAlert.message}`);
+        } else {
+          setState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  zones: fresh.zones,
+                  safetyAlerts: fresh.safetyAlerts,
+                  lastTransferStatus: fresh.lastTransferStatus,
+                }
+              : fresh,
+          );
+        }
       } else {
-        zoneViewCacheRef.current.set(fresh.activeZoneId || 'default-zone', {
+        zoneViewCacheRef.current.set(res.zoneId, {
           doc: res.document,
           uriMap: res.uriMap,
         });
-        setState(fresh);
+        if (isSameViewingZone) {
+          uriMapRef.current = res.uriMap;
+          setLocalAvailablePaths(new Set(res.uriMap.keys()));
+          setDoc(res.document);
+          setState(fresh);
+        } else {
+          // Người dùng đã chuyển sang vùng khác trong lúc đồng bộ nền -> giữ nguyên màn hình vùng mới
+          setState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  zones: fresh.zones,
+                  safetyAlerts: fresh.safetyAlerts,
+                  lanAuthSecret: fresh.lanAuthSecret,
+                  lastTransferStatus: fresh.lastTransferStatus,
+                }
+              : fresh,
+          );
+        }
+        const transportTag =
+          res.summary.transportUsed === 'LAN'
+            ? ' ⚡ LAN'
+            : res.summary.transportUsed === 'MIXED'
+              ? ' ⚡+☁️'
+              : '';
         setStatusMessage(
-          `✅ Đồng bộ xong Rev #${res.summary.revision} (Tải về: ${res.summary.downloadedCount}, Đẩy lên: ${res.summary.uploadedCount}, Xung đột: ${res.summary.conflictsCount})`,
+          `✅ Đồng bộ xong${transportTag} Rev #${res.summary.revision} (Tải về: ${res.summary.downloadedCount}, Đẩy lên: ${res.summary.uploadedCount}, Xung đột: ${res.summary.conflictsCount})`,
         );
       }
     } catch (err) {
       setStatusMessage(`❌ ${err instanceof Error ? err.message : 'Lỗi đồng bộ'}`);
     } finally {
       syncingRef.current = false;
+      setSyncingZoneId(null);
       setSyncProgress(null);
       setSyncing(false);
+      if (pendingSyncReasonRef.current) {
+        const queuedReason = pendingSyncReasonRef.current;
+        pendingSyncReasonRef.current = null;
+        setTimeout(() => {
+          void handleSyncNow(queuedReason);
+        }, 80);
+      }
     }
   }, []);
 
@@ -526,8 +590,13 @@ export default function App() {
     if (!state) return;
     setAuthLoading(true);
     try {
-      const updated = await syncAuthFromDesktopBridge(state.desktopBridgeUrl, state);
+      const updated = await syncAuthFromDesktopBridge(
+        state.desktopBridgeUrl,
+        state,
+        pairCodeInput,
+      );
       setState(updated);
+      setPairCodeInput('');
       setStatusMessage(
         `✅ Đã nhận khóa Google (${updated.googleAuth.email || 'Đã kết nối'}) & Telegram! Từ giờ có thể dùng 4G/5G độc lập.`,
       );
@@ -603,13 +672,28 @@ export default function App() {
 
   const handleOpenFile = async (entry: FileIndexEntry) => {
     if (!state?.syncDirectoryUri) return;
-    const fileUri = uriMapRef.current.get(entry.relativePath) ?? '';
+    const resolvedUri = await resolvePlatformFileUri(
+      state.syncDirectoryUri,
+      uriMapRef.current,
+      entry.relativePath,
+    );
+    if (!resolvedUri) {
+      setStatusMessage(
+        `⏳ File "${entry.relativePath}" chưa tải về điện thoại (đang chờ máy khác đồng bộ). Hãy đợi đồng bộ xong hoặc bấm Đồng bộ ngay!`,
+      );
+      return;
+    }
+    setLocalAvailablePaths(new Set(uriMapRef.current.keys()));
 
     if (isImageFilePath(entry.relativePath)) {
       setPreviewLoading(true);
       setPreviewFile({ entry, kind: 'IMAGE' });
       try {
-        const b64 = await readPlatformFileBase64(state.syncDirectoryUri, fileUri, entry.relativePath);
+        const b64 = await readPlatformFileBase64(
+          state.syncDirectoryUri,
+          resolvedUri,
+          entry.relativePath,
+        );
         const mime = getMimeTypeFromFileName(entry.relativePath);
         setPreviewFile({
           entry,
@@ -632,7 +716,11 @@ export default function App() {
       setPreviewFile({ entry, kind: 'TEXT', textContent: '' });
       setPreviewTextDraft('');
       try {
-        const txt = await readPlatformFileText(state.syncDirectoryUri, fileUri, entry.relativePath);
+        const txt = await readPlatformFileText(
+          state.syncDirectoryUri,
+          resolvedUri,
+          entry.relativePath,
+        );
         setPreviewFile({ entry, kind: 'TEXT', textContent: txt });
         setPreviewTextDraft(txt);
       } catch (err) {
@@ -651,10 +739,20 @@ export default function App() {
 
   const handleOpenExternal = async (entry: FileIndexEntry) => {
     if (!state?.syncDirectoryUri) return;
-    const fileUri = uriMapRef.current.get(entry.relativePath);
+    const resolvedUri = await resolvePlatformFileUri(
+      state.syncDirectoryUri,
+      uriMapRef.current,
+      entry.relativePath,
+    );
+    if (!resolvedUri) {
+      setStatusMessage(
+        `⏳ File "${entry.relativePath}" chưa tải về điện thoại (đang chờ máy khác đồng bộ). Hãy đợi đồng bộ xong hoặc bấm Đồng bộ ngay!`,
+      );
+      return;
+    }
     suppressForegroundSyncRef.current = true;
     try {
-      await openPlatformFileExternal(state.syncDirectoryUri, fileUri, entry.relativePath);
+      await openPlatformFileExternal(state.syncDirectoryUri, resolvedUri, entry.relativePath);
     } catch (err) {
       setStatusMessage(
         `❌ Không mở được bằng app ngoài: ${err instanceof Error ? err.message : String(err)}`,
@@ -831,6 +929,17 @@ export default function App() {
     }
   };
 
+  const refreshZonesFromCloudSilently = useCallback(async () => {
+    const cur = stateRef.current;
+    if (!cur?.googleAuth.accessToken && !cur?.googleAuth.refreshToken) return;
+    try {
+      const updated = await discoverAndroidZones();
+      setState((prev) => (prev ? { ...prev, zones: updated.zones } : updated));
+    } catch {
+      // Bỏ qua lỗi mạng tạm thời khi tự động làm mới danh sách thành viên
+    }
+  }, []);
+
   if (!state) {
     return (
       <SafeAreaView style={styles.centered}>
@@ -856,7 +965,9 @@ export default function App() {
             style={styles.input}
             value={state.deviceName}
             onChangeText={(txt) => setState({ ...state, deviceName: txt })}
-            onBlur={() => void saveMobileConfig(state)}
+            onBlur={() =>
+              void patchMobileConfig((latest) => ({ ...latest, deviceName: state.deviceName }))
+            }
             placeholder="Android-Phone"
             placeholderTextColor="#64748b"
           />
@@ -915,6 +1026,12 @@ export default function App() {
     setEditingZoneName(false);
     setConfirmZoneAction(null);
   };
+
+  const openZonesModal = () => {
+    setZonesModalVisible(true);
+    void refreshZonesFromCloudSilently();
+  };
+
   const openManageZoneScreen = (zone: { zoneId: string; zoneName: string }) => {
     setManagingMembersZoneId(zone.zoneId);
     setMemberSearchQuery('');
@@ -923,6 +1040,7 @@ export default function App() {
     setEditingZoneName(false);
     setRenameZoneDraft(zone.zoneName);
     setConfirmZoneAction(null);
+    void refreshZonesFromCloudSilently();
   };
   const managingZoneObj = managingMembersZoneId
     ? (state.zones ?? []).find((z) => z.zoneId === managingMembersZoneId) ?? null
@@ -1112,6 +1230,29 @@ export default function App() {
                 {isGoogleConnected ? '● Cloud OK' : '● Chưa kết nối'}
               </Text>
             </View>
+            <TouchableOpacity
+              style={[
+                styles.transportChip,
+                state.lastTransferStatus?.activeTransport === 'LAN' && styles.transportChipLan,
+              ]}
+              onPress={() => setSettingsModalVisible(true)}
+            >
+              <Text
+                style={[
+                  styles.transportChipText,
+                  state.lastTransferStatus?.activeTransport === 'LAN' &&
+                    styles.transportChipTextLan,
+                ]}
+              >
+                {(state.transferMode ?? 'AUTO') === 'CLOUD_ONLY'
+                  ? '☁️ Drive'
+                  : state.lastTransferStatus?.activeTransport === 'LAN'
+                    ? '⚡ LAN'
+                    : (state.transferMode ?? 'AUTO') === 'LAN_ONLY'
+                      ? '📡 Chỉ LAN'
+                      : '☁️ Drive'}
+              </Text>
+            </TouchableOpacity>
           </View>
           <Text style={styles.headerSub} numberOfLines={1}>
             📱 {state.deviceName} · Rev #{doc?.revision ?? state.lastSyncedRevision}
@@ -1151,7 +1292,7 @@ export default function App() {
           })}
           <TouchableOpacity
             style={styles.zonePillAdd}
-            onPress={() => setZonesModalVisible(true)}
+            onPress={openZonesModal}
           >
             <Text style={styles.zonePillAddText}>🌐 + Vùng</Text>
           </TouchableOpacity>
@@ -1174,7 +1315,7 @@ export default function App() {
           onPress={() => void handleSyncNow('MANUAL')}
         >
           <Text style={styles.primaryBtnText}>
-            {syncing ? '⏳ Đang đồng bộ...' : '🔄 Đồng bộ ngay'}
+            {syncing ? '🔄 Đang đồng bộ nền...' : '🔄 Đồng bộ ngay'}
           </Text>
         </TouchableOpacity>
 
@@ -1194,9 +1335,30 @@ export default function App() {
                 : overallPercent);
             // Hiển thị Dual-Bar Progress khi có từ 2 tác vụ trở lên (Thanh Tổng + Thanh File đang truyền tải)
             const showDualBars = overallTotal > 1;
+            const syncingZoneLabel = syncingZoneId
+              ? (state.zones ?? []).find((z) => z.zoneId === syncingZoneId)?.zoneName ||
+                syncingZoneId
+              : null;
 
             return (
               <View style={styles.progressWrap}>
+                <View style={styles.progressBgHintRow}>
+                  <Text style={styles.progressBgHintText} numberOfLines={1}>
+                    {syncingZoneLabel && syncingZoneId !== (state.activeZoneId || DEFAULT_ZONE_ID)
+                      ? `Đang đồng bộ nền vùng "${syncingZoneLabel}" · Vẫn thao tác bình thường`
+                      : 'Đang đồng bộ nền · Bạn vẫn có thể thao tác bình thường'}
+                  </Text>
+                  {syncProgress?.transport ? (
+                    <Text
+                      style={[
+                        styles.progressTransportTag,
+                        syncProgress.transport === 'LAN' && styles.progressTransportTagLan,
+                      ]}
+                    >
+                      {syncProgress.transport === 'LAN' ? '⚡ LAN' : '☁️ Drive'}
+                    </Text>
+                  ) : null}
+                </View>
                 {showDualBars ? (
                   <>
                     {/* Thanh 1: Tiến độ tổng */}
@@ -1302,7 +1464,7 @@ export default function App() {
         <View style={styles.rowGap}>
           <TouchableOpacity
             style={[styles.secondaryBtn, { flex: 1 }]}
-            onPress={() => setZonesModalVisible(true)}
+            onPress={openZonesModal}
           >
             <Text style={styles.secondaryBtnText}>🌐 Quản lý vùng</Text>
           </TouchableOpacity>
@@ -1488,7 +1650,7 @@ export default function App() {
             </TouchableOpacity>
             <TouchableOpacity
               style={[styles.miniChipBtn, styles.miniChipPrimary]}
-              disabled={uploadingLocal || syncing}
+              disabled={uploadingLocal}
               onPress={() => setUploadPickerVisible(true)}
             >
               <Text style={styles.miniChipPrimaryText}>
@@ -1549,8 +1711,12 @@ export default function App() {
           keyExtractor={(item) =>
             item.type === 'DIR' ? `dir:${item.fullPath}` : `file:${item.entry.relativePath}`
           }
-          refreshing={syncing}
-          onRefresh={() => void handleSyncNow('PULL_TO_REFRESH')}
+          refreshing={pullRefreshing}
+          onRefresh={() => {
+            setPullRefreshing(true);
+            void handleSyncNow('PULL_TO_REFRESH');
+            setTimeout(() => setPullRefreshing(false), 300);
+          }}
           ListEmptyComponent={
             <Text style={styles.emptyText}>
               {searchQuery.trim()
@@ -1604,6 +1770,7 @@ export default function App() {
                   </Text>
                   <Text style={styles.fileMeta} numberOfLines={1}>
                     {formatBytes(entry.size)} · Bởi {entry.updatedBy}
+                    {!localAvailablePaths.has(entry.relativePath) ? ' · ☁️ Chờ tải' : ''}
                   </Text>
                 </View>
                 <TouchableOpacity
@@ -2387,6 +2554,14 @@ export default function App() {
               placeholder="http://10.10.10.66:8384"
               placeholderTextColor="#64748b"
             />
+            <TextInput
+              style={[styles.input, { marginTop: 8 }]}
+              value={pairCodeInput}
+              onChangeText={setPairCodeInput}
+              placeholder="Mã ghép nối 6 số trên Web UI PC (nếu qua Wi-Fi)"
+              placeholderTextColor="#64748b"
+              keyboardType="numeric"
+            />
             <TouchableOpacity
               style={[styles.googleBtn, { marginTop: 8 }]}
               disabled={authLoading}
@@ -2433,6 +2608,97 @@ export default function App() {
                 </TouchableOpacity>
               </View>
             )}
+
+            <Text style={styles.label}>⚡ Kênh Truyền Tải (Mạng LAN / Google Drive)</Text>
+            <View style={styles.transferBox}>
+              <View style={styles.transferStatusRow}>
+                <Text style={styles.transferStatusTitle} numberOfLines={1}>
+                  {state.lastTransferStatus?.activeTransport === 'LAN'
+                    ? '⚡ Đang dùng mạng LAN nội bộ'
+                    : state.lastTransferStatus?.activeTransport === 'MIXED'
+                      ? '⚡+☁️ Kết hợp LAN & Drive'
+                      : (state.transferMode ?? 'AUTO') === 'LAN_ONLY'
+                        ? '📡 Chỉ mạng LAN (chờ thiết bị)'
+                        : '☁️ Đang dùng Google Drive'}
+                </Text>
+                <TouchableOpacity
+                  style={styles.miniChipBtn}
+                  disabled={probingLan}
+                  onPress={async () => {
+                    setProbingLan(true);
+                    try {
+                      const res = await probeAndroidLanPeers();
+                      setState(res.updatedState);
+                    } finally {
+                      setProbingLan(false);
+                    }
+                  }}
+                >
+                  <Text style={styles.miniChipText}>
+                    {probingLan ? '⏳ Đang dò...' : '🔍 Dò LAN'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={[styles.rowGap, { marginTop: 8 }]}>
+                {(
+                  [
+                    { value: 'AUTO', label: '⚡ Tự động' },
+                    { value: 'LAN_ONLY', label: '📡 Chỉ LAN' },
+                    { value: 'CLOUD_ONLY', label: '☁️ Chỉ Drive' },
+                  ] as Array<{ value: TransferModePreference; label: string }>
+                ).map((opt) => {
+                  const selected = (state.transferMode ?? 'AUTO') === opt.value;
+                  return (
+                    <TouchableOpacity
+                      key={opt.value}
+                      style={[
+                        styles.transferModeChip,
+                        selected && styles.transferModeChipActive,
+                      ]}
+                      onPress={async () => {
+                        const updated = await patchMobileConfig((latest) => ({
+                          ...latest,
+                          transferMode: opt.value,
+                        }));
+                        setState(updated);
+                        setProbingLan(true);
+                        try {
+                          const res = await probeAndroidLanPeers();
+                          setState(res.updatedState);
+                        } finally {
+                          setProbingLan(false);
+                        }
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.transferModeChipText,
+                          selected && styles.transferModeChipTextActive,
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {(state.lastTransferStatus?.reachablePeers?.length ?? 0) > 0 ? (
+                <View style={{ marginTop: 8, gap: 4 }}>
+                  {state.lastTransferStatus!.reachablePeers.map((peer) => (
+                    <Text key={peer.deviceName} style={styles.transferPeerText} numberOfLines={1}>
+                      🟢 {peer.deviceName} · {peer.endpoint} ({peer.latencyMs} ms)
+                    </Text>
+                  ))}
+                </View>
+              ) : (
+                <Text style={[styles.fileMeta, { marginTop: 6 }]}>
+                  {state.lastTransferStatus?.lastMessage ||
+                    'Bấm "Dò LAN" khi cùng Wi-Fi để kiểm tra thiết bị gần đây.'}
+                </Text>
+              )}
+            </View>
 
             <View style={styles.switchRow}>
               <Text style={styles.label}>Bật thông báo Telegram Bot</Text>
@@ -2488,7 +2754,13 @@ export default function App() {
               <TouchableOpacity
                 style={[styles.primaryBtn, { flex: 1, marginTop: 16 }]}
                 onPress={async () => {
-                  await saveMobileConfig(state);
+                  const saved = await patchMobileConfig((latest) => ({
+                    ...latest,
+                    desktopBridgeUrl: state.desktopBridgeUrl,
+                    transferMode: state.transferMode,
+                    telegramBot: state.telegramBot,
+                  }));
+                  setState(saved);
                   setSettingsModalVisible(false);
                 }}
               >
@@ -3683,5 +3955,99 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 16,
     marginBottom: 6,
+  },
+  transportChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: 'rgba(148,163,184,0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(148,163,184,0.35)',
+  },
+  transportChipLan: {
+    backgroundColor: 'rgba(16,185,129,0.16)',
+    borderColor: 'rgba(16,185,129,0.45)',
+  },
+  transportChipText: {
+    color: '#cbd5e1',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  transportChipTextLan: {
+    color: '#6ee7b7',
+  },
+  progressBgHintRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 6,
+  },
+  progressBgHintText: {
+    flex: 1,
+    color: '#94a3b8',
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  progressTransportTag: {
+    color: '#7dd3fc',
+    fontSize: 10,
+    fontWeight: '700',
+    backgroundColor: 'rgba(56,189,248,0.14)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  progressTransportTagLan: {
+    color: '#6ee7b7',
+    backgroundColor: 'rgba(16,185,129,0.18)',
+  },
+  transferBox: {
+    marginTop: 6,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: '#020617',
+    borderWidth: 1,
+    borderColor: '#1e293b',
+  },
+  transferStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  transferStatusTitle: {
+    flex: 1,
+    color: '#f8fafc',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  transferModeChip: {
+    flex: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 6,
+    borderRadius: 10,
+    backgroundColor: '#0f172a',
+    borderWidth: 1,
+    borderColor: '#334155',
+    alignItems: 'center',
+  },
+  transferModeChipActive: {
+    backgroundColor: 'rgba(79,70,229,0.28)',
+    borderColor: '#6366f1',
+  },
+  transferModeChipText: {
+    color: '#cbd5e1',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  transferModeChipTextActive: {
+    color: '#ffffff',
+    fontWeight: '700',
+  },
+  transferPeerText: {
+    color: '#6ee7b7',
+    fontSize: 11,
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
   },
 });
