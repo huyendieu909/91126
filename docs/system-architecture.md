@@ -295,3 +295,43 @@ flowchart TD
 | **`@foldersync/web-ui`** | [`packages/web-ui/src/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/App.tsx) | Giao diện quản trị trên trình duyệt cho Linux & Windows (hỗ trợ Dual-Bar Progress & Multi-Zone). |
 | **`@foldersync/mobile-app`** | [`packages/mobile-app/src/services/android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts) | Lõi đồng bộ trên Android sử dụng SAF (quét đệ quy thư mục con), `SHA-256`, tiến độ byte XHR/`createDownloadResumable` và cơ chế Trạm trung chuyển tự hủy. |
 | **`@foldersync/mobile-app`** | [`packages/mobile-app/src/storage/mobile-config.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/mobile-config.ts) | Lưu trữ cấu hình Android (qua `platform-fs.ts`), liên kết 1-chạm với PC và tự động làm mới `accessToken` trên 4G/5G. |
+
+---
+
+## 5. Truyền Tải Trực Tiếp Qua Mạng LAN (`LAN Direct Transfer`) & Đồng Bộ Nền Mobile
+
+### 5.1. Phát hiện cùng mạng & Truyền file LAN HTTP (`Task 6.13`)
+- **Zero-Config Discovery (tương thích Expo Go, không cần mDNS/UDP)**:
+  - `zones-registry.json` bổ sung `lanAuthSecret` (khóa ngẫu nhiên 32-byte dùng chung trong cùng tài khoản Google) và `lanPeers` (`deviceName`, `endpoints`, `zoneIds`, `updatedAt`).
+  - Desktop Agent thu thập IPv4 LAN qua `os.networkInterfaces()` (`lan-transfer-service.ts`), công bố lên `zones-registry.json` và chia sẻ `lanAuthSecret` qua `/api/auth/mobile-bridge`.
+  - Trước pha truyền file, thiết bị probe song song `GET /api/lan/ping` (kèm header `x-foldersync-lan-token`, timeout `700ms`).
+- **3 chế độ kênh truyền tải (`TransferModePreference`)**:
+  - `AUTO` (Mặc định): Ưu tiên tải/đẩy qua `GET/POST /api/lan/file`; nếu toàn bộ thành viên trong vùng đã nhận qua LAN thì bỏ qua bước đẩy file lên Google Drive (`driveFileId = '-'`). Nếu máy nhận đang offline hoặc khác mạng, tự động rơi về Google Drive.
+  - `LAN_ONLY`: Chỉ truyền nội bộ qua mạng LAN, tuyệt đối không đẩy dữ liệu lên Google Drive.
+  - `CLOUD_ONLY`: Bỏ qua LAN Direct, luôn trung chuyển qua Google Drive.
+
+```mermaid
+flowchart TD
+    Start["Bắt đầu truyền file (AUTO / LAN_ONLY / CLOUD_ONLY)"] --> Mode{Chế độ?}
+    Mode -- CLOUD_ONLY --> Cloud["☁️ Truyền qua Google Drive Relay"]
+    Mode -- AUTO / LAN_ONLY --> Probe["🔍 Probe song song /api/lan/ping (700ms)"]
+    Probe --> Found{Thấy máy cùng LAN?}
+    Found -- Có --> LanTx["⚡ Stream trực tiếp GET/POST /api/lan/file"]
+    LanTx --> AllGot{Tất cả máy trong vùng đã nhận?}
+    AllGot -- Có --> DoneLan["✅ Hoàn tất qua LAN (0 byte lên Drive)"]
+    AllGot -- Chưa / Lỗi --> Fallback{Chế độ là AUTO?}
+    Found -- Không --> Fallback
+    Fallback -- Có (AUTO) --> Cloud
+    Fallback -- Không (LAN_ONLY) --> SkipWait["⏸️ Chờ thiết bị cùng mạng LAN"]
+```
+
+- **Kiểm soát xung đột, an toàn & bảo mật LAN (`Task 6.15`)**:
+  - `POST /api/lan/file` yêu cầu header `x-base-sha256` (nếu có baseline trước đó) và trả về `409 Conflict` khi bản cục bộ tại máy nhận cũng đã bị sửa khác baseline, buộc máy gửi fallback qua Google Drive để sinh bản `.conflict-*` an toàn.
+  - Chặn nhận/gửi `list-file.md`, đường dẫn bị ignore (`.sync_tmp/...`) qua LAN (`400`), và từ chối ghi (`409`) khi vùng nhận đang tạm dừng vì `MISSING_LOCAL_FOLDER` / `MASS_DELETE_GUARD`.
+  - Giới hạn CORS chỉ cho phép origin loopback (`localhost`/`127.0.0.1`/`[::1]`), và bảo vệ endpoint `/api/auth/mobile-bridge` từ LAN bằng mã PIN 6 số dùng 1 lần (hết hạn sau 5 phút).
+
+### 5.2. Đồng bộ nền không khóa thao tác trên Mobile (`Task 6.14` & `Task 6.15`)
+- Tách `pullRefreshing` khỏi `syncing` trên `FlatList` để loại bỏ vòng tròn xoay che màn hình trong suốt quá trình đồng bộ.
+- `scanAndroidLocalFolder` dùng **Metadata Fast-Path** (`scanPlatformDirectoryFast(..., { includeStat: true })` kết hợp `localFileStatCache` lưu vào `mobile-config.json`) để bỏ qua đọc/băm lại các file không đổi `size` & `modifiedAt`, giữ nguyên entry `prev` khi gặp lỗi đọc SAF thay vì phát tombstone xóa nhầm, kết hợp `getBase64ByteLength()` O(1) và `yieldToUi()` giữa các file.
+- Dùng `DocumentPicker` + `resolveUniqueUploadPath` để giữ nguyên tên file gốc khi tải lên từ Mobile (chỉ thêm `_YYYYMMDD-HHmmss` nếu trùng tên), tự động làm mới danh sách thành viên vùng (`memberDevices`), và chặn mở file chưa tải về máy cục bộ bằng thông báo `☁️ Chờ tải`.
+- Mở khóa toàn bộ nút thao tác (`📤 Tải lên`, `+ Tạo file`, tìm kiếm, mở/sửa file, chuyển vùng, cài đặt) trong lúc đồng bộ nền; sử dụng `pendingSyncReasonRef` xếp hàng chạy bù và khóa `syncingZoneId` để chuyển vùng giữa chừng không bị ghi đè danh sách hiển thị.

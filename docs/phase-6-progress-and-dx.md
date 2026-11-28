@@ -1,6 +1,6 @@
 # Chi Tiết Phase 6: Tiến Độ Đồng Bộ 2 Thanh (Dual-Bar Progress), Lệnh Ngắn Mobile Expo & Đồng Bộ Tài Liệu
 
-> **Trạng thái**: ✅ Đã hoàn thành toàn bộ Phase 6 (`Task 6.1` -> `Task 6.11`)
+> **Trạng thái**: ✅ Đã hoàn thành toàn bộ Phase 6 (`Task 6.1` -> `Task 6.15`)
 > **Mục tiêu giai đoạn**:
 > 1. Bổ sung thanh **Tiến độ tổng** song song với thanh **Chi tiết byte cho file đang xử lý** trên cả Desktop (`@foldersync/desktop-agent` + `@foldersync/web-ui`) và Mobile (`@foldersync/mobile-app` Android thật & Web Simulator).
 > 2. Rút gọn lệnh khởi chạy Expo Mobile thật từ thư mục gốc monorepo (`pnpm mobile`) thay cho câu lệnh `npx --yes expo@...` dài dòng trước đây.
@@ -116,3 +116,44 @@
   - Lắng nghe `unlinkDir` và kiểm tra tồn tại thư mục trước khi quét; hỗ trợ `reattachZoneWatcher` gắn lại `chokidar` khi thư mục bị xóa rồi tạo lại/chọn lại (hoặc tự phục hồi trong `pollRemoteChangesOnce` khi ổ đĩa gắn lại).
 - **UI & API ([`server.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/server.ts), [`web-ui/src/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/App.tsx), [`SyncZonesPanel.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/components/SyncZonesPanel.tsx), [`mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx))**:
   - Thêm `POST /api/zones/resolve-safety`, sự kiện WebSocket `safetyAlertChanged`, Banner/Card cảnh báo an toàn trên Web UI & Mobile App, đồng thời rút gọn nút card vùng thành **`Quản lý`** (`numberOfLines={1}`) cho gọn đẹp trên màn hình nhỏ.
+
+---
+
+## 10. Phát Hiện Cùng Mạng & Truyền File Trực Tiếp Qua LAN HTTP (`Task 6.13`)
+
+- **Kiểu dữ liệu & Codec (`@foldersync/shared`)**:
+  - Thêm `TransferModePreference` (`'AUTO' | 'LAN_ONLY' | 'CLOUD_ONLY'`), `ActiveTransferTransport` (`'LAN' | 'CLOUD' | 'MIXED' | 'IDLE'`), `LanPeerInfo`, `ReachableLanPeer`, `TransferRuntimeStatus` trong [`types.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/types.ts).
+  - Mở rộng `ZonesRegistryDocument` (`lanAuthSecret`, `lanPeers`), `AppConfig` / `PublicAppConfig` (`transferMode`, ẩn `lanAuthSecret`), `SyncProgress.transport`, `SyncStatusSnapshot.transfer`, `SyncRunSummary` (`lanFilesCount`, `cloudFilesCount`, `transportUsed`).
+- **Desktop Agent ([`lan-transfer-service.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/lan-transfer-service.ts), [`sync-coordinator.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/sync-coordinator.ts), [`server.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/server.ts))**:
+  - Cung cấp 3 endpoint LAN xác thực bằng `x-foldersync-lan-token` (`timingSafeTokenEqual`): `GET /api/lan/ping`, `GET /api/lan/file`, `POST /api/lan/file` (stream nguyên tử + kiểm tra SHA-256 + Anti-Loop `withWriteLock`), cùng `POST /api/transfer/probe` và sự kiện WebSocket `transferStatusChanged`.
+  - Khi cùng mạng LAN, ưu tiên tải/đẩy trực tiếp qua HTTP nội bộ; nếu tất cả thành viên khác trong vùng đã nhận file qua LAN thì **không đẩy file lên Google Drive** (`driveFileId = '-'`).
+- **Mobile & Web UI ([`SettingsModals.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/components/SettingsModals.tsx), [`web-ui/src/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/App.tsx), [`android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts), [`mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx))**:
+  - Hiển thị badge kênh đang dùng (`⚡ LAN` / `☁️ Drive`) trên thanh tiêu đề và thanh tiến độ.
+  - Bổ sung mục **Kênh Truyền Tải (Mạng LAN / Google Drive)** trong Cài đặt trên cả Web UI lẫn Mobile App với 3 lựa chọn thủ công (`Tự động`, `Chỉ LAN`, `Chỉ Drive`), danh sách thiết bị LAN kèm độ trễ `ms` và nút **Dò lại mạng LAN**.
+
+---
+
+## 11. Đồng Bộ Nền Không Khóa Thao Tác Trên Mobile (`Task 6.14`)
+
+- **Loại bỏ vòng tròn xoay & khóa nút ([`mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx))**:
+  - Tách `pullRefreshing` riêng khỏi `syncing` trên `FlatList` để chỉ nháy khi người dùng tự kéo làm mới, không phủ spinner trong suốt chu kỳ đồng bộ.
+  - Gỡ `syncing` khỏi `disabled` của nút `📤 Tải lên`, thêm `pendingSyncReasonRef` xếp hàng chạy bù và kiểm tra `syncingZoneId` để người dùng có thể cuộn, tìm kiếm, mở/sửa/tải file hoặc chuyển vùng thoải mái ngay cả khi đang đồng bộ nền.
+- **Chống lag JS thread ([`platform-fs.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/platform-fs.ts), [`android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts))**:
+  - Nâng cấp `scanAndroidLocalFolder` dùng **Metadata Fast-Path** (`scanPlatformDirectoryFast(..., { includeStat: true })`) bỏ qua đọc Base64 & tính SHA-256 cho file không đổi `size`/`modifiedAt`, dùng `getBase64ByteLength()` O(1) và nhả event loop bằng `yieldToUi()`.
+
+---
+
+## 12. Vá Lỗi Code Review & Trải Nghiệm Thực Tế Mobile (`Task 6.15`)
+
+- **An toàn dữ liệu & Ngăn xung đột LAN ([`server.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/server.ts), [`sync-coordinator.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/sync-coordinator.ts), [`lan-transfer-service.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/lan-transfer-service.ts))**:
+  - **C1 (`409 Conflict` khi sửa 2 đầu)**: `POST /api/lan/file` kiểm tra `x-base-sha256` với `baselineHashes` của máy nhận; nếu cả 2 máy cùng sửa sau baseline, server trả `409` để máy gửi fallback lên Google Drive và tạo `.conflict-*` không mất dữ liệu.
+  - **C2 (Chặn lặp vô hạn `LAN_ONLY`)**: Loại trừ file `@NEED_UPLOAD` khi không có peer LAN trong `LAN_ONLY` khỏi tính toán tăng `revision` và spam thông báo Telegram.
+  - **C3 (Giữ `prev` khi lỗi SAF trên Mobile)**: Nếu đọc file SAF trên Android lỗi, `scanAndroidLocalFolder` giữ nguyên entry `prev` thay vì phát sinh tombstone xóa file trên toàn mạng.
+  - **H1-H3 & L5**: Đổi sang idle timeout `15s` cho LAN stream, chặn `POST /api/lan/file` khi vùng đang pause (`MISSING_LOCAL_FOLDER`/`MASS_DELETE_GUARD`), chặn đường dẫn `list-file.md`/ignore, và dọn file tạm `lan_rx_*.tmp` khi ngắt kết nối.
+- **Bảo mật & Hiệu năng ([`server.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/server.ts), [`mobile-config.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/mobile-config.ts), [`sync-progress.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/sync-progress.ts))**:
+  - **S1**: Khóa CORS chỉ cho phép loopback (`localhost`/`127.0.0.1`/`[::1]`) và bảo vệ `/api/auth/mobile-bridge` từ LAN bằng mã PIN 6 số (hiệu lực 5 phút, cấp tại Cài đặt Web UI).
+  - **M1-M7 & L1**: Cache probe LAN 20s (chỉ cache khi thấy peer), serialize ghi `sync-state.json` bằng `enqueueStateWrite` + `pendingLanBaselines`, dùng `FileSystem.createUploadTask` streaming native trên Android, lưu `localFileStatCache` + `patchMobileConfig` chống race condition, thêm `SyncProgressTracker.resetTransfer()`, và lọc card mạng ảo/CGNAT.
+- **3 Sửa Lỗi Thực Tế Mobile ([`filename-utils.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/filename-utils.ts), [`mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx), [`SyncZonesPanel.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/components/SyncZonesPanel.tsx))**:
+  - **Giữ nguyên tên file gốc khi tải lên**: Dùng `DocumentPicker` + `resolveUniqueUploadPath` giữ nguyên tên thật (chỉ thêm `_YYYYMMDD-HHmmss` khi trùng tên).
+  - **Cập nhật thành viên vùng tức thì**: Đẩy/hợp nhất `memberDevices` hai chiều qua `zones-registry.json`, phát sự kiện `zonesUpdated` qua WebSocket và tự làm mới danh sách thành viên trên Web UI & Mobile App.
+  - **Chặn mở file chưa tải về điện thoại**: Kiểm tra `resolvePlatformFileUri` & `localAvailablePaths`, hiển thị nhãn `☁️ Chờ tải` và thông báo rõ ràng thay vì lỗi `Unsupported scheme for location ''`.
