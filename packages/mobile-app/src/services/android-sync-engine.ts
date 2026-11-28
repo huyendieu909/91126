@@ -20,13 +20,16 @@ import {
   serializeListFile,
   serializeZonesRegistry,
   slugifyZoneId,
+  type ActiveTransferTransport,
   type FileIndexEntry,
   type ListFileDocument,
   type LocalZoneBinding,
+  type ReachableLanPeer,
   type SwitchFolderMode,
   type SyncProgress,
   type SyncProgressPhase,
   type SyncRunSummary,
+  type TransferRuntimeStatus,
   type ZoneDeleteQuorumInfo,
   type ZoneSafetyAlert,
   type ZoneSafetyResolutionAction,
@@ -35,6 +38,7 @@ import {
 import {
   getValidMobileAccessToken,
   loadMobileConfig,
+  patchMobileConfig,
   saveMobileConfig,
   type MobileAppState,
 } from '../storage/mobile-config';
@@ -44,13 +48,18 @@ import {
   computeSha256HexFromBase64,
   copyDirectoryFilesFlat,
   deletePlatformFile,
+  downloadFromLanPeerAsBase64,
   downloadUrlAsBase64,
+  getBase64ByteLength,
+  isWebSimulator,
+  probeMobileLanPeers,
   readPlatformFileBase64,
   recreatePlatformDirectory,
   requestSyncDirectoryUri,
-  scanPlatformDirectory,
   scanPlatformDirectoryFast,
+  uploadBase64ToLanPeer,
   writePlatformFile,
+  yieldToUi,
 } from '../storage/platform-fs';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
@@ -151,12 +160,21 @@ export async function pickAndSwitchAndroidSyncFolder(
 export async function scanAndroidLocalFolder(
   directoryUri: string,
   deviceName: string,
-  options?: { requireExisting?: boolean },
-): Promise<{ doc: ListFileDocument; uriMap: Map<string, string> }> {
-  const { uriMap, fileContentsB64, listFileMarkdown } = await scanPlatformDirectory(
-    directoryUri,
-    options,
-  );
+  options?: {
+    requireExisting?: boolean;
+    statCache?: Record<string, { size: number; modifiedAt: string; sha256: string }>;
+  },
+): Promise<{
+  doc: ListFileDocument;
+  uriMap: Map<string, string>;
+  nextStatCache: Record<string, { size: number; modifiedAt: string; sha256: string }>;
+}> {
+  // Quét nhanh URI & metadata trước; chỉ đọc Base64 + tính SHA-256 cho file mới hoặc có size/mtime thay đổi
+  // để không làm đơ JS thread trên điện thoại khi thư mục có nhiều file lớn.
+  const { uriMap, fileMetaList, listFileMarkdown } = await scanPlatformDirectoryFast(directoryUri, {
+    requireExisting: options?.requireExisting,
+    includeStat: true,
+  });
 
   let existingDoc: ListFileDocument = {
     lastUpdatedAt: new Date(0).toISOString(),
@@ -179,25 +197,104 @@ export async function scanAndroidLocalFolder(
   }
 
   const seen = new Set<string>();
-  const names = [...fileContentsB64.keys()];
-  const hashedEntries = new Array<FileIndexEntry | null>(names.length);
+  const hashedEntries = new Array<FileIndexEntry | null>(fileMetaList.length);
+  const statCache = options?.statCache ?? {};
+  const nextStatCache: Record<string, { size: number; modifiedAt: string; sha256: string }> = {};
 
-  await runWithConcurrency(names, 6, async (name, idx) => {
-    const base64Content = fileContentsB64.get(name);
-    if (base64Content == null) return;
+  await runWithConcurrency(fileMetaList, 2, async (meta, idx) => {
+    const prev = prevMap.get(meta.relPath);
+    const cachedStat = statCache[meta.relPath];
+    const metaSizeOk = typeof meta.size === 'number' && prev && meta.size === prev.size;
+    const metaMtimeOk =
+      Boolean(meta.modifiedAt) &&
+      Boolean(prev?.modifiedAt) &&
+      Math.abs(Date.parse(meta.modifiedAt!) - Date.parse(prev!.modifiedAt)) <= 2000;
+
+    // M4: Khớp theo localFileStatCache (kể cả file tải từ PC về có mtime Android khác với mtime nguồn)
+    if (
+      cachedStat &&
+      typeof meta.size === 'number' &&
+      meta.size === cachedStat.size &&
+      meta.modifiedAt &&
+      Math.abs(Date.parse(meta.modifiedAt) - Date.parse(cachedStat.modifiedAt)) <= 2000
+    ) {
+      nextStatCache[meta.relPath] = cachedStat;
+      if (prev && prev.status === 'ACTIVE' && prev.sha256 === cachedStat.sha256) {
+        hashedEntries[idx] = prev;
+      } else {
+        hashedEntries[idx] = {
+          relativePath: meta.relPath,
+          sha256: cachedStat.sha256,
+          size: cachedStat.size,
+          modifiedAt: prev?.modifiedAt ?? cachedStat.modifiedAt,
+          status: 'ACTIVE',
+          updatedBy: prev?.updatedBy ?? deviceName,
+          driveFileId: prev?.driveFileId ?? '-',
+          syncedDevices: prev?.syncedDevices ?? [deviceName],
+        };
+      }
+      return;
+    }
+
+    // Fast-path: file chưa thay đổi size & mtime so với list-file.md cục bộ -> bỏ qua đọc & hash
+    if (prev && prev.status === 'ACTIVE' && prev.sha256 !== '-' && metaSizeOk && metaMtimeOk) {
+      hashedEntries[idx] = prev;
+      if (typeof meta.size === 'number' && meta.modifiedAt) {
+        nextStatCache[meta.relPath] = {
+          size: meta.size,
+          modifiedAt: meta.modifiedAt,
+          sha256: prev.sha256,
+        };
+      }
+      return;
+    }
+
+    const fileUri = uriMap.get(meta.relPath);
+    if (!fileUri) {
+      if (prev && prev.status === 'ACTIVE') {
+        hashedEntries[idx] = prev;
+      }
+      return;
+    }
+
+    await yieldToUi();
+    let base64Content: string;
+    try {
+      base64Content = await readPlatformFileBase64(directoryUri, fileUri, meta.relPath);
+    } catch {
+      // C3: Lỗi đọc SAF tạm thời tuyệt đối không được bỏ qua làm phát sinh tombstone DELETED giả
+      if (prev && prev.status === 'ACTIVE') {
+        hashedEntries[idx] = prev;
+      }
+      return;
+    }
+
+    const exactSize = getBase64ByteLength(base64Content);
+    await yieldToUi();
     const sha256 = await computeSha256HexFromBase64(base64Content);
-    const exactSize = base64ToUint8Array(base64Content).byteLength;
-    const prev = prevMap.get(name);
+    await yieldToUi();
+
+    if (meta.modifiedAt) {
+      nextStatCache[meta.relPath] = {
+        size: exactSize,
+        modifiedAt: meta.modifiedAt,
+        sha256,
+      };
+    }
 
     // Nếu nội dung SHA-256 trùng khớp với entry ACTIVE cũ thì giữ nguyên metadata để tránh đổi modifiedAt giả
     if (prev && prev.status === 'ACTIVE' && prev.sha256 === sha256) {
-      hashedEntries[idx] = prev;
+      hashedEntries[idx] = {
+        ...prev,
+        size: exactSize,
+        modifiedAt: meta.modifiedAt ?? prev.modifiedAt,
+      };
     } else {
       hashedEntries[idx] = {
-        relativePath: name,
+        relativePath: meta.relPath,
         sha256,
         size: exactSize,
-        modifiedAt: new Date().toISOString(),
+        modifiedAt: meta.modifiedAt ?? new Date().toISOString(),
         status: 'ACTIVE',
         updatedBy: deviceName,
         driveFileId: '-',
@@ -207,11 +304,11 @@ export async function scanAndroidLocalFolder(
   });
 
   const nextEntries: FileIndexEntry[] = [];
-  for (let i = 0; i < names.length; i++) {
-    const name = names[i];
+  for (let i = 0; i < fileMetaList.length; i++) {
+    const meta = fileMetaList[i];
     const entry = hashedEntries[i];
     if (!entry) continue;
-    seen.add(name);
+    seen.add(meta.relPath);
     nextEntries.push(entry);
   }
 
@@ -246,6 +343,7 @@ export async function scanAndroidLocalFolder(
       entries: nextEntries,
     },
     uriMap,
+    nextStatCache,
   };
 }
 
@@ -1315,11 +1413,84 @@ export async function resolveAndroidZoneSafetyAlert(
   throw new Error(`Hành động xử lý an toàn không hợp lệ: ${String(action)}`);
 }
 
+export async function probeAndroidLanPeers(): Promise<{
+  transferStatus: TransferRuntimeStatus;
+  updatedState: MobileAppState;
+}> {
+  const initialState = await loadMobileConfig();
+  const preferredMode = initialState.transferMode ?? 'AUTO';
+  let lanAuthSecret = initialState.lanAuthSecret ?? null;
+  let lanPeers = [] as NonNullable<ZonesRegistryDocument['lanPeers']>;
+  let workingState = initialState;
+
+  if (initialState.googleAuth.accessToken || initialState.googleAuth.refreshToken) {
+    try {
+      const { token, updatedState } = await getValidMobileAccessToken(initialState);
+      workingState = updatedState;
+      const rootFolderId = await ensureDriveWorkspace(workingState);
+      const { doc: reg } = await readDriveZonesRegistry(token, rootFolderId);
+      if (reg.lanAuthSecret) {
+        lanAuthSecret = reg.lanAuthSecret;
+      }
+      if (Array.isArray(reg.lanPeers)) {
+        lanPeers = reg.lanPeers;
+      }
+    } catch {
+      // Vẫn probe bằng desktopBridgeUrl & lanAuthSecret đã lưu khi offline/mạng yếu
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  let reachablePeers: ReachableLanPeer[] = [];
+  let activeTransport: ActiveTransferTransport = 'CLOUD';
+  let lastMessage = 'Không thấy thiết bị cùng mạng LAN — tự động dùng Google Drive.';
+
+  if (preferredMode === 'CLOUD_ONLY') {
+    activeTransport = 'CLOUD';
+    lastMessage = 'Chế độ thủ công: Chỉ dùng Google Drive.';
+  } else {
+    reachablePeers = await probeMobileLanPeers({
+      selfDeviceName: workingState.deviceName,
+      peers: lanPeers,
+      desktopBridgeUrl: workingState.desktopBridgeUrl,
+      lanAuthSecret,
+      timeoutMs: 700,
+    });
+    if (reachablePeers.length > 0) {
+      activeTransport = 'LAN';
+      lastMessage = `Phát hiện ${reachablePeers.length} thiết bị cùng mạng LAN (${reachablePeers
+        .map((p) => `${p.deviceName} ${p.latencyMs}ms`)
+        .join(', ')}).`;
+    } else if (preferredMode === 'LAN_ONLY') {
+      activeTransport = 'IDLE';
+      lastMessage = 'Chế độ Chỉ mạng LAN: chưa phát hiện thiết bị nào cùng mạng nội bộ.';
+    }
+  }
+
+  const transferStatus: TransferRuntimeStatus = {
+    preferredMode,
+    activeTransport,
+    localEndpoints: [],
+    reachablePeers,
+    lastCheckedAt: nowIso,
+    lastMessage,
+  };
+
+  const latest = await loadMobileConfig();
+  const nextState: MobileAppState = {
+    ...latest,
+    lanAuthSecret: lanAuthSecret ?? latest.lanAuthSecret ?? null,
+    lastTransferStatus: transferStatus,
+  };
+  await saveMobileConfig(nextState);
+  return { transferStatus, updatedState: nextState };
+}
+
 /**
  * Chạy một chu kỳ đồng bộ 2 chiều hoàn chỉnh giữa thư mục Android hiện tại và Google Drive:
  * 1. Quét & băm SHA-256 cục bộ (kèm Safety Guard kiểm tra mất thư mục / xóa hàng loạt).
- * 2. Tải `list-file.md` trên Drive, tính diff theo 3 chiều (local vs remote vs baseline).
- * 3. Tải file mới/cập nhật, đẩy file mới/sửa, xử lý `@NEED_UPLOAD` relay, tách `.conflict-<device>`, lan truyền xóa.
+ * 2. Tải `list-file.md` trên Drive, dò thiết bị cùng mạng LAN (`zones-registry.json`), tính diff theo 3 chiều.
+ * 3. Tải file mới/cập nhật, đẩy file mới/sửa (ưu tiên LAN Direct, fallback Drive), xử lý `@NEED_UPLOAD`, `.conflict-<device>`, xóa.
  * 4. Tự hủy file relay tạm trên Drive khi mọi `knownDevices` (>= 2) đã nhận đủ, cập nhật `list-file.md` & Telegram.
  */
 export async function runAndroidSyncNow(
@@ -1327,10 +1498,12 @@ export async function runAndroidSyncNow(
   onProgress?: (progress: SyncProgress | null) => void,
   options?: { bypassMassDeleteGuard?: boolean },
 ): Promise<{
+  zoneId: string;
   summary: SyncRunSummary;
   document: ListFileDocument;
   uriMap: Map<string, string>;
   pausedAlert?: ZoneSafetyAlert | null;
+  transferStatus?: TransferRuntimeStatus;
 }> {
   const report = (progress: SyncProgress | null) => {
     onProgress?.(progress);
@@ -1355,12 +1528,15 @@ export async function runAndroidSyncNow(
     report(makeProgress('SCANNING', 0, 0, null, 'Đang quét thư mục trên điện thoại...'));
     let localDoc: ListFileDocument;
     let uriMap: Map<string, string>;
+    let nextStatCache: Record<string, { size: number; modifiedAt: string; sha256: string }> = {};
     try {
       const scanned = await scanAndroidLocalFolder(syncDirectoryUri, initialState.deviceName, {
         requireExisting: hasSyncedHistory,
+        statCache: initialState.localFileStatCache?.[activeZoneId],
       });
       localDoc = scanned.doc;
       uriMap = scanned.uriMap;
+      nextStatCache = scanned.nextStatCache;
     } catch (err) {
       if (err instanceof MissingLocalFolderError) {
         const zoneName = initialZoneObj?.zoneName || activeZoneId;
@@ -1398,6 +1574,7 @@ export async function runAndroidSyncNow(
           entries: [],
         };
         return {
+          zoneId: activeZoneId,
           summary: {
             reason: `${reason}_PAUSED_MISSING_FOLDER`,
             uploadedCount: 0,
@@ -1511,6 +1688,7 @@ export async function runAndroidSyncNow(
           },
         });
         return {
+          zoneId: activeZoneId,
           summary: {
             reason: `${reason}_PAUSED_MASS_DELETE`,
             uploadedCount: 0,
@@ -1564,6 +1742,57 @@ export async function runAndroidSyncNow(
     let conflictsCount = 0;
     let requestedReuploadCount = 0;
     let relayPurgedCount = 0;
+    let lanFilesCount = 0;
+    let cloudFilesCount = 0;
+
+    // Đọc danh bạ LAN & vùng từ zones-registry.json (1 lần cho cả chu kỳ)
+    const preferredMode = state.transferMode ?? 'AUTO';
+    let lanAuthSecret = state.lanAuthSecret ?? null;
+    let registryLanPeers: NonNullable<ZonesRegistryDocument['lanPeers']> = [];
+    let remoteRegistryDoc: ZonesRegistryDocument | null = null;
+    let remoteRegistryFileId: string | null = null;
+    try {
+      const regRes = await readDriveZonesRegistry(token, rootFolderId);
+      remoteRegistryDoc = regRes.doc;
+      remoteRegistryFileId = regRes.fileId;
+      if (regRes.doc.lanAuthSecret) {
+        lanAuthSecret = regRes.doc.lanAuthSecret;
+      }
+      if (Array.isArray(regRes.doc.lanPeers)) {
+        registryLanPeers = regRes.doc.lanPeers;
+      }
+    } catch {
+      // Bỏ qua lỗi đọc registry LAN để không chặn đồng bộ Drive
+    }
+
+    let allReachableLanPeers: ReachableLanPeer[] = [];
+    let probedTransport: ActiveTransferTransport = 'CLOUD';
+    let transferMessage = 'Không thấy thiết bị cùng mạng LAN — tự động dùng Google Drive.';
+    if (preferredMode === 'CLOUD_ONLY') {
+      probedTransport = 'CLOUD';
+      transferMessage = 'Chế độ thủ công: Chỉ dùng Google Drive.';
+    } else {
+      allReachableLanPeers = await probeMobileLanPeers({
+        selfDeviceName: state.deviceName,
+        peers: registryLanPeers,
+        desktopBridgeUrl: state.desktopBridgeUrl,
+        lanAuthSecret,
+        timeoutMs: 700,
+      });
+      if (allReachableLanPeers.length > 0) {
+        probedTransport = 'LAN';
+        transferMessage = `Phát hiện ${allReachableLanPeers.length} thiết bị cùng mạng LAN (${allReachableLanPeers
+          .map((p) => `${p.deviceName} ${p.latencyMs}ms`)
+          .join(', ')}).`;
+      } else if (preferredMode === 'LAN_ONLY') {
+        probedTransport = 'IDLE';
+        transferMessage = 'Chế độ Chỉ mạng LAN: chưa phát hiện thiết bị nào cùng mạng nội bộ.';
+      }
+    }
+
+    const zoneLanPeers = allReachableLanPeers.filter(
+      (p) => p.zoneIds.length === 0 || p.zoneIds.includes(activeZoneId),
+    );
 
     // Tính trước ứng viên @NEED_UPLOAD & tổng dung lượng cho thanh Tiến độ Tổng xuyên suốt chu kỳ
     const reuploadCandidates = [...finalMap.values()].filter((entry) => {
@@ -1581,7 +1810,10 @@ export async function runAndroidSyncNow(
 
     let overallBytesTotal = 0;
     for (const d of diff.toDownload) {
-      if (d.driveFileId && d.driveFileId !== '-') {
+      if (
+        (d.driveFileId && d.driveFileId !== '-') ||
+        (preferredMode !== 'CLOUD_ONLY' && zoneLanPeers.length > 0)
+      ) {
         overallBytesTotal += d.size ?? 0;
       }
     }
@@ -1609,9 +1841,81 @@ export async function runAndroidSyncNow(
       onEmit: (p) => report(p),
     });
 
-    // Download missing/updated files to Android folder (or request re-upload if relay already purged)
-    await runWithConcurrency(diff.toDownload, TRANSFER_CONCURRENCY, async (rem) => {
+    // Download missing/updated files to Android folder (ưu tiên LAN Direct, fallback Drive hoặc @NEED_UPLOAD)
+    await runWithConcurrency(diff.toDownload, 4, async (rem) => {
+      await yieldToUi();
       const dlKey = `dl:${rem.relativePath}`;
+      const expectedBytes = rem.size ?? 0;
+
+      if (preferredMode !== 'CLOUD_ONLY' && lanAuthSecret && zoneLanPeers.length > 0) {
+        const syncedSet = new Set(rem.syncedDevices ?? [rem.updatedBy]);
+        const orderedPeers = [...zoneLanPeers].sort((a, b) => {
+          const scoreA = a.deviceName === rem.updatedBy ? 2 : syncedSet.has(a.deviceName) ? 1 : 0;
+          const scoreB = b.deviceName === rem.updatedBy ? 2 : syncedSet.has(b.deviceName) ? 1 : 0;
+          return scoreB - scoreA || a.latencyMs - b.latencyMs;
+        });
+
+        for (const peer of orderedPeers) {
+          const lanDlMsg = `⚡ Đang tải qua LAN từ ${peer.deviceName}...`;
+          tracker.resetTransfer(dlKey);
+          tracker.startTransfer(dlKey, 'DOWNLOADING', rem.relativePath, expectedBytes, lanDlMsg, 'LAN');
+          try {
+            const b64 = await downloadFromLanPeerAsBase64({
+              endpoint: peer.endpoint,
+              lanAuthSecret,
+              zoneId: activeZoneId,
+              relativePath: rem.relativePath,
+              onProgress: (loaded, total) => {
+                tracker.updateTransfer(
+                  dlKey,
+                  'DOWNLOADING',
+                  rem.relativePath,
+                  loaded,
+                  total > 0 ? total : expectedBytes,
+                  lanDlMsg,
+                  'LAN',
+                );
+              },
+            });
+            await yieldToUi();
+            await writePlatformFile(syncDirectoryUri, uriMap, rem.relativePath, b64, true);
+            finalMap.set(rem.relativePath, {
+              ...rem,
+              syncedDevices: Array.from(
+                new Set([...(rem.syncedDevices ?? [rem.updatedBy]), state.deviceName]),
+              ),
+              requestUpload: false,
+            });
+            downloadedCount += 1;
+            lanFilesCount += 1;
+            tracker.completeTask(
+              dlKey,
+              'DOWNLOADING',
+              rem.relativePath,
+              lanDlMsg,
+              expectedBytes,
+              'LAN',
+            );
+            return;
+          } catch {
+            // Thử peer LAN khác hoặc rơi về Drive nếu ở chế độ AUTO
+          }
+        }
+      }
+
+      if (preferredMode === 'LAN_ONLY') {
+        tracker.resetTransfer(dlKey);
+        tracker.completeTask(
+          dlKey,
+          'DOWNLOADING',
+          rem.relativePath,
+          'Bỏ qua (Chế độ Chỉ mạng LAN)',
+          0,
+          'LAN',
+        );
+        return;
+      }
+
       if (!rem.driveFileId || rem.driveFileId === '-') {
         finalMap.set(rem.relativePath, {
           ...rem,
@@ -1619,44 +1923,54 @@ export async function runAndroidSyncNow(
           requestUpload: true,
         });
         requestedReuploadCount += 1;
+        tracker.resetTransfer(dlKey);
         tracker.completeTask(
           dlKey,
           'DOWNLOADING',
           rem.relativePath,
           'Đang gửi yêu cầu cấp lại file...',
           0,
+          'CLOUD',
         );
         return;
       }
 
-      const dlMessage = 'Đang tải về điện thoại...';
-      const expectedBytes = rem.size ?? 0;
-      tracker.startTransfer(dlKey, 'DOWNLOADING', rem.relativePath, expectedBytes, dlMessage);
+      const dlMessage = '☁️ Đang tải về điện thoại...';
+      tracker.resetTransfer(dlKey);
+      tracker.startTransfer(dlKey, 'DOWNLOADING', rem.relativePath, expectedBytes, dlMessage, 'CLOUD');
 
-      const b64 = await downloadUrlAsBase64(
-        `${DRIVE_FILES_API}/${rem.driveFileId}?alt=media`,
-        { Authorization: `Bearer ${token}` },
-        (loaded, total) => {
-          tracker.updateTransfer(
-            dlKey,
-            'DOWNLOADING',
-            rem.relativePath,
-            loaded,
-            total > 0 ? total : expectedBytes,
-            dlMessage,
-          );
-        },
-      );
-      await writePlatformFile(syncDirectoryUri, uriMap, rem.relativePath, b64, true);
-      finalMap.set(rem.relativePath, {
-        ...rem,
-        syncedDevices: Array.from(
-          new Set([...(rem.syncedDevices ?? [rem.updatedBy]), state.deviceName]),
-        ),
-        requestUpload: false,
-      });
-      downloadedCount += 1;
-      tracker.completeTask(dlKey, 'DOWNLOADING', rem.relativePath, dlMessage, expectedBytes);
+      try {
+        const b64 = await downloadUrlAsBase64(
+          `${DRIVE_FILES_API}/${rem.driveFileId}?alt=media`,
+          { Authorization: `Bearer ${token}` },
+          (loaded, total) => {
+            tracker.updateTransfer(
+              dlKey,
+              'DOWNLOADING',
+              rem.relativePath,
+              loaded,
+              total > 0 ? total : expectedBytes,
+              dlMessage,
+              'CLOUD',
+            );
+          },
+        );
+        await yieldToUi();
+        await writePlatformFile(syncDirectoryUri, uriMap, rem.relativePath, b64, true);
+        finalMap.set(rem.relativePath, {
+          ...rem,
+          syncedDevices: Array.from(
+            new Set([...(rem.syncedDevices ?? [rem.updatedBy]), state.deviceName]),
+          ),
+          requestUpload: false,
+        });
+        downloadedCount += 1;
+        cloudFilesCount += 1;
+        tracker.completeTask(dlKey, 'DOWNLOADING', rem.relativePath, dlMessage, expectedBytes, 'CLOUD');
+      } catch {
+        // M6: Bỏ qua file lỗi đơn lẻ để chu kỳ đồng bộ không bị sập
+        tracker.completeTask(dlKey, 'DOWNLOADING', rem.relativePath, 'Lỗi tải file, thử lại sau', 0, 'CLOUD');
+      }
     });
 
     // Delete locally when marked DELETED in list-file.md
@@ -1682,48 +1996,164 @@ export async function runAndroidSyncNow(
       );
     }
 
-    // Upload new/edited files from Android to Google Drive
-    await runWithConcurrency(diff.toUpload, TRANSFER_CONCURRENCY, async (loc) => {
+    // Upload new/edited files from Android (ưu tiên LAN Direct, bỏ qua Drive nếu tất cả máy khác đã nhận qua LAN)
+    const otherMembers = knownDevices.filter((d) => d !== state.deviceName);
+    await runWithConcurrency(diff.toUpload, 3, async (loc) => {
+      await yieldToUi();
       const upKey = `up:${loc.relativePath}`;
-      const upMessage = 'Đang đẩy lên Google Drive...';
       const expectedBytes = loc.size ?? 0;
       const fileUri = uriMap.get(loc.relativePath);
       if (!fileUri) {
-        tracker.completeTask(upKey, 'UPLOADING', loc.relativePath, upMessage, 0);
+        tracker.completeTask(upKey, 'UPLOADING', loc.relativePath, 'Bỏ qua file thiếu URI', 0);
         return;
       }
-      tracker.startTransfer(upKey, 'UPLOADING', loc.relativePath, expectedBytes, upMessage);
-      const b64 = await readPlatformFileBase64(syncDirectoryUri, fileUri, loc.relativePath);
+
       const prevRemote = finalMap.get(loc.relativePath);
-      const driveId = await uploadTextOrBase64ToDrive(
-        token,
-        loc.relativePath.replace(/\//g, '__'),
-        'application/octet-stream',
-        b64,
-        true,
-        targetZoneFolderId,
-        prevRemote?.driveFileId !== '-' ? prevRemote?.driveFileId : undefined,
-        (loaded, total) => {
-          tracker.updateTransfer(
-            upKey,
-            'UPLOADING',
-            loc.relativePath,
-            loaded,
-            total > 0 ? total : expectedBytes,
-            upMessage,
-          );
-        },
-        expectedBytes,
-      );
-      finalMap.set(loc.relativePath, {
-        ...loc,
-        updatedBy: state.deviceName,
-        driveFileId: driveId,
-        syncedDevices: [state.deviceName],
-        requestUpload: false,
-      });
-      uploadedCount += 1;
-      tracker.completeTask(upKey, 'UPLOADING', loc.relativePath, upMessage, expectedBytes);
+      const baseSha256ForPeer =
+        zoneBaseline[loc.relativePath] ||
+        (prevRemote && prevRemote.status === 'ACTIVE' && prevRemote.sha256 !== '-'
+          ? prevRemote.sha256
+          : '');
+
+      let cachedB64: string | null = null;
+      let predecodedBytes: Uint8Array<ArrayBuffer> | undefined;
+      const getBase64Once = async (): Promise<string> => {
+        if (cachedB64 !== null) return cachedB64;
+        cachedB64 = await readPlatformFileBase64(syncDirectoryUri, fileUri, loc.relativePath);
+        return cachedB64;
+      };
+
+      const lanDelivered: string[] = [];
+      if (preferredMode !== 'CLOUD_ONLY' && lanAuthSecret && zoneLanPeers.length > 0) {
+        if (isWebSimulator()) {
+          try {
+            const b64 = await getBase64Once();
+            await yieldToUi();
+            predecodedBytes = base64ToUint8Array(b64);
+          } catch {
+            // M6: File vừa bị người dùng xóa/đổi tên trong lúc sync nền -> bỏ qua an toàn
+            tracker.completeTask(upKey, 'UPLOADING', loc.relativePath, 'Bỏ qua file vừa thay đổi', 0);
+            return;
+          }
+        }
+        for (const peer of zoneLanPeers) {
+          const lanUpMsg = `⚡ Đang gửi qua LAN tới ${peer.deviceName}...`;
+          tracker.resetTransfer(upKey);
+          tracker.startTransfer(upKey, 'UPLOADING', loc.relativePath, expectedBytes, lanUpMsg, 'LAN');
+          try {
+            const res = await uploadBase64ToLanPeer({
+              endpoint: peer.endpoint,
+              lanAuthSecret,
+              zoneId: activeZoneId,
+              relativePath: loc.relativePath,
+              fileUri,
+              predecodedBytes,
+              sha256: loc.sha256,
+              baseSha256: baseSha256ForPeer,
+              modifiedAt: loc.modifiedAt,
+              updatedBy: state.deviceName,
+              expectedFileBytes: expectedBytes,
+              onProgress: (loaded, total) => {
+                tracker.updateTransfer(
+                  upKey,
+                  'UPLOADING',
+                  loc.relativePath,
+                  loaded,
+                  total > 0 ? total : expectedBytes,
+                  lanUpMsg,
+                  'LAN',
+                );
+              },
+            });
+            if (res.ok) {
+              lanDelivered.push(peer.deviceName);
+              knownDevicesSet.add(peer.deviceName);
+            }
+          } catch {
+            // Peer mất kết nối -> rơi về Google Drive ở chế độ AUTO
+          }
+        }
+      }
+
+      const allOtherMembersGotViaLan =
+        lanDelivered.length > 0 && otherMembers.every((m) => lanDelivered.includes(m));
+
+      if (preferredMode === 'LAN_ONLY' || allOtherMembersGotViaLan) {
+        const alreadyIndexedSame =
+          prevRemote &&
+          prevRemote.status === 'ACTIVE' &&
+          prevRemote.sha256 === loc.sha256 &&
+          prevRemote.driveFileId === '-';
+        finalMap.set(loc.relativePath, {
+          ...loc,
+          updatedBy: state.deviceName,
+          driveFileId: '-',
+          syncedDevices: Array.from(new Set([state.deviceName, ...lanDelivered])),
+          requestUpload: false,
+        });
+        if (lanDelivered.length > 0 || !alreadyIndexedSame) {
+          uploadedCount += 1;
+        }
+        if (lanDelivered.length > 0) {
+          lanFilesCount += 1;
+        }
+        tracker.resetTransfer(upKey);
+        tracker.completeTask(
+          upKey,
+          'UPLOADING',
+          loc.relativePath,
+          lanDelivered.length > 0
+            ? `⚡ Đã gửi qua LAN tới ${lanDelivered.join(', ')}`
+            : 'Chờ máy cùng mạng LAN',
+          lanDelivered.length > 0 ? expectedBytes : 0,
+          'LAN',
+        );
+        return;
+      }
+
+      const upMessage = '☁️ Đang đẩy lên Google Drive...';
+      tracker.resetTransfer(upKey);
+      tracker.startTransfer(upKey, 'UPLOADING', loc.relativePath, expectedBytes, upMessage, 'CLOUD');
+      try {
+        const b64 = await getBase64Once();
+        const driveId = await uploadTextOrBase64ToDrive(
+          token,
+          loc.relativePath.replace(/\//g, '__'),
+          'application/octet-stream',
+          b64,
+          true,
+          targetZoneFolderId,
+          prevRemote?.driveFileId !== '-' ? prevRemote?.driveFileId : undefined,
+          (loaded, total) => {
+            tracker.updateTransfer(
+              upKey,
+              'UPLOADING',
+              loc.relativePath,
+              loaded,
+              total > 0 ? total : expectedBytes,
+              upMessage,
+              'CLOUD',
+            );
+          },
+          expectedBytes,
+        );
+        finalMap.set(loc.relativePath, {
+          ...loc,
+          updatedBy: state.deviceName,
+          driveFileId: driveId,
+          syncedDevices: Array.from(new Set([state.deviceName, ...lanDelivered])),
+          requestUpload: false,
+        });
+        uploadedCount += 1;
+        cloudFilesCount += 1;
+        if (lanDelivered.length > 0) {
+          lanFilesCount += 1;
+        }
+        tracker.completeTask(upKey, 'UPLOADING', loc.relativePath, upMessage, expectedBytes, 'CLOUD');
+      } catch {
+        // M6: Bỏ qua file lỗi đọc/upload để chu kỳ không gãy, lượt sync bù sẽ xử lý
+        tracker.completeTask(upKey, 'UPLOADING', loc.relativePath, 'Lỗi đẩy file, thử lại sau', 0, 'CLOUD');
+      }
     });
 
     // Fulfill relay re-upload requests if Android holds the file locally
@@ -1739,39 +2169,132 @@ export async function runAndroidSyncNow(
         const fileUri = uriMap.get(entry.relativePath);
         if (localMatch && localMatch.sha256 === entry.sha256 && fileUri) {
           const reKey = `reup:${entry.relativePath}`;
-          const reMsg = 'Đang đẩy tạm lại cho thiết bị mới...';
           const expectedBytes = entry.size ?? 0;
-          tracker.startTransfer(reKey, 'UPLOADING', entry.relativePath, expectedBytes, reMsg);
+          let cachedB64: string | null = null;
+          let predecodedBytes: Uint8Array<ArrayBuffer> | undefined;
+          const getReupB64 = async () => {
+            if (cachedB64 !== null) return cachedB64;
+            cachedB64 = await readPlatformFileBase64(syncDirectoryUri, fileUri, entry.relativePath);
+            return cachedB64;
+          };
 
-          const b64 = await readPlatformFileBase64(syncDirectoryUri, fileUri, entry.relativePath);
-          const driveId = await uploadTextOrBase64ToDrive(
-            token,
-            entry.relativePath.replace(/\//g, '__'),
-            'application/octet-stream',
-            b64,
-            true,
-            targetZoneFolderId,
-            undefined,
-            (loaded, total) => {
-              tracker.updateTransfer(
-                reKey,
-                'UPLOADING',
-                entry.relativePath,
-                loaded,
-                total > 0 ? total : expectedBytes,
-                reMsg,
-              );
-            },
-            expectedBytes,
+          const lanDelivered: string[] = [];
+          const existingSynced = new Set(entry.syncedDevices ?? []);
+          if (preferredMode !== 'CLOUD_ONLY' && lanAuthSecret && zoneLanPeers.length > 0) {
+            if (isWebSimulator()) {
+              try {
+                predecodedBytes = base64ToUint8Array(await getReupB64());
+              } catch {
+                continue;
+              }
+            }
+            for (const peer of zoneLanPeers) {
+              if (existingSynced.has(peer.deviceName)) continue;
+              const lanReMsg = `⚡ Đang cấp lại qua LAN cho ${peer.deviceName}...`;
+              tracker.resetTransfer(reKey);
+              tracker.startTransfer(reKey, 'UPLOADING', entry.relativePath, expectedBytes, lanReMsg, 'LAN');
+              try {
+                const res = await uploadBase64ToLanPeer({
+                  endpoint: peer.endpoint,
+                  lanAuthSecret,
+                  zoneId: activeZoneId,
+                  relativePath: entry.relativePath,
+                  fileUri,
+                  predecodedBytes,
+                  sha256: entry.sha256,
+                  baseSha256: entry.sha256,
+                  modifiedAt: entry.modifiedAt,
+                  updatedBy: state.deviceName,
+                  expectedFileBytes: expectedBytes,
+                  onProgress: (loaded, total) => {
+                    tracker.updateTransfer(
+                      reKey,
+                      'UPLOADING',
+                      entry.relativePath,
+                      loaded,
+                      total > 0 ? total : expectedBytes,
+                      lanReMsg,
+                      'LAN',
+                    );
+                  },
+                });
+                if (res.ok) {
+                  lanDelivered.push(peer.deviceName);
+                  knownDevicesSet.add(peer.deviceName);
+                }
+              } catch {
+                // Fallback sang Drive
+              }
+            }
+          }
+
+          const mergedAfterLan = Array.from(
+            new Set([...(entry.syncedDevices ?? []), state.deviceName, ...lanDelivered]),
           );
-          finalMap.set(entry.relativePath, {
-            ...entry,
-            driveFileId: driveId,
-            syncedDevices: Array.from(new Set([...(entry.syncedDevices ?? []), state.deviceName])),
-            requestUpload: false,
-          });
-          uploadedCount += 1;
-          tracker.completeTask(reKey, 'UPLOADING', entry.relativePath, reMsg, expectedBytes);
+          const allKnownNowSynced = [...knownDevicesSet].every((d) => mergedAfterLan.includes(d));
+
+          if (allKnownNowSynced || preferredMode === 'LAN_ONLY') {
+            finalMap.set(entry.relativePath, {
+              ...entry,
+              driveFileId: '-',
+              syncedDevices: mergedAfterLan,
+              requestUpload: allKnownNowSynced ? false : entry.requestUpload,
+            });
+            // C2: Chỉ tăng uploadedCount khi thực sự có peer nhận qua LAN
+            if (lanDelivered.length > 0) {
+              uploadedCount += 1;
+              lanFilesCount += 1;
+            }
+            tracker.resetTransfer(reKey);
+            tracker.completeTask(
+              reKey,
+              'UPLOADING',
+              entry.relativePath,
+              lanDelivered.length > 0 ? '⚡ Đã cấp lại qua LAN' : 'Chờ máy cùng mạng LAN',
+              lanDelivered.length > 0 ? expectedBytes : 0,
+              'LAN',
+            );
+            continue;
+          }
+
+          const reMsg = '☁️ Đang đẩy tạm lại cho thiết bị mới...';
+          tracker.resetTransfer(reKey);
+          tracker.startTransfer(reKey, 'UPLOADING', entry.relativePath, expectedBytes, reMsg, 'CLOUD');
+          try {
+            const b64 = await getReupB64();
+            const driveId = await uploadTextOrBase64ToDrive(
+              token,
+              entry.relativePath.replace(/\//g, '__'),
+              'application/octet-stream',
+              b64,
+              true,
+              targetZoneFolderId,
+              undefined,
+              (loaded, total) => {
+                tracker.updateTransfer(
+                  reKey,
+                  'UPLOADING',
+                  entry.relativePath,
+                  loaded,
+                  total > 0 ? total : expectedBytes,
+                  reMsg,
+                  'CLOUD',
+                );
+              },
+              expectedBytes,
+            );
+            finalMap.set(entry.relativePath, {
+              ...entry,
+              driveFileId: driveId,
+              syncedDevices: mergedAfterLan,
+              requestUpload: false,
+            });
+            uploadedCount += 1;
+            cloudFilesCount += 1;
+            tracker.completeTask(reKey, 'UPLOADING', entry.relativePath, reMsg, expectedBytes, 'CLOUD');
+          } catch {
+            tracker.completeTask(reKey, 'UPLOADING', entry.relativePath, 'Lỗi cấp lại file', 0, 'CLOUD');
+          }
         }
       }
     }
@@ -1823,11 +2346,13 @@ export async function runAndroidSyncNow(
       );
     }
 
+    const latestKnownDevices = [...knownDevicesSet].sort((a, b) => a.localeCompare(b));
+
     // Ephemeral Relay Auto-Purge & DELETED Tombstone Cleanup once all knownDevices (>= 2) have synced
-    if (knownDevices.length >= 2) {
+    if (latestKnownDevices.length >= 2) {
       for (const entry of [...finalMap.values()]) {
         const syncedList = entry.syncedDevices ?? [entry.updatedBy];
-        const allKnownSynced = knownDevices.every((dev) => syncedList.includes(dev));
+        const allKnownSynced = latestKnownDevices.every((dev) => syncedList.includes(dev));
         if (!allKnownSynced) {
           continue;
         }
@@ -1880,7 +2405,7 @@ export async function runAndroidSyncNow(
       lastUpdatedAt: pushed || relayPurgedCount > 0 ? nowIso : remoteDoc.lastUpdatedAt,
       updatedByDevice: pushed ? state.deviceName : remoteDoc.updatedByDevice,
       revision: nextRev,
-      knownDevices,
+      knownDevices: latestKnownDevices,
       entries: [...finalMap.values()].sort((a, b) => a.relativePath.localeCompare(b.relativePath)),
     };
 
@@ -1964,44 +2489,133 @@ export async function runAndroidSyncNow(
       }
     }
 
-    const latest = await loadMobileConfig();
-    const updatedZones = (latest.zones ?? []).map((z) =>
-      z.zoneId === activeZoneId
-        ? {
+    // Cập nhật ngược memberDevices & listFileDriveId lên zones-registry.json nếu vùng này có thành viên mới
+    if (remoteRegistryDoc) {
+      const zIdx = remoteRegistryDoc.zones.findIndex((z) => z.zoneId === activeZoneId);
+      if (zIdx >= 0) {
+        const remoteMembersSorted = [...(remoteRegistryDoc.zones[zIdx].memberDevices ?? [])]
+          .sort()
+          .join(',');
+        const localMembersSorted = [...latestKnownDevices].sort().join(',');
+        if (
+          remoteMembersSorted !== localMembersSorted ||
+          remoteRegistryDoc.zones[zIdx].listFileDriveId !== listFileId
+        ) {
+          remoteRegistryDoc.zones[zIdx].memberDevices = latestKnownDevices;
+          remoteRegistryDoc.zones[zIdx].listFileDriveId = listFileId;
+          remoteRegistryDoc.updatedAt = nowIso;
+          await uploadTextOrBase64ToDrive(
+            token,
+            ZONES_REGISTRY_FILE_NAME,
+            'application/json',
+            serializeZonesRegistry(remoteRegistryDoc),
+            false,
+            rootFolderId,
+            remoteRegistryFileId ?? undefined,
+          ).catch(() => undefined);
+        }
+      }
+    }
+
+    const transportUsed: ActiveTransferTransport =
+      lanFilesCount > 0 && cloudFilesCount > 0
+        ? 'MIXED'
+        : lanFilesCount > 0
+          ? 'LAN'
+          : cloudFilesCount > 0
+            ? 'CLOUD'
+            : probedTransport;
+
+    const finalTransferStatus: TransferRuntimeStatus = {
+      preferredMode,
+      activeTransport: transportUsed,
+      localEndpoints: [],
+      reachablePeers: allReachableLanPeers,
+      lastCheckedAt: nowIso,
+      lastMessage: transferMessage,
+    };
+
+    await patchMobileConfig((latest) => {
+      const regZoneMap = new Map((remoteRegistryDoc?.zones ?? []).map((rz) => [rz.zoneId, rz]));
+      const mergedMap = new Map<string, LocalZoneBinding>();
+      for (const z of latest.zones ?? []) {
+        const rz = regZoneMap.get(z.zoneId);
+        if (z.zoneId === activeZoneId) {
+          mergedMap.set(z.zoneId, {
             ...z,
+            zoneName: rz?.zoneName || z.zoneName,
+            description: rz?.description ?? z.description,
             driveFolderId: targetZoneFolderId,
             listFileDriveId: listFileId,
             lastSyncedRevision: nextRev,
             lastSyncedAt: nowIso,
-            memberDevices: knownDevices,
-          }
-        : z,
-    );
+            memberDevices: latestKnownDevices,
+            deleteVotes: rz?.deleteVotes ?? z.deleteVotes ?? [],
+          });
+        } else if (rz) {
+          mergedMap.set(z.zoneId, {
+            ...z,
+            zoneName: rz.zoneName || z.zoneName,
+            description: rz.description ?? z.description,
+            driveFolderId: rz.driveFolderId || z.driveFolderId,
+            listFileDriveId: rz.listFileDriveId ?? z.listFileDriveId,
+            memberDevices: rz.memberDevices,
+            deleteVotes: rz.deleteVotes ?? [],
+          });
+        } else {
+          mergedMap.set(z.zoneId, z);
+        }
+      }
+      for (const rz of remoteRegistryDoc?.zones ?? []) {
+        if (!mergedMap.has(rz.zoneId)) {
+          mergedMap.set(rz.zoneId, {
+            zoneId: rz.zoneId,
+            zoneName: rz.zoneName,
+            description: rz.description,
+            joined: false,
+            localFolderPath: null,
+            driveFolderId: rz.driveFolderId,
+            listFileDriveId: rz.listFileDriveId,
+            lastSyncedRevision: 0,
+            lastSyncedAt: null,
+            memberDevices: rz.memberDevices,
+            deleteVotes: rz.deleteVotes ?? [],
+          });
+        }
+      }
 
-    const isStillActiveZone = latest.activeZoneId === activeZoneId;
-    const nextSafetyAlerts = { ...(latest.safetyAlerts ?? {}) };
-    delete nextSafetyAlerts[activeZoneId];
+      const isStillActiveZone = latest.activeZoneId === activeZoneId;
+      const nextSafetyAlerts = { ...(latest.safetyAlerts ?? {}) };
+      delete nextSafetyAlerts[activeZoneId];
 
-    await saveMobileConfig({
-      ...latest,
-      lastSyncedRevision: isStillActiveZone ? nextRev : latest.lastSyncedRevision,
-      lastSyncedAt: isStillActiveZone ? nowIso : latest.lastSyncedAt,
-      baselineHashes: isStillActiveZone ? nextBaseline : latest.baselineHashes,
-      zoneBaselines: {
-        ...(latest.zoneBaselines ?? {}),
-        [activeZoneId]: nextBaseline,
-      },
-      zones: updatedZones,
-      safetyAlerts: nextSafetyAlerts,
-      googleAuth: {
-        ...latest.googleAuth,
-        driveRootFolderId: rootFolderId,
-        listFileDriveId:
-          activeZoneId === DEFAULT_ZONE_ID ? listFileId : latest.googleAuth.listFileDriveId,
-      },
+      return {
+        ...latest,
+        lanAuthSecret: lanAuthSecret ?? latest.lanAuthSecret ?? null,
+        lastTransferStatus: finalTransferStatus,
+        lastSyncedRevision: isStillActiveZone ? nextRev : latest.lastSyncedRevision,
+        lastSyncedAt: isStillActiveZone ? nowIso : latest.lastSyncedAt,
+        baselineHashes: isStillActiveZone ? nextBaseline : latest.baselineHashes,
+        zoneBaselines: {
+          ...(latest.zoneBaselines ?? {}),
+          [activeZoneId]: nextBaseline,
+        },
+        localFileStatCache: {
+          ...(latest.localFileStatCache ?? {}),
+          [activeZoneId]: nextStatCache,
+        },
+        zones: [...mergedMap.values()],
+        safetyAlerts: nextSafetyAlerts,
+        googleAuth: {
+          ...latest.googleAuth,
+          driveRootFolderId: rootFolderId,
+          listFileDriveId:
+            activeZoneId === DEFAULT_ZONE_ID ? listFileId : latest.googleAuth.listFileDriveId,
+        },
+      };
     });
 
     return {
+      zoneId: activeZoneId,
       summary: {
         reason,
         uploadedCount,
@@ -2011,9 +2625,13 @@ export async function runAndroidSyncNow(
         conflictsCount,
         revision: nextRev,
         completedAt: nowIso,
+        lanFilesCount,
+        cloudFilesCount,
+        transportUsed,
       },
       document: finalDoc,
       uriMap,
+      transferStatus: finalTransferStatus,
     };
   } finally {
     report(null);
