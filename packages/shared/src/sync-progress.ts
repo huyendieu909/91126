@@ -75,6 +75,7 @@ export class SyncProgressTracker {
     relativePath: string,
     expectedBytes: number,
     message: string,
+    transport?: 'LAN' | 'CLOUD',
   ): void {
     const safeExpected = Math.max(0, Math.round(expectedBytes));
     const prev = this.inFlight.get(key);
@@ -90,7 +91,26 @@ export class SyncProgressTracker {
     } else {
       this.inFlight.set(key, { loaded: 0, total: safeExpected });
     }
-    this.emitSnapshot(phase, relativePath, message, 0, safeExpected, 0, true);
+    this.emitSnapshot(
+      phase,
+      relativePath,
+      message,
+      0,
+      safeExpected,
+      0,
+      true,
+      transport,
+    );
+  }
+
+  /**
+   * Đặt lại số byte đã truyền của một tác vụ đang chạy về `0` khi phải thử lại sang peer LAN khác
+   * hoặc fallback về Google Drive, tránh hiển thị tiến độ sai hoặc cộng trùng dung lượng tổng.
+   */
+  public resetTransfer(key: string): void {
+    const prev = this.inFlight.get(key);
+    if (!prev) return;
+    this.inFlight.set(key, { loaded: 0, total: prev.total });
   }
 
   /**
@@ -104,6 +124,7 @@ export class SyncProgressTracker {
     loadedBytes: number,
     totalBytes: number,
     message: string,
+    transport?: 'LAN' | 'CLOUD',
   ): void {
     const prev = this.inFlight.get(key) ?? { loaded: 0, total: 0 };
     const normalizedTotal = totalBytes > 0 ? Math.round(totalBytes) : prev.total;
@@ -132,7 +153,16 @@ export class SyncProgressTracker {
 
     const filePercent =
       effectiveTotal > 0 ? Math.min(100, Math.round((safeLoaded / effectiveTotal) * 100)) : 0;
-    this.emitSnapshot(phase, relativePath, message, safeLoaded, effectiveTotal, filePercent, false);
+    this.emitSnapshot(
+      phase,
+      relativePath,
+      message,
+      safeLoaded,
+      effectiveTotal,
+      filePercent,
+      false,
+      transport,
+    );
   }
 
   /**
@@ -145,6 +175,7 @@ export class SyncProgressTracker {
     relativePath: string,
     message: string,
     fallbackBytes = 0,
+    transport?: 'LAN' | 'CLOUD',
   ): void {
     const prev = this.inFlight.get(key);
     const safeFallback = Math.max(0, Math.round(fallbackBytes));
@@ -163,7 +194,16 @@ export class SyncProgressTracker {
     }
     this.overallCompleted = Math.min(this.overallTotal, this.overallCompleted + 1);
 
-    this.emitSnapshot(phase, relativePath, message, finalTotal, finalTotal, 100, true);
+    this.emitSnapshot(
+      phase,
+      relativePath,
+      message,
+      finalTotal,
+      finalTotal,
+      100,
+      true,
+      transport,
+    );
   }
 
   /**
@@ -215,6 +255,7 @@ export class SyncProgressTracker {
     fileBytesTotal: number,
     filePercent: number,
     forceEmit: boolean,
+    transport?: 'LAN' | 'CLOUD',
   ): void {
     if (!forceEmit) {
       this.lastEmitAt = this.now();
@@ -265,6 +306,7 @@ export class SyncProgressTracker {
       fileBytesDone,
       fileBytesTotal,
       filePercent,
+      ...(transport ? { transport } : {}),
     });
   }
 }

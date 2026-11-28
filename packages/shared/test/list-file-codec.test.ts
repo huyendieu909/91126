@@ -399,4 +399,37 @@ describe('ListFileCodec (serialize, parse & diff)', () => {
     });
     expect(ratio60Eval.triggered).toBe(false);
   });
+
+  it('preserves lanAuthSecret and normalizes lanPeers in zones-registry serialization', () => {
+    const raw = serializeZonesRegistry({
+      updatedAt: '2026-11-26T10:00:00.000Z',
+      lanAuthSecret: '  secret-lan-token-123  ',
+      lanPeers: [
+        {
+          deviceName: 'Linux-PC',
+          endpoints: ['http://192.168.1.10:8384/', 'http://192.168.1.10:8384'],
+          zoneIds: ['default-zone', 'zone-work', 'default-zone'],
+          updatedAt: '2026-11-26T10:00:00.000Z',
+        },
+        {
+          deviceName: '',
+          endpoints: ['http://192.168.1.20:8384'],
+          zoneIds: ['default-zone'],
+          updatedAt: '2026-11-26T10:00:00.000Z',
+        },
+      ],
+      zones: [],
+    });
+
+    const parsed = parseZonesRegistry(raw);
+    expect(parsed.lanAuthSecret).toBe('secret-lan-token-123');
+    expect(parsed.lanPeers).toEqual([
+      {
+        deviceName: 'Linux-PC',
+        endpoints: ['http://192.168.1.10:8384'],
+        zoneIds: ['default-zone', 'zone-work'],
+        updatedAt: '2026-11-26T10:00:00.000Z',
+      },
+    ]);
+  });
 });

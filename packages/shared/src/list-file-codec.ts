@@ -6,6 +6,7 @@ import type {
   ConflictPair,
   FileIndexEntry,
   FileSyncStatus,
+  LanPeerInfo,
   ListFileDiffResult,
   ListFileDocument,
   ZoneDeleteQuorumInfo,
@@ -56,8 +57,45 @@ export function parseZonesRegistry(rawJson: string): ZonesRegistryDocument {
             : [],
         }))
       : [];
+    const lanAuthSecret =
+      typeof parsed.lanAuthSecret === 'string' && parsed.lanAuthSecret.trim()
+        ? parsed.lanAuthSecret.trim()
+        : undefined;
+
+    const lanPeers: LanPeerInfo[] | undefined = Array.isArray(parsed.lanPeers)
+      ? parsed.lanPeers
+          .map((p): LanPeerInfo | null => {
+            if (!p || typeof p.deviceName !== 'string' || !p.deviceName.trim()) {
+              return null;
+            }
+            const rawEndpoints = Array.isArray(p.endpoints) ? p.endpoints : [];
+            const endpoints = Array.from(
+              new Set(
+                rawEndpoints
+                  .map((ep) => String(ep).trim().replace(/\/+$/, ''))
+                  .filter(Boolean),
+              ),
+            );
+            if (endpoints.length === 0) {
+              return null;
+            }
+            const zoneIds = Array.isArray(p.zoneIds)
+              ? Array.from(new Set(p.zoneIds.map((z) => String(z).trim()).filter(Boolean)))
+              : [];
+            return {
+              deviceName: p.deviceName.trim(),
+              endpoints,
+              zoneIds,
+              updatedAt: String(p.updatedAt ?? new Date(0).toISOString()),
+            };
+          })
+          .filter((p): p is LanPeerInfo => p !== null)
+      : undefined;
+
     return {
       updatedAt: String(parsed.updatedAt ?? new Date(0).toISOString()),
+      ...(lanAuthSecret ? { lanAuthSecret } : {}),
+      ...(lanPeers && lanPeers.length > 0 ? { lanPeers } : {}),
       zones,
     };
   } catch {

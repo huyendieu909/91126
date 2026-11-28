@@ -116,9 +116,45 @@ export interface ZoneDeleteQuorumInfo {
   reached: boolean;
 }
 
+/** Chế độ ưu tiên kênh truyền tải file: tự động (ưu tiên LAN), chỉ LAN, hoặc chỉ Google Drive */
+export type TransferModePreference = 'AUTO' | 'LAN_ONLY' | 'CLOUD_ONLY';
+
+/** Kênh truyền tải thực tế đang hoạt động hoặc vừa dùng */
+export type ActiveTransferTransport = 'LAN' | 'CLOUD' | 'MIXED' | 'IDLE';
+
+/** Thông tin địa chỉ mạng LAN của một thiết bị được công bố trong `zones-registry.json` */
+export interface LanPeerInfo {
+  deviceName: string;
+  endpoints: string[];
+  zoneIds: string[];
+  updatedAt: string;
+}
+
+/** Thông tin một thiết bị cùng mạng LAN phản hồi probe thành công kèm độ trễ */
+export interface ReachableLanPeer {
+  deviceName: string;
+  endpoint: string;
+  latencyMs: number;
+  zoneIds: string[];
+}
+
+/** Trạng thái thời gian thực của kênh truyền tải (LAN / Google Drive) */
+export interface TransferRuntimeStatus {
+  preferredMode: TransferModePreference;
+  activeTransport: ActiveTransferTransport;
+  localEndpoints: string[];
+  reachablePeers: ReachableLanPeer[];
+  lastCheckedAt: string | null;
+  lastMessage?: string | null;
+}
+
 /** Tài liệu danh bạ các Vùng Đồng Bộ (`zones-registry.json`) lưu trên Google Drive */
 export interface ZonesRegistryDocument {
   updatedAt: string;
+  /** Khóa bí mật dùng chung để xác thực các yêu cầu truyền file trực tiếp trong mạng LAN */
+  lanAuthSecret?: string;
+  /** Danh sách địa chỉ LAN gần nhất của các thiết bị cùng tài khoản */
+  lanPeers?: LanPeerInfo[];
   zones: SyncZoneMetadata[];
 }
 
@@ -153,13 +189,21 @@ export interface AppConfig {
   activeZoneId?: string | null;
   /** Danh sách các Vùng đồng bộ mà thiết bị biết hoặc đang tham gia */
   zones?: LocalZoneBinding[];
+  /** Tùy chọn kênh truyền tải (Tự động ưu tiên LAN / Chỉ LAN / Chỉ Google Drive) */
+  transferMode?: TransferModePreference;
+  /** Khóa bí mật xác thực truyền file trực tiếp qua mạng LAN (ẩn khỏi PublicAppConfig) */
+  lanAuthSecret?: string | null;
   googleAuth: GoogleAuthInfo;
   telegramBot: TelegramBotConfig;
 }
 
 /** Cấu hình công khai an toàn để gửi ra Web UI / Mobile UI (đã ẩn token/secret) */
-export interface PublicAppConfig extends Omit<AppConfig, 'googleAuth' | 'telegramBot'> {
+export interface PublicAppConfig extends Omit<
+  AppConfig,
+  'googleAuth' | 'telegramBot' | 'lanAuthSecret'
+> {
   isFirstRun: boolean;
+  transferMode: TransferModePreference;
   googleAuth: {
     isConnected: boolean;
     hasClientCredentials: boolean;
@@ -251,6 +295,12 @@ export interface SyncRunSummary {
   conflictsCount: number;
   revision: number;
   completedAt: string;
+  /** Số file được truyền trực tiếp qua mạng LAN trong chu kỳ này */
+  lanFilesCount?: number;
+  /** Số file được truyền qua Google Drive trong chu kỳ này */
+  cloudFilesCount?: number;
+  /** Kênh truyền tải thực tế đã dùng trong chu kỳ này */
+  transportUsed?: ActiveTransferTransport;
 }
 
 /** Các giai đoạn của một chu kỳ đồng bộ */
@@ -282,6 +332,8 @@ export interface SyncProgress {
   fileBytesDone?: number;
   fileBytesTotal?: number;
   filePercent?: number;
+  /** Kênh đang truyền của file hiện tại (LAN nội bộ hoặc Google Drive) */
+  transport?: 'LAN' | 'CLOUD';
 }
 
 /** Tùy chọn khởi tạo bộ theo dõi tiến độ đồng bộ */
@@ -349,4 +401,6 @@ export interface SyncStatusSnapshot {
   lastSummary: SyncRunSummary | null;
   progress: SyncProgress | null;
   safetyAlerts?: ZoneSafetyAlert[];
+  /** Trạng thái kênh truyền tải (LAN / Google Drive) hiện tại */
+  transfer?: TransferRuntimeStatus;
 }

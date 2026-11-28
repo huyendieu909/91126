@@ -141,4 +141,33 @@ describe('formatSyncBytes & SyncProgressTracker (Dual-Bar Progress)', () => {
     expect(events.at(-1)?.phase).toBe('FINALIZING');
     expect(events.at(-1)?.overallPercent).toBe(100);
   });
+
+  it('resetTransfer dua tien do file ve 0 ma khong lam phinh overallBytesTotal khi thu lai peer/fallback', () => {
+    const events: SyncProgress[] = [];
+    let t = 1000;
+    const tracker = new SyncProgressTracker({
+      overallTotal: 1,
+      overallBytesTotal: 1000,
+      throttleMs: 50,
+      now: () => t,
+      onEmit: (p) => events.push(p),
+    });
+
+    tracker.startTransfer('up:video.mp4', 'UPLOADING', 'video.mp4', 1000, 'LAN peer 1', 'LAN');
+    t += 100;
+    tracker.updateTransfer('up:video.mp4', 'UPLOADING', 'video.mp4', 600, 1000, 'LAN peer 1', 'LAN');
+    expect(events.at(-1)?.overallBytesDone).toBe(600);
+
+    // Peer 1 loi -> reset de thu lai qua Cloud
+    tracker.resetTransfer('up:video.mp4');
+    tracker.startTransfer('up:video.mp4', 'UPLOADING', 'video.mp4', 1000, 'Cloud fallback', 'CLOUD');
+    expect(events.at(-1)?.fileBytesDone).toBe(0);
+    expect(events.at(-1)?.overallBytesDone).toBe(0);
+    expect(events.at(-1)?.overallBytesTotal).toBe(1000);
+    expect(events.at(-1)?.transport).toBe('CLOUD');
+
+    tracker.completeTask('up:video.mp4', 'UPLOADING', 'video.mp4', 'Cloud fallback', 1000, 'CLOUD');
+    expect(events.at(-1)?.overallPercent).toBe(100);
+    expect(events.at(-1)?.overallBytesDone).toBe(1000);
+  });
 });
