@@ -346,7 +346,7 @@ export interface SyncProgressTrackerOptions {
 }
 
 /** Loại cảnh báo an toàn vùng đồng bộ */
-export type ZoneSafetyAlertKind = 'MISSING_LOCAL_FOLDER' | 'MASS_DELETE_GUARD';
+export type ZoneSafetyAlertKind = 'MISSING_LOCAL_FOLDER' | 'MASS_DELETE_GUARD' | 'LOW_DISK_SPACE';
 
 /** Hành động người dùng chọn để xử lý cảnh báo an toàn */
 export type ZoneSafetyResolutionAction =
@@ -354,7 +354,8 @@ export type ZoneSafetyResolutionAction =
   | 'REBIND_FOLDER'
   | 'LEAVE_ZONE'
   | 'CONFIRM_REPLACE_DELETE'
-  | 'RESTORE_MISSING_KEEP_NEW';
+  | 'RESTORE_MISSING_KEEP_NEW'
+  | 'RETRY_AFTER_FREE_SPACE';
 
 /** Dữ liệu đầu vào cho bộ kiểm tra xóa hàng loạt (Mass Delete Guard) */
 export interface MassDeleteGuardInput {
@@ -389,6 +390,12 @@ export interface ZoneSafetyAlert {
   addedCount: number;
   sampleMissingPaths: string[];
   sampleAddedPaths: string[];
+  /** Dung lượng bộ nhớ trống còn lại trên thiết bị (byte), dùng cho `LOW_DISK_SPACE` */
+  availableBytes?: number;
+  /** Dung lượng tối thiểu cần có để tiếp tục tải file (byte), dùng cho `LOW_DISK_SPACE` */
+  requiredBytes?: number;
+  /** Danh sách đường dẫn file đang bị tạm hoãn tải về do thiếu dung lượng */
+  blockedPaths?: string[];
 }
 
 /** Ảnh chụp trạng thái đồng bộ hiện tại trả về qua API */
