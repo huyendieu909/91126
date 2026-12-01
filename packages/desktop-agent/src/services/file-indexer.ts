@@ -64,8 +64,13 @@ export class FileIndexer {
     const targetFile = path.join(syncFolderPath, LIST_FILE_NAME);
     const markdown = serializeListFile(doc);
 
-    await fs.writeFile(tmpFile, markdown, 'utf-8');
-    await fs.rename(tmpFile, targetFile);
+    try {
+      await fs.writeFile(tmpFile, markdown, 'utf-8');
+      await fs.rename(tmpFile, targetFile);
+    } catch (err) {
+      await fs.rm(tmpFile, { force: true }).catch(() => undefined);
+      throw err;
+    }
   }
 
   /** Kiểm tra đường dẫn có tồn tại và là thư mục hợp lệ hay không */

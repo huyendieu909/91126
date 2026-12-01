@@ -1303,4 +1303,140 @@ describe('Phase 4: Multi-Device SyncCoordinator (list-file.md + Cloud + Telegram
     expect(zoneAfter?.memberDevices).toContain('Mobile-New');
     expect(zonesUpdatedEvents).toBeGreaterThanOrEqual(1);
   });
+
+  it('Task 6.16 (1): triggers LOW_DISK_SPACE pre-flight, sends Telegram alert once, and auto-resumes when space is freed', async () => {
+    await nodeA.coordinator.syncNow('DISK_1_INIT_A');
+    await nodeB.coordinator.syncNow('DISK_1_INIT_B');
+
+    // Node B chỉ còn 10 MB trống nhưng ngưỡng đệm an toàn là 100 MB
+    let simulatedFreeB = 10 * 1024 * 1024;
+    nodeB.coordinator.setDiskSpaceCheckerForTesting(async () => simulatedFreeB);
+    nodeB.coordinator.setDiskSafetyMarginBytesForTesting(100 * 1024 * 1024);
+
+    await fs.writeFile(path.join(nodeA.syncDir, 'big-need.txt'), 'payload-from-A', 'utf-8');
+    await nodeA.coordinator.syncNow('DISK_1_PUSH_A');
+
+    const tgBefore = telegramMessages.length;
+    await nodeB.coordinator.syncNow('DISK_1_PULL_B_LOW');
+
+    const alertsB1 = nodeB.coordinator.getSafetyAlerts();
+    expect(alertsB1.length).toBe(1);
+    expect(alertsB1[0].kind).toBe('LOW_DISK_SPACE');
+    expect(alertsB1[0].blockedPaths).toContain('big-need.txt');
+    // File chưa được tải về B và chưa ghi ACK cho B
+    await expect(fs.stat(path.join(nodeB.syncDir, 'big-need.txt'))).rejects.toThrow();
+    const tgAfterFirst = telegramMessages.length;
+    expect(tgAfterFirst).toBe(tgBefore + 1);
+    expect(telegramMessages[telegramMessages.length - 1]?.text).toContain('Cảnh Báo Đầy Bộ Nhớ');
+
+    // Chạy poll hoặc sync lại khi vẫn đầy -> KHÔNG spam thêm Telegram
+    await nodeB.coordinator.pollRemoteChangesOnce();
+    await nodeB.coordinator.syncNow('DISK_1_PULL_B_STILL_LOW');
+    expect(telegramMessages.length).toBe(tgAfterFirst);
+
+    // Giải phóng dung lượng trên Node B -> pollRemoteChangesOnce tự động gỡ alert, tải bù & khơi thông Auto-Purge
+    simulatedFreeB = 500 * 1024 * 1024;
+    const resumed = await nodeB.coordinator.pollRemoteChangesOnce();
+    expect(resumed).toBe(true);
+    expect(nodeB.coordinator.getSafetyAlerts()).toEqual([]);
+    const contentB = await fs.readFile(path.join(nodeB.syncDir, 'big-need.txt'), 'utf-8');
+    expect(contentB).toBe('payload-from-A');
+  });
+
+  it('Task 6.16 (2): level-2 LOW_DISK_SPACE still allows uploading local files and runs local deletes before downloads', async () => {
+    await nodeA.coordinator.syncNow('DISK_2_INIT_A');
+    await nodeB.coordinator.syncNow('DISK_2_INIT_B');
+
+    // Tạo file cũ trước để test xóa giải phóng chỗ
+    await fs.writeFile(path.join(nodeA.syncDir, 'old-to-delete.txt'), 'old-content', 'utf-8');
+    await nodeA.coordinator.syncNow('DISK_2_SEED_OLD');
+    await nodeB.coordinator.syncNow('DISK_2_PULL_OLD');
+
+    // Node A xóa file cũ và thêm file mới; Node B tạo 1 file cục bộ mới trong khi còn 20 MB (> 5 MB metadata nhưng < 100 MB margin tải)
+    await fs.rm(path.join(nodeA.syncDir, 'old-to-delete.txt'), { force: true });
+    await fs.writeFile(path.join(nodeA.syncDir, 'new-from-A.txt'), 'new-from-A', 'utf-8');
+    await nodeA.coordinator.syncNow('DISK_2_A_DEL_AND_ADD');
+
+    nodeB.coordinator.setDiskSpaceCheckerForTesting(async () => 20 * 1024 * 1024);
+    nodeB.coordinator.setDiskSafetyMarginBytesForTesting(100 * 1024 * 1024);
+    await fs.writeFile(path.join(nodeB.syncDir, 'created-on-B.txt'), 'upload-even-low-disk', 'utf-8');
+
+    await nodeB.coordinator.syncNow('DISK_2_B_SYNC');
+
+    // File cũ trên B vẫn được xóa trước, file mới của B vẫn được đẩy lên A, chỉ chiều tải new-from-A.txt bị tạm dừng
+    await expect(fs.stat(path.join(nodeB.syncDir, 'old-to-delete.txt'))).rejects.toThrow();
+    await expect(fs.stat(path.join(nodeB.syncDir, 'new-from-A.txt'))).rejects.toThrow();
+    expect(nodeB.coordinator.getSafetyAlerts()[0]?.kind).toBe('LOW_DISK_SPACE');
+
+    await nodeA.coordinator.syncNow('DISK_2_A_PULL_FROM_B');
+    const uploadedOnA = await fs.readFile(path.join(nodeA.syncDir, 'created-on-B.txt'), 'utf-8');
+    expect(uploadedOnA).toBe('upload-even-low-disk');
+  });
+
+  it('Task 6.16 (3): POST /api/lan/file returns HTTP 507 DISK_FULL without leaving lan_rx_*.tmp when receiver is low on disk', async () => {
+    const srvB = await startLanServerForNode(nodeB);
+    try {
+      await nodeB.coordinator.syncNow('DISK_3_INIT');
+      const cfgB = await nodeB.configService.loadConfig();
+      const secretB = cfgB.lanAuthSecret!;
+
+      nodeB.coordinator.setDiskSpaceCheckerForTesting(async () => 5 * 1024 * 1024);
+      nodeB.coordinator.setDiskSafetyMarginBytesForTesting(100 * 1024 * 1024);
+
+      const srcFile = path.join(nodeA.syncDir, 'lan-push-507.txt');
+      await fs.writeFile(srcFile, 'lan-payload', 'utf-8');
+      const { uploadFileToLanPeer } = await import('../src/services/lan-transfer-service.js');
+      const cryptoMod = await import('node:crypto');
+      const sha = cryptoMod.createHash('sha256').update('lan-payload').digest('hex');
+
+      const res = await uploadFileToLanPeer({
+        endpoint: srvB.url,
+        lanAuthSecret: secretB,
+        zoneId: 'default-zone',
+        relativePath: 'lan-push-507.txt',
+        localFilePath: srcFile,
+        sha256: sha,
+        modifiedAt: new Date().toISOString(),
+        updatedBy: 'PC-A',
+      });
+
+      expect(res.ok).toBe(false);
+      expect(res.diskFull).toBe(true);
+      expect(nodeB.coordinator.getSafetyAlerts()[0]?.kind).toBe('LOW_DISK_SPACE');
+
+      // Đảm bảo không còn file lan_rx_*.tmp sót lại
+      const tmpEntries = await fs.readdir(path.join(nodeB.syncDir, '.sync_tmp')).catch(() => []);
+      expect(tmpEntries.filter((n) => n.startsWith('lan_rx_'))).toEqual([]);
+    } finally {
+      await closeHttpServer(srvB.server);
+    }
+  });
+
+  it('Task 6.16 (4): cleans up dl_*.tmp and triggers LOW_DISK_SPACE when Cloud download throws ENOSPC mid-stream', async () => {
+    await nodeA.coordinator.syncNow('DISK_4_INIT_A');
+    await nodeB.coordinator.syncNow('DISK_4_INIT_B');
+
+    await fs.writeFile(path.join(nodeA.syncDir, 'enospc-mid.txt'), 'will-fail-mid-write', 'utf-8');
+    await nodeA.coordinator.syncNow('DISK_4_A_PUSH');
+
+    const origDownload = sharedCloud.downloadFile.bind(sharedCloud);
+    sharedCloud.downloadFile = async (_driveFileId, destPath) => {
+      await fs.mkdir(path.dirname(destPath), { recursive: true });
+      await fs.writeFile(destPath, 'partial-tmp-data', 'utf-8');
+      throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    };
+
+    try {
+      await nodeB.coordinator.syncNow('DISK_4_B_ENOSPC');
+      const alerts = nodeB.coordinator.getSafetyAlerts();
+      expect(alerts.length).toBe(1);
+      expect(alerts[0].kind).toBe('LOW_DISK_SPACE');
+      expect(alerts[0].blockedPaths).toContain('enospc-mid.txt');
+
+      const tmpEntries = await fs.readdir(path.join(nodeB.syncDir, '.sync_tmp')).catch(() => []);
+      expect(tmpEntries.filter((n) => n.startsWith('dl_'))).toEqual([]);
+    } finally {
+      sharedCloud.downloadFile = origDownload;
+    }
+  });
 });

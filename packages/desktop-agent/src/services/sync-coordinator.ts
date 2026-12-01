@@ -13,12 +13,18 @@ import { EventEmitter } from 'node:events';
 import {
   DEFAULT_ZONE_ID,
   DEFAULT_ZONE_NAME,
+  DISK_MIN_METADATA_BYTES,
+  DISK_SAFETY_MARGIN_BYTES,
+  LIST_FILE_NAME,
   SYNC_TMP_DIR_NAME,
   SyncProgressTracker,
   buildZoneSafetyAlertMessage,
+  calculateRequiredDownloadBytes,
   computeZoneDeleteQuorum,
   diffListFiles,
   evaluateMassDeleteGuard,
+  formatDiskBytes,
+  isDiskSpaceError,
   slugifyZoneId,
   type ActiveTransferTransport,
   type ExistingDataStrategy,
@@ -105,6 +111,22 @@ export class SyncCoordinator extends EventEmitter {
   private readonly lanOnlyLastSkippedAt = new Map<string, number>();
   private lastRegistryRefreshAt = 0;
   private lanIdleTimeoutMs = 15_000;
+  private diskSafetyMarginBytes = DISK_SAFETY_MARGIN_BYTES;
+  private readonly diskMinMetadataBytes = DISK_MIN_METADATA_BYTES;
+  private diskSpaceChecker: (targetPath: string) => Promise<number | null> = async (targetPath) => {
+    let cur = path.resolve(targetPath);
+    for (let i = 0; i < 6; i++) {
+      try {
+        const st = await fs.statfs(cur);
+        return Number(st.bavail) * Number(st.bsize);
+      } catch {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+    return null;
+  };
   private activeTransport: ActiveTransferTransport = 'IDLE';
   private lastTransferMessage: string | null = null;
 
@@ -132,11 +154,7 @@ export class SyncCoordinator extends EventEmitter {
       if (this.suppressFolderSwitchEvent) {
         return;
       }
-      if (evt.zoneId) {
-        void this.syncZone(evt.zoneId, 'LOCAL_WATCHER').catch(() => undefined);
-      } else {
-        void this.syncNow('LOCAL_WATCHER').catch(() => undefined);
-      }
+      void this.handleLocalWatcherIndexUpdated(evt).catch(() => undefined);
     };
 
     this.onFolderMissingBound = (evt: FolderMissingEvent) => {
@@ -195,6 +213,7 @@ export class SyncCoordinator extends EventEmitter {
    */
   public startBackgroundSync(intervalMs = 15000): void {
     if (this.bgTimer) return;
+    void this.cleanupStaleTmpFilesForJoinedZones().catch(() => undefined);
     this.bgTimer = setInterval(() => {
       void this.pollRemoteChangesOnce();
     }, intervalMs);
@@ -209,6 +228,194 @@ export class SyncCoordinator extends EventEmitter {
 
   public getSafetyAlerts(): ZoneSafetyAlert[] {
     return [...this.safetyAlerts.values()];
+  }
+
+  public getSafetyAlert(zoneId: string): ZoneSafetyAlert | undefined {
+    return this.safetyAlerts.get(zoneId);
+  }
+
+  /** Cho phép test giả lập dung lượng ổ đĩa trống còn lại (byte). */
+  public setDiskSpaceCheckerForTesting(
+    fn: ((targetPath: string) => Promise<number | null>) | null,
+  ): void {
+    this.diskSpaceChecker =
+      fn ??
+      (async (targetPath) => {
+        let cur = path.resolve(targetPath);
+        for (let i = 0; i < 6; i++) {
+          try {
+            const st = await fs.statfs(cur);
+            return Number(st.bavail) * Number(st.bsize);
+          } catch {
+            const parent = path.dirname(cur);
+            if (parent === cur) break;
+            cur = parent;
+          }
+        }
+        return null;
+      });
+  }
+
+  /** Cho phép test điều chỉnh ngưỡng đệm an toàn khi kiểm tra dung lượng đĩa. */
+  public setDiskSafetyMarginBytesForTesting(bytes: number | null): void {
+    this.diskSafetyMarginBytes = bytes ?? DISK_SAFETY_MARGIN_BYTES;
+  }
+
+  /** Trả về số byte trống hiện tại trên phân vùng chứa `targetPath` (hoặc `null` nếu không đọc được). */
+  public async getFreeDiskBytes(targetPath: string): Promise<number | null> {
+    try {
+      return await this.diskSpaceChecker(targetPath);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Tính số byte trống tối thiểu cần có để tải một file kích thước `fileSizeBytes`. */
+  public getRequiredDownloadBytes(fileSizeBytes: number): number {
+    return calculateRequiredDownloadBytes(fileSizeBytes, {
+      safetyMarginBytes: this.diskSafetyMarginBytes,
+    });
+  }
+
+  /** Dọn các file `.tmp` cũ bị bỏ sót trong `.sync_tmp/` quá `maxAgeMs` (mặc định 1 giờ). */
+  public async cleanupStaleTmpFiles(
+    syncFolderPath: string,
+    maxAgeMs = 60 * 60 * 1000,
+  ): Promise<number> {
+    const tmpDir = path.join(syncFolderPath, SYNC_TMP_DIR_NAME);
+    let entries: string[];
+    try {
+      entries = await fs.readdir(tmpDir);
+    } catch {
+      return 0;
+    }
+    const cutoff = Date.now() - maxAgeMs;
+    let removed = 0;
+    for (const name of entries) {
+      if (!name.endsWith('.tmp')) continue;
+      const fullPath = path.join(tmpDir, name);
+      try {
+        const st = await fs.stat(fullPath);
+        if (st.isFile() && st.mtimeMs <= cutoff) {
+          await fs.rm(fullPath, { force: true });
+          removed += 1;
+        }
+      } catch {
+        // Bỏ qua file vừa bị xóa
+      }
+    }
+    return removed;
+  }
+
+  private async cleanupStaleTmpFilesForJoinedZones(): Promise<void> {
+    const cfg = await this.configService.loadConfig();
+    const dirs = new Set<string>();
+    for (const z of cfg.zones ?? []) {
+      if (z.joined && z.localFolderPath) dirs.add(z.localFolderPath);
+    }
+    if (cfg.syncFolderPath && dirs.size === 0) {
+      dirs.add(cfg.syncFolderPath);
+    }
+    for (const dir of dirs) {
+      await this.cleanupStaleTmpFiles(dir);
+    }
+  }
+
+  /**
+   * Kích hoạt hoặc cập nhật cảnh báo `LOW_DISK_SPACE` cho vùng khi bộ nhớ cục bộ bị đầy.
+   * Chỉ gửi thông báo Telegram và ghi log cảnh báo một lần duy nhất khi mới chuyển sang trạng thái đầy bộ nhớ.
+   */
+  public async reportLowDiskSpace(params: {
+    zoneId: string;
+    zoneName: string;
+    localFolderPath: string;
+    availableBytes: number;
+    requiredBytes: number;
+    blockedPaths: string[];
+    baselineCount?: number;
+  }): Promise<ZoneSafetyAlert> {
+    const prev = this.safetyAlerts.get(params.zoneId);
+    const hadLowDiskBefore = prev?.kind === 'LOW_DISK_SPACE';
+    const mergedBlocked = Array.from(
+      new Set([...(hadLowDiskBefore ? (prev?.blockedPaths ?? []) : []), ...params.blockedPaths]),
+    ).slice(0, 20);
+    const maxRequired = Math.max(
+      params.requiredBytes,
+      hadLowDiskBefore ? (prev?.requiredBytes ?? 0) : 0,
+    );
+    const alert: ZoneSafetyAlert = {
+      zoneId: params.zoneId,
+      zoneName: params.zoneName,
+      localFolderPath: params.localFolderPath,
+      kind: 'LOW_DISK_SPACE',
+      detectedAt: hadLowDiskBefore && prev?.detectedAt ? prev.detectedAt : new Date().toISOString(),
+      message: buildZoneSafetyAlertMessage(
+        'LOW_DISK_SPACE',
+        params.zoneName,
+        params.baselineCount ?? prev?.baselineCount ?? 0,
+        0,
+        0,
+        {
+          availableBytes: params.availableBytes,
+          requiredBytes: maxRequired,
+          blockedPaths: mergedBlocked,
+        },
+      ),
+      baselineCount: params.baselineCount ?? prev?.baselineCount ?? 0,
+      missingCount: 0,
+      addedCount: 0,
+      sampleMissingPaths: [],
+      sampleAddedPaths: [],
+      availableBytes: params.availableBytes,
+      requiredBytes: maxRequired,
+      blockedPaths: mergedBlocked,
+    };
+
+    this.setSafetyAlert(alert);
+
+    if (!hadLowDiskBefore && this.telegramService) {
+      const cfg = await this.configService.loadConfig();
+      const previewFiles = mergedBlocked.slice(0, 3).join(', ');
+      const extraCount = mergedBlocked.length > 3 ? ` (+${mergedBlocked.length - 3} file khác)` : '';
+      const alertText = [
+        `💾 [FolderSync Cảnh Báo Đầy Bộ Nhớ]`,
+        `💻 Thiết bị: ${cfg.deviceName}`,
+        `🌐 Vùng đồng bộ: ${params.zoneName}`,
+        `📉 Còn trống: ${formatDiskBytes(params.availableBytes)} · Cần tối thiểu: ${formatDiskBytes(maxRequired)}`,
+        mergedBlocked.length > 0 ? `⏸️ Đang hoãn tải: ${previewFiles}${extraCount}` : '',
+        `ℹ️ Chỉ tạm dừng tải về trên ${cfg.deviceName}; các máy khác vẫn đồng bộ bình thường. Lưu ý Google Drive sẽ tạm giữ bản trung chuyển cho tới khi giải phóng bộ nhớ hoặc rời vùng.`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      await this.telegramService.sendSystemAlert(alertText);
+    }
+
+    return alert;
+  }
+
+  private async handleLocalWatcherIndexUpdated(evt: IndexUpdatedEvent): Promise<void> {
+    const cfg = await this.configService.loadConfig();
+    const zoneId = evt.zoneId || cfg.activeZoneId || DEFAULT_ZONE_ID;
+    const alert = this.safetyAlerts.get(zoneId);
+    if (alert?.kind === 'LOW_DISK_SPACE' && alert.localFolderPath) {
+      const freeBytes = await this.getFreeDiskBytes(alert.localFolderPath);
+      const neededBytes = alert.requiredBytes ?? this.diskSafetyMarginBytes;
+      if (freeBytes !== null && freeBytes >= neededBytes) {
+        this.clearSafetyAlert(zoneId);
+        this.appendLog(
+          'SUCCESS',
+          'DISK_SPACE_RECOVERED',
+          `💾 Đủ dung lượng trống (${formatDiskBytes(freeBytes)}) cho vùng "${alert.zoneName}" — tự động tiếp tục đồng bộ.`,
+        );
+      } else if (freeBytes !== null && freeBytes < this.diskMinMetadataBytes) {
+        return;
+      }
+    }
+    if (evt.zoneId) {
+      await this.syncZone(evt.zoneId, 'LOCAL_WATCHER');
+    } else {
+      await this.syncNow('LOCAL_WATCHER');
+    }
   }
 
   /**
@@ -248,9 +455,13 @@ export class SyncCoordinator extends EventEmitter {
       prev.kind !== alert.kind ||
       prev.missingCount !== alert.missingCount ||
       prev.addedCount !== alert.addedCount ||
-      prev.baselineCount !== alert.baselineCount;
+      prev.baselineCount !== alert.baselineCount ||
+      prev.availableBytes !== alert.availableBytes ||
+      prev.requiredBytes !== alert.requiredBytes ||
+      (prev.blockedPaths?.length ?? 0) !== (alert.blockedPaths?.length ?? 0);
+    const kindChanged = !prev || prev.kind !== alert.kind;
     this.safetyAlerts.set(alert.zoneId, alert);
-    if (changed) {
+    if (kindChanged || (changed && alert.kind !== 'LOW_DISK_SPACE')) {
       this.appendLog('WARN', 'SAFETY_GUARD_PAUSED', `🛡️ ${alert.message}`);
     }
     this.emit('safetyAlertChanged', this.getSafetyAlerts());
@@ -388,6 +599,21 @@ export class SyncCoordinator extends EventEmitter {
         if (existingAlert?.kind === 'MISSING_LOCAL_FOLDER') {
           this.clearSafetyAlert(target.zoneId);
           await this.folderWatcher.reattachZoneWatcher(target.zoneId, target.localFolderPath);
+        } else if (existingAlert?.kind === 'LOW_DISK_SPACE') {
+          // Tự động phục hồi (Auto-Resume) ngay khi bộ nhớ trống đã đạt ngưỡng cần thiết
+          const freeBytes = await this.getFreeDiskBytes(target.localFolderPath);
+          const neededBytes = existingAlert.requiredBytes ?? this.diskSafetyMarginBytes;
+          if (freeBytes !== null && freeBytes >= neededBytes) {
+            this.clearSafetyAlert(target.zoneId);
+            this.appendLog(
+              'SUCCESS',
+              'DISK_SPACE_RECOVERED',
+              `💾 Đủ dung lượng trống (${formatDiskBytes(freeBytes)}) cho vùng "${target.zoneName}" — tự động tiếp tục đồng bộ.`,
+            );
+            await this.syncZone(target.zoneId, 'DISK_SPACE_RECOVERED');
+            triggered = true;
+            continue;
+          }
         }
       }
 
@@ -2041,6 +2267,40 @@ export class SyncCoordinator extends EventEmitter {
       };
     }
 
+    if (action === 'RETRY_AFTER_FREE_SPACE') {
+      const prevAlert = this.safetyAlerts.get(zoneId);
+      if (localFolderPath) {
+        const freeBytes = await this.getFreeDiskBytes(localFolderPath);
+        const neededBytes = prevAlert?.requiredBytes ?? this.diskSafetyMarginBytes;
+        if (freeBytes !== null && freeBytes < neededBytes) {
+          await this.reportLowDiskSpace({
+            zoneId,
+            zoneName: zone?.zoneName || prevAlert?.zoneName || zoneId,
+            localFolderPath,
+            availableBytes: freeBytes,
+            requiredBytes: neededBytes,
+            blockedPaths: prevAlert?.blockedPaths ?? [],
+            baselineCount: prevAlert?.baselineCount,
+          });
+          return {
+            alertCleared: false,
+            zones: cfg.zones ?? [],
+            summary: null,
+            safetyAlerts: this.getSafetyAlerts(),
+          };
+        }
+      }
+      this.clearSafetyAlert(zoneId);
+      const summary = await this.syncZone(zoneId, 'SAFETY_RETRY_DISK_SPACE');
+      const finalCfg = await this.configService.loadConfig();
+      return {
+        alertCleared: !this.hasSafetyAlert(zoneId),
+        zones: finalCfg.zones ?? [],
+        summary,
+        safetyAlerts: this.getSafetyAlerts(),
+      };
+    }
+
     if (action === 'RESTORE_MISSING_KEEP_NEW') {
       if (!localFolderPath) {
         throw new Error(`Vùng "${zoneId}" chưa có đường dẫn thư mục để khôi phục.`);
@@ -2307,7 +2567,10 @@ export class SyncCoordinator extends EventEmitter {
         };
       }
     }
-    this.clearSafetyAlert(zoneId);
+    const prevZoneAlert = this.safetyAlerts.get(zoneId);
+    if (prevZoneAlert && prevZoneAlert.kind !== 'LOW_DISK_SPACE') {
+      this.clearSafetyAlert(zoneId);
+    }
 
     this.setProgress('PREPARING', 0, 0, null, 'Đang tính toán thay đổi cần đồng bộ...');
 
@@ -2583,10 +2846,81 @@ export class SyncCoordinator extends EventEmitter {
       }
     }
 
-    // 4B. Download files missing or updated on remote (ưu tiên LAN Direct, fallback Google Drive hoặc @NEED_UPLOAD)
+    // 4B. Delete local files marked DELETED on remote FIRST to free disk space before downloading new files
+    for (const remoteDel of diff.toDeleteLocally) {
+      const targetFullPath = path.join(syncFolderPath, ...remoteDel.relativePath.split('/'));
+      await this.folderWatcher.withWriteLock(remoteDel.relativePath, async () => {
+        await fs.rm(targetFullPath, { force: true });
+      });
+      const nextDelSynced = Array.from(
+        new Set([...(remoteDel.syncedDevices ?? [remoteDel.updatedBy]), deviceName]),
+      );
+      finalEntriesMap.set(remoteDel.relativePath, {
+        ...remoteDel,
+        syncedDevices: nextDelSynced,
+      });
+      deletedLocallyPaths.push(remoteDel.relativePath);
+      tracker.completeTask(
+        `del-local:${remoteDel.relativePath}`,
+        'DELETING',
+        remoteDel.relativePath,
+        'Đang dọn file đã xóa từ xa...',
+        0,
+      );
+      this.appendLog(
+        'INFO',
+        'DELETE_LOCAL',
+        `Đã xóa file nội bộ "${remoteDel.relativePath}" (theo lệnh xóa từ ${remoteDel.updatedBy}).`,
+      );
+    }
+
+    // 4C. Download files missing or updated on remote (ưu tiên LAN Direct, fallback Google Drive hoặc @NEED_UPLOAD)
+    let diskFullDetected: {
+      availableBytes: number;
+      requiredBytes: number;
+      blockedPaths: string[];
+    } | null = null;
+    const recordDiskFull = (availableBytes: number, requiredBytes: number, relPath: string) => {
+      if (!diskFullDetected) {
+        diskFullDetected = { availableBytes, requiredBytes, blockedPaths: [relPath] };
+      } else {
+        diskFullDetected.availableBytes = Math.min(diskFullDetected.availableBytes, availableBytes);
+        diskFullDetected.requiredBytes = Math.max(diskFullDetected.requiredBytes, requiredBytes);
+        diskFullDetected.blockedPaths.push(relPath);
+      }
+    };
+
     await this.runWithConcurrency(diff.toDownload, this.transferConcurrency, async (remoteEntry) => {
       const dlKey = `dl:${remoteEntry.relativePath}`;
       const expectedBytes = remoteEntry.size ?? 0;
+
+      if (diskFullDetected) {
+        diskFullDetected.blockedPaths.push(remoteEntry.relativePath);
+        tracker.resetTransfer(dlKey);
+        tracker.completeTask(
+          dlKey,
+          'DOWNLOADING',
+          remoteEntry.relativePath,
+          'Tạm dừng tải (đầy bộ nhớ)',
+          0,
+        );
+        return;
+      }
+
+      const requiredBytes = this.getRequiredDownloadBytes(expectedBytes);
+      const freeBytesBefore = await this.getFreeDiskBytes(syncFolderPath);
+      if (freeBytesBefore !== null && freeBytesBefore < requiredBytes) {
+        recordDiskFull(freeBytesBefore, requiredBytes, remoteEntry.relativePath);
+        tracker.resetTransfer(dlKey);
+        tracker.completeTask(
+          dlKey,
+          'DOWNLOADING',
+          remoteEntry.relativePath,
+          'Tạm dừng tải (đầy bộ nhớ)',
+          0,
+        );
+        return;
+      }
 
       // Thử tải trực tiếp từ máy cùng mạng LAN nếu chế độ không phải CLOUD_ONLY
       if (preferredMode !== 'CLOUD_ONLY' && lanAuthSecret && zoneLanPeers.length > 0) {
@@ -2610,35 +2944,40 @@ export class SyncCoordinator extends EventEmitter {
             const tmpFilePath = path.join(tmpDir, `dl_${crypto.randomUUID()}.tmp`);
             const finalFilePath = path.join(syncFolderPath, ...normalizedRelPath.split('/'));
 
-            await downloadFileFromLanPeer({
-              endpoint: peer.endpoint,
-              lanAuthSecret,
-              zoneId,
-              relativePath: normalizedRelPath,
-              destinationPath: tmpFilePath,
-              expectedSha256: remoteEntry.sha256,
-              idleTimeoutMs: this.lanIdleTimeoutMs,
-              onProgress: (loaded, total) => {
-                tracker.updateTransfer(
-                  dlKey,
-                  'DOWNLOADING',
-                  remoteEntry.relativePath,
-                  loaded,
-                  total > 0 ? total : expectedBytes,
-                  lanDlMsg,
-                  'LAN',
-                );
-              },
-            });
+            try {
+              await downloadFileFromLanPeer({
+                endpoint: peer.endpoint,
+                lanAuthSecret,
+                zoneId,
+                relativePath: normalizedRelPath,
+                destinationPath: tmpFilePath,
+                expectedSha256: remoteEntry.sha256,
+                idleTimeoutMs: this.lanIdleTimeoutMs,
+                onProgress: (loaded, total) => {
+                  tracker.updateTransfer(
+                    dlKey,
+                    'DOWNLOADING',
+                    remoteEntry.relativePath,
+                    loaded,
+                    total > 0 ? total : expectedBytes,
+                    lanDlMsg,
+                    'LAN',
+                  );
+                },
+              });
 
-            await this.folderWatcher.withWriteLock(remoteEntry.relativePath, async () => {
-              await fs.mkdir(path.dirname(finalFilePath), { recursive: true });
-              await fs.rename(tmpFilePath, finalFilePath);
-              const mtimeDate = new Date(remoteEntry.modifiedAt);
-              if (!Number.isNaN(mtimeDate.getTime())) {
-                await fs.utimes(finalFilePath, mtimeDate, mtimeDate);
-              }
-            });
+              await this.folderWatcher.withWriteLock(remoteEntry.relativePath, async () => {
+                await fs.mkdir(path.dirname(finalFilePath), { recursive: true });
+                await fs.rename(tmpFilePath, finalFilePath);
+                const mtimeDate = new Date(remoteEntry.modifiedAt);
+                if (!Number.isNaN(mtimeDate.getTime())) {
+                  await fs.utimes(finalFilePath, mtimeDate, mtimeDate);
+                }
+              });
+            } catch (writeErr) {
+              await fs.rm(tmpFilePath, { force: true }).catch(() => undefined);
+              throw writeErr;
+            }
 
             const nextSynced = Array.from(
               new Set([...(remoteEntry.syncedDevices ?? [remoteEntry.updatedBy]), deviceName]),
@@ -2664,7 +3003,21 @@ export class SyncCoordinator extends EventEmitter {
               `⚡ Đã tải trực tiếp qua LAN "${remoteEntry.relativePath}" từ ${peer.deviceName}.`,
             );
             return;
-          } catch {
+          } catch (err) {
+            if (isDiskSpaceError(err)) {
+              const curFree = (await this.getFreeDiskBytes(syncFolderPath)) ?? 0;
+              recordDiskFull(curFree, requiredBytes, remoteEntry.relativePath);
+              tracker.resetTransfer(dlKey);
+              tracker.completeTask(
+                dlKey,
+                'DOWNLOADING',
+                remoteEntry.relativePath,
+                'Tạm dừng tải (đầy bộ nhớ)',
+                0,
+                'LAN',
+              );
+              return;
+            }
             // Peer lỗi/timeout -> xóa cache probe để lượt sau quét lại, rồi thử peer tiếp hoặc fallback Drive
             this.invalidateLanProbeCache();
           }
@@ -2722,20 +3075,38 @@ export class SyncCoordinator extends EventEmitter {
       tracker.resetTransfer(dlKey);
       tracker.startTransfer(dlKey, 'DOWNLOADING', remoteEntry.relativePath, expectedBytes, dlMessage, 'CLOUD');
 
-      // Bọc `withWriteLock` để FolderWatcher bỏ qua sự kiện ghi/xóa do chính engine thực hiện, chống vòng lặp sync.
-      await this.folderWatcher.withWriteLock(remoteEntry.relativePath, async () => {
-        await this.downloadEntryAtomically(syncFolderPath, remoteEntry, (loaded, total) => {
-          tracker.updateTransfer(
+      try {
+        // Bọc `withWriteLock` để FolderWatcher bỏ qua sự kiện ghi/xóa do chính engine thực hiện, chống vòng lặp sync.
+        await this.folderWatcher.withWriteLock(remoteEntry.relativePath, async () => {
+          await this.downloadEntryAtomically(syncFolderPath, remoteEntry, (loaded, total) => {
+            tracker.updateTransfer(
+              dlKey,
+              'DOWNLOADING',
+              remoteEntry.relativePath,
+              loaded,
+              total > 0 ? total : expectedBytes,
+              dlMessage,
+              'CLOUD',
+            );
+          });
+        });
+      } catch (err) {
+        if (isDiskSpaceError(err)) {
+          const curFree = (await this.getFreeDiskBytes(syncFolderPath)) ?? 0;
+          recordDiskFull(curFree, requiredBytes, remoteEntry.relativePath);
+          tracker.resetTransfer(dlKey);
+          tracker.completeTask(
             dlKey,
             'DOWNLOADING',
             remoteEntry.relativePath,
-            loaded,
-            total > 0 ? total : expectedBytes,
-            dlMessage,
+            'Tạm dừng tải (đầy bộ nhớ)',
+            0,
             'CLOUD',
           );
-        });
-      });
+          return;
+        }
+        throw err;
+      }
       const nextSynced = Array.from(
         new Set([...(remoteEntry.syncedDevices ?? [remoteEntry.updatedBy]), deviceName]),
       );
@@ -2754,31 +3125,27 @@ export class SyncCoordinator extends EventEmitter {
       );
     });
 
-    // 4C. Delete local files marked DELETED on remote
-    for (const remoteDel of diff.toDeleteLocally) {
-      const targetFullPath = path.join(syncFolderPath, ...remoteDel.relativePath.split('/'));
-      await this.folderWatcher.withWriteLock(remoteDel.relativePath, async () => {
-        await fs.rm(targetFullPath, { force: true });
+    if (diskFullDetected) {
+      const detected: {
+        availableBytes: number;
+        requiredBytes: number;
+        blockedPaths: string[];
+      } = diskFullDetected;
+      await this.reportLowDiskSpace({
+        zoneId,
+        zoneName: zoneNameForGuard,
+        localFolderPath: syncFolderPath,
+        availableBytes: detected.availableBytes,
+        requiredBytes: detected.requiredBytes,
+        blockedPaths: detected.blockedPaths,
+        baselineCount: Object.keys(baselineHashes).length,
       });
-      const nextDelSynced = Array.from(
-        new Set([...(remoteDel.syncedDevices ?? [remoteDel.updatedBy]), deviceName]),
-      );
-      finalEntriesMap.set(remoteDel.relativePath, {
-        ...remoteDel,
-        syncedDevices: nextDelSynced,
-      });
-      deletedLocallyPaths.push(remoteDel.relativePath);
-      tracker.completeTask(
-        `del-local:${remoteDel.relativePath}`,
-        'DELETING',
-        remoteDel.relativePath,
-        'Đang dọn file đã xóa từ xa...',
-        0,
-      );
+    } else if (prevZoneAlert?.kind === 'LOW_DISK_SPACE') {
+      this.clearSafetyAlert(zoneId);
       this.appendLog(
-        'INFO',
-        'DELETE_LOCAL',
-        `Đã xóa file nội bộ "${remoteDel.relativePath}" (theo lệnh xóa từ ${remoteDel.updatedBy}).`,
+        'SUCCESS',
+        'DISK_SPACE_RECOVERED',
+        `💾 Đủ dung lượng trống cho vùng "${zoneNameForGuard}" — đã tự động tiếp tục tải file bình thường.`,
       );
     }
 
@@ -2849,6 +3216,12 @@ export class SyncCoordinator extends EventEmitter {
             if (res.ok) {
               lanDelivered.push(peer.deviceName);
               knownDevicesSet.add(peer.deviceName);
+            } else if (res.diskFull) {
+              this.appendLog(
+                'WARN',
+                'LAN_PEER_DISK_FULL',
+                `💾 Máy nhận "${peer.deviceName}" đang đầy bộ nhớ — chưa thể gửi trực tiếp "${localEntry.relativePath}" qua LAN.`,
+              );
             } else if (res.conflict) {
               this.appendLog(
                 'INFO',
@@ -3055,6 +3428,12 @@ export class SyncCoordinator extends EventEmitter {
                 if (res.ok) {
                   lanDelivered.push(peer.deviceName);
                   knownDevicesSet.add(peer.deviceName);
+                } else if (res.diskFull) {
+                  this.appendLog(
+                    'WARN',
+                    'LAN_PEER_DISK_FULL',
+                    `💾 Máy nhận "${peer.deviceName}" đang đầy bộ nhớ — chưa thể cấp lại "${entry.relativePath}" qua LAN.`,
+                  );
                 }
               } catch {
                 // Fallback sang Google Drive bên dưới
@@ -3292,7 +3671,28 @@ export class SyncCoordinator extends EventEmitter {
       }
     }
 
-    await this.fileIndexer.writeLocalListFile(syncFolderPath, finalDoc);
+    const freeBeforeMetadata = await this.getFreeDiskBytes(syncFolderPath);
+    if (freeBeforeMetadata !== null && freeBeforeMetadata < this.diskMinMetadataBytes) {
+      this.appendLog(
+        'WARN',
+        'SKIP_LOCAL_METADATA_LOW_DISK',
+        `💾 Bộ nhớ trống quá thấp (${formatDiskBytes(freeBeforeMetadata)}) — tạm bỏ qua ghi ${LIST_FILE_NAME} cục bộ để bảo vệ chỉ mục cũ.`,
+      );
+    } else {
+      try {
+        await this.fileIndexer.writeLocalListFile(syncFolderPath, finalDoc);
+      } catch (err) {
+        if (isDiskSpaceError(err)) {
+          this.appendLog(
+            'WARN',
+            'SKIP_LOCAL_METADATA_LOW_DISK',
+            `💾 Hết bộ nhớ khi ghi ${LIST_FILE_NAME} cục bộ — giữ nguyên bản cũ.`,
+          );
+        } else {
+          throw err;
+        }
+      }
+    }
 
     // Chỉ đưa vào `baselineHashes` những file mà máy này thực sự đang giữ trên đĩa (`hasFileLocally`),
     // tránh hiểu nhầm ở chu kỳ sau rằng file chưa kịp tải về đã bị người dùng xóa.
@@ -3423,13 +3823,18 @@ export class SyncCoordinator extends EventEmitter {
     const tmpFilePath = path.join(tmpDir, `dl_${crypto.randomUUID()}.tmp`);
     const finalFilePath = path.join(syncFolderPath, ...normalizedRelPath.split('/'));
 
-    await this.cloudProvider.downloadFile(entry.driveFileId, tmpFilePath, onProgress);
-    await fs.mkdir(path.dirname(finalFilePath), { recursive: true });
-    await fs.rename(tmpFilePath, finalFilePath);
+    try {
+      await this.cloudProvider.downloadFile(entry.driveFileId, tmpFilePath, onProgress);
+      await fs.mkdir(path.dirname(finalFilePath), { recursive: true });
+      await fs.rename(tmpFilePath, finalFilePath);
 
-    const mtimeDate = new Date(entry.modifiedAt);
-    if (!Number.isNaN(mtimeDate.getTime())) {
-      await fs.utimes(finalFilePath, mtimeDate, mtimeDate);
+      const mtimeDate = new Date(entry.modifiedAt);
+      if (!Number.isNaN(mtimeDate.getTime())) {
+        await fs.utimes(finalFilePath, mtimeDate, mtimeDate);
+      }
+    } catch (err) {
+      await fs.rm(tmpFilePath, { force: true }).catch(() => undefined);
+      throw err;
     }
   }
 
@@ -3466,7 +3871,12 @@ export class SyncCoordinator extends EventEmitter {
   private async saveSyncState(state: PersistedSyncState): Promise<void> {
     await fs.mkdir(path.dirname(this.stateFilePath), { recursive: true });
     const tmp = `${this.stateFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(state, null, 2), 'utf-8');
-    await fs.rename(tmp, this.stateFilePath);
+    try {
+      await fs.writeFile(tmp, JSON.stringify(state, null, 2), 'utf-8');
+      await fs.rename(tmp, this.stateFilePath);
+    } catch (err) {
+      await fs.rm(tmp, { force: true }).catch(() => undefined);
+      throw err;
+    }
   }
 }

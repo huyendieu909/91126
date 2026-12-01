@@ -350,7 +350,12 @@ export class ConfigService {
     const dir = path.dirname(this.configPath);
     await fs.mkdir(dir, { recursive: true });
     const tmpPath = `${this.configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(config, null, 2), 'utf-8');
-    await fs.rename(tmpPath, this.configPath);
+    try {
+      await fs.writeFile(tmpPath, JSON.stringify(config, null, 2), 'utf-8');
+      await fs.rename(tmpPath, this.configPath);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
   }
 }
