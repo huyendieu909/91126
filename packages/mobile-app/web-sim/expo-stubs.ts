@@ -101,6 +101,11 @@ export async function getContentUriAsync(uri: string): Promise<string> {
   return uri;
 }
 
+/** Stub `FileSystem.getFreeDiskStorageAsync` (mặc định giả lập 10 GB trống trên trình duyệt). */
+export async function getFreeDiskStorageAsync(): Promise<number> {
+  return 10 * 1024 * 1024 * 1024;
+}
+
 export const CryptoDigestAlgorithm = {
   SHA256: 'SHA-256',
 } as const;

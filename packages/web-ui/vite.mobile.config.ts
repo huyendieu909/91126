@@ -240,6 +240,25 @@ function mobileDevFsPlugin(): Plugin {
             return;
           }
 
+          if (req.method === 'GET' && route === 'free-space') {
+            const dirParam = parsedUrl.searchParams.get('dir') || os.tmpdir();
+            let cur = path.resolve(dirParam);
+            let freeBytes: number | null = null;
+            for (let i = 0; i < 6; i++) {
+              try {
+                const st = await fs.statfs(cur);
+                freeBytes = Number(st.bavail) * Number(st.bsize);
+                break;
+              } catch {
+                const parent = path.dirname(cur);
+                if (parent === cur) break;
+                cur = parent;
+              }
+            }
+            sendJson(res, 200, { freeBytes });
+            return;
+          }
+
           if (req.method === 'GET' && route === 'read') {
             const dir = path.resolve(parsedUrl.searchParams.get('dir') || '');
             const relPath = parsedUrl.searchParams.get('relPath') || '';

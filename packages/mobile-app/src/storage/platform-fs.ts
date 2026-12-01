@@ -915,6 +915,32 @@ export async function downloadUrlAsBase64(
   }
 }
 
+/** Trả về dung lượng bộ nhớ trống còn lại (byte) trên thiết bị, hoặc `null` nếu không đọc được. */
+export async function getPlatformFreeDiskBytes(directoryUri: string): Promise<number | null> {
+  if (isWebSimulator()) {
+    try {
+      const dir = extractLinuxPathFromDevUri(directoryUri);
+      const res = await fetch(
+        `/__mobile_dev_fs/free-space?dir=${encodeURIComponent(dir || '')}`,
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as { freeBytes?: number | null };
+      return typeof data.freeBytes === 'number' && Number.isFinite(data.freeBytes)
+        ? data.freeBytes
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    const free = await FileSystem.getFreeDiskStorageAsync();
+    return typeof free === 'number' && Number.isFinite(free) ? free : null;
+  } catch {
+    return null;
+  }
+}
+
 const LAN_AUTH_HEADER = 'x-foldersync-lan-token';
 
 /**
@@ -1037,7 +1063,7 @@ export async function uploadBase64ToLanPeer(params: {
   expectedFileBytes?: number;
   idleTimeoutMs?: number;
   onProgress?: (loadedBytes: number, totalBytes: number) => void;
-}): Promise<{ ok: boolean; conflict?: boolean }> {
+}): Promise<{ ok: boolean; conflict?: boolean; diskFull?: boolean }> {
   const idleTimeoutMs = params.idleTimeoutMs ?? 15_000;
   const base = params.endpoint.replace(/\/+$/, '');
   const baseParam = params.baseSha256 ? `&baseSha256=${encodeURIComponent(params.baseSha256)}` : '';
@@ -1111,6 +1137,9 @@ export async function uploadBase64ToLanPeer(params: {
       if (upRes.status === 409) {
         return { ok: false, conflict: true };
       }
+      if (upRes.status === 507) {
+        return { ok: false, diskFull: true };
+      }
       if (upRes.status >= 200 && upRes.status < 300) {
         params.onProgress?.(targetTotal, targetTotal);
         return { ok: true };
@@ -1136,7 +1165,7 @@ export async function uploadBase64ToLanPeer(params: {
 
   if (typeof XMLHttpRequest !== 'undefined') {
     params.onProgress?.(0, targetTotal);
-    return new Promise<{ ok: boolean; conflict?: boolean }>((resolve, reject) => {
+    return new Promise<{ ok: boolean; conflict?: boolean; diskFull?: boolean }>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       let idleTimer: ReturnType<typeof setTimeout> | null = null;
       const clearIdle = () => {
@@ -1168,6 +1197,10 @@ export async function uploadBase64ToLanPeer(params: {
         clearIdle();
         if (xhr.status === 409) {
           resolve({ ok: false, conflict: true });
+          return;
+        }
+        if (xhr.status === 507) {
+          resolve({ ok: false, diskFull: true });
           return;
         }
         if (xhr.status >= 200 && xhr.status < 300) {
@@ -1204,6 +1237,9 @@ export async function uploadBase64ToLanPeer(params: {
     });
     if (res.status === 409) {
       return { ok: false, conflict: true };
+    }
+    if (res.status === 507) {
+      return { ok: false, diskFull: true };
     }
     if (!res.ok) {
       throw new Error(`Đẩy file qua LAN thất bại (HTTP ${res.status}).`);
@@ -1399,7 +1435,7 @@ export async function pickAndCopyFilesToSyncFolder(options: {
   const docRes = await DocumentPicker.getDocumentAsync({
     type: mimeFilter,
     multiple: true,
-    copyToCacheDirectory: true,
+    copyToCacheDirectory: false,
   });
   if (docRes.canceled || !docRes.assets || docRes.assets.length === 0) {
     return [];
@@ -1452,11 +1488,19 @@ export async function pickAndCopyFilesToSyncFolder(options: {
       } catch {
         const safeBase = relPath.split('/').pop() || 'file';
         const tmpUri = `${FileSystem.cacheDirectory ?? ''}pick_${Date.now()}_${safeBase}`;
-        await FileSystem.copyAsync({ from: asset.uri, to: tmpUri });
         try {
+          await FileSystem.copyAsync({ from: asset.uri, to: tmpUri });
           b64 = await FileSystem.readAsStringAsync(tmpUri, {
             encoding: FileSystem.EncodingType.Base64,
           });
+        } catch {
+          // Fallback cuối cho Expo Go / Android OEM khi SAF chặn FileSystem: đọc luồng content:// qua fetch()
+          const res = await fetch(asset.uri);
+          if (!res.ok) {
+            throw new Error(`Không thể đọc file "${safeBase}" (HTTP ${res.status}).`);
+          }
+          const buf = await res.arrayBuffer();
+          b64 = uint8ArrayToBase64(new Uint8Array(buf));
         } finally {
           await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => undefined);
         }
