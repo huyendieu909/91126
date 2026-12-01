@@ -58,7 +58,6 @@ import {
   downloadFromLanPeerAsBase64,
   downloadUrlAsBase64,
   getBase64ByteLength,
-  isWebSimulator,
   probeMobileLanPeers,
   readPlatformFileBase64,
   recreatePlatformDirectory,
@@ -1979,7 +1978,7 @@ export async function runAndroidSyncNow(
       }
 
       const requiredBytes = calculateRequiredDownloadBytes(expectedBytes, {
-        multiplier: isWebSimulator() ? 1 : 2,
+        multiplier: 2,
       });
       const freeBytesBefore = await getPlatformFreeDiskBytes(syncDirectoryUri);
       if (freeBytesBefore !== null && freeBytesBefore < requiredBytes) {
@@ -2172,17 +2171,6 @@ export async function runAndroidSyncNow(
 
       const lanDelivered: string[] = [];
       if (preferredMode !== 'CLOUD_ONLY' && lanAuthSecret && zoneLanPeers.length > 0) {
-        if (isWebSimulator()) {
-          try {
-            const b64 = await getBase64Once();
-            await yieldToUi();
-            predecodedBytes = base64ToUint8Array(b64);
-          } catch {
-            // M6: File vừa bị người dùng xóa/đổi tên trong lúc sync nền -> bỏ qua an toàn
-            tracker.completeTask(upKey, 'UPLOADING', loc.relativePath, 'Bỏ qua file vừa thay đổi', 0);
-            return;
-          }
-        }
         for (const peer of zoneLanPeers) {
           const lanUpMsg = `⚡ Đang gửi qua LAN tới ${peer.deviceName}...`;
           tracker.resetTransfer(upKey);
@@ -2328,13 +2316,6 @@ export async function runAndroidSyncNow(
           const lanDelivered: string[] = [];
           const existingSynced = new Set(entry.syncedDevices ?? []);
           if (preferredMode !== 'CLOUD_ONLY' && lanAuthSecret && zoneLanPeers.length > 0) {
-            if (isWebSimulator()) {
-              try {
-                predecodedBytes = base64ToUint8Array(await getReupB64());
-              } catch {
-                continue;
-              }
-            }
             for (const peer of zoneLanPeers) {
               if (existingSynced.has(peer.deviceName)) continue;
               const lanReMsg = `⚡ Đang cấp lại qua LAN cho ${peer.deviceName}...`;

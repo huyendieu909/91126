@@ -170,7 +170,7 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
 
 let configWriteChain: Promise<void> = Promise.resolve();
 
-/** Ghi toàn bộ `MobileAppState` xuống file JSON cục bộ (hoặc `localStorage` trên Web Simulator). */
+/** Ghi toàn bộ `MobileAppState` xuống file JSON cục bộ. */
 export async function saveMobileConfig(nextState: MobileAppState): Promise<void> {
   await writeRawMobileConfigJson(JSON.stringify(nextState, null, 2));
 }

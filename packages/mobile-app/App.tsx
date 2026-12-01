@@ -1,6 +1,5 @@
 /**
- * Giao diện chính của ứng dụng FolderSync Mobile (React Native / Expo),
- * đồng thời chạy trực tiếp trong Android Dev Simulator trên trình duyệt qua `rn-web-shim`.
+ * Giao diện chính của ứng dụng FolderSync Mobile (React Native / Expo).
  * Bao gồm: chuyển vùng tức thì, trình duyệt file theo thư mục/tất cả, xem/sửa ảnh & text in-app,
  * Dual-Bar Progress, Safety Guard, quản lý đa vùng & thành viên, và cài đặt Google/Telegram.
  */
@@ -68,7 +67,6 @@ import {
   deletePlatformFile,
   getMimeTypeFromFileName,
   getPlatformFreeDiskBytes,
-  isWebSimulator,
   openPlatformFileExternal,
   pickAndCopyFilesToSyncFolder,
   readPlatformFileBase64,
@@ -79,16 +77,10 @@ import {
   type MessengerUploadKind,
 } from './src/storage/platform-fs';
 
-/** Chuyển đổi SAF URI hoặc `devfs://` URI thành đường dẫn dễ đọc cho người dùng trên UI. */
+/** Chuyển đổi SAF URI thành đường dẫn dễ đọc cho người dùng trên UI. */
 function formatDisplayFolderPath(rawUri: string | null): string {
   if (!rawUri) return 'Chưa chọn thư mục';
   const decoded = decodeURIComponent(rawUri);
-  if (decoded.startsWith('devfs://')) {
-    return decoded.slice('devfs://'.length);
-  }
-  if (decoded.startsWith('dev-fs://')) {
-    return decoded.slice('dev-fs://'.length);
-  }
   const treeIdx = decoded.indexOf('/tree/');
   if (treeIdx >= 0) {
     const afterTree = decoded.slice(treeIdx + 6);
@@ -1620,7 +1612,7 @@ export default function App() {
                 }
               >
                 <Text style={[styles.primaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
-                  {isWebSimulator() ? '🔄 Tạo lại & Khôi phục' : '📂 Chọn lại & Khôi phục'}
+                  📂 Chọn lại & Khôi phục
                 </Text>
               </TouchableOpacity>
               <TouchableOpacity
