@@ -1,6 +1,6 @@
 # Chi Tiết Phase 6: Tiến Độ Đồng Bộ 2 Thanh (Dual-Bar Progress), Lệnh Ngắn Mobile Expo & Đồng Bộ Tài Liệu
 
-> **Trạng thái**: ✅ Đã hoàn thành toàn bộ Phase 6 (`Task 6.1` -> `Task 6.15`)
+> **Trạng thái**: ✅ Đã hoàn thành toàn bộ Phase 6 (`Task 6.1` -> `Task 6.16`)
 > **Mục tiêu giai đoạn**:
 > 1. Bổ sung thanh **Tiến độ tổng** song song với thanh **Chi tiết byte cho file đang xử lý** trên cả Desktop (`@foldersync/desktop-agent` + `@foldersync/web-ui`) và Mobile (`@foldersync/mobile-app` Android thật & Web Simulator).
 > 2. Rút gọn lệnh khởi chạy Expo Mobile thật từ thư mục gốc monorepo (`pnpm mobile`) thay cho câu lệnh `npx --yes expo@...` dài dòng trước đây.
@@ -157,3 +157,18 @@
   - **Giữ nguyên tên file gốc khi tải lên**: Dùng `DocumentPicker` + `resolveUniqueUploadPath` giữ nguyên tên thật (chỉ thêm `_YYYYMMDD-HHmmss` khi trùng tên).
   - **Cập nhật thành viên vùng tức thì**: Đẩy/hợp nhất `memberDevices` hai chiều qua `zones-registry.json`, phát sự kiện `zonesUpdated` qua WebSocket và tự làm mới danh sách thành viên trên Web UI & Mobile App.
   - **Chặn mở file chưa tải về điện thoại**: Kiểm tra `resolvePlatformFileUri` & `localAvailablePaths`, hiển thị nhãn `☁️ Chờ tải` và thông báo rõ ràng thay vì lỗi `Unsupported scheme for location ''`.
+
+---
+
+## 13. Bảo Vệ Đầy Bộ Nhớ Cục Bộ (`LOW_DISK_SPACE`), Auto-Resume & HTTP `507` LAN (`Task 6.16`)
+
+- **Kiểm tra dung lượng trước khi tải & xử lý `ENOSPC` ([`sync-safety.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/sync-safety.ts), [`sync-coordinator.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/sync-coordinator.ts), [`android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts))**:
+  - Desktop Agent dùng `fs.statfs` (`fileSize + 100 MiB`), Mobile dùng `FileSystem.getFreeDiskStorageAsync()` / `/__mobile_dev_fs/free-space` (`fileSize * 2 + 100 MiB` trên Android thật).
+  - Thực hiện xóa cục bộ (`toDeleteLocally`) **trước** pha tải file mới (`toDownload`) để giải phóng không gian lưu trữ.
+  - Khi thiếu chỗ hoặc gặp `ENOSPC`, chỉ tạm dừng chiều **tải về** cho riêng vùng trên máy bị đầy (`LOW_DISK_SPACE`), các máy khác và các vùng trên ổ đĩa khác vẫn hoạt động bình thường; vẫn cho phép xóa/đẩy file cục bộ khi còn tối thiểu `5 MiB` metadata.
+- **Dọn `.tmp`, HTTP `507`, Telegram 1 lần & Google Drive Quota ([`server.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/server.ts), [`google-drive-service.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/google-drive-service.ts), [`telegram-service.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/telegram-service.ts))**:
+  - `POST /api/lan/file` trả **HTTP `507 Insufficient Storage`** (`code: 'DISK_FULL'`) khi máy nhận đầy bộ nhớ; xóa sạch mọi file `.tmp` dang dở và dọn `*.tmp` quá hạn trong `.sync_tmp/`.
+  - Gửi 1 thông báo Telegram duy nhất khi mới đầy bộ nhớ (không spam) và nhận diện lỗi `storageQuotaExceeded` của Google Drive.
+- **Auto-Resume & Giao diện ([`web-ui/src/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/App.tsx), [`mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx), [`platform-fs.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/platform-fs.ts))**:
+  - `pollRemoteChangesOnce` / `FolderWatcher` trên PC và `AppState` foreground trên Mobile tự kiểm tra lại dung lượng trống; ngay khi đủ ngưỡng cần thiết sẽ tự động gỡ cảnh báo `LOW_DISK_SPACE` và đồng bộ bù, đồng thời hỗ trợ 3 nút thủ công: **`Thử lại`**, **`Đổi thư mục`** và **`Rời vùng`**.
+  - Đổi `DocumentPicker.getDocumentAsync` sang `copyToCacheDirectory: false` kèm fallback `fetch(asset.uri)` để tránh lỗi sandbox `ExponentFileSystem.copyAsync ... isn't readable` trên Expo Go mà vẫn giữ nguyên tên file gốc, và tự động dò lại LAN nhẹ (`probeLanStatusSilently`) khi mở app hoặc quay lại từ nền để nhãn `⚡ LAN` luôn cập nhật theo mạng hiện tại.
