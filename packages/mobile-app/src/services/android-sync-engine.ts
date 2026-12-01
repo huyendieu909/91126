@@ -8,13 +8,19 @@
 import {
   DEFAULT_ZONE_ID,
   DEFAULT_ZONE_NAME,
+  DISK_MIN_METADATA_BYTES,
+  DISK_SAFETY_MARGIN_BYTES,
   LIST_FILE_NAME,
   SyncProgressTracker,
   ZONES_REGISTRY_FILE_NAME,
   buildZoneSafetyAlertMessage,
+  calculateRequiredDownloadBytes,
   computeZoneDeleteQuorum,
   diffListFiles,
   evaluateMassDeleteGuard,
+  formatDiskBytes,
+  isCloudQuotaExceededError,
+  isDiskSpaceError,
   parseListFile,
   parseZonesRegistry,
   serializeListFile,
@@ -48,6 +54,7 @@ import {
   computeSha256HexFromBase64,
   copyDirectoryFilesFlat,
   deletePlatformFile,
+  getPlatformFreeDiskBytes,
   downloadFromLanPeerAsBase64,
   downloadUrlAsBase64,
   getBase64ByteLength,
@@ -528,7 +535,13 @@ async function uploadTextOrBase64ToDrive(
   });
 
   if (!res.ok) {
-    throw new Error(`Upload Google Drive thất bại: ${await res.text()}`);
+    const errText = await res.text();
+    if (isCloudQuotaExceededError(errText)) {
+      throw new Error(
+        'Google Drive đã đầy dung lượng (storageQuotaExceeded). Hãy dọn bớt Google Drive, kiểm tra xem có thiết bị nào đang đầy bộ nhớ/offline làm kẹt tự dọn relay không, hoặc chuyển tạm sang chế độ Chỉ mạng LAN.',
+      );
+    }
+    throw new Error(`Upload Google Drive thất bại: ${errText}`);
   }
   const data = (await res.json()) as { id: string };
   return data.id;
@@ -1343,6 +1356,78 @@ export async function resolveAndroidZoneSafetyAlert(
     };
   }
 
+  if (action === 'RETRY_AFTER_FREE_SPACE') {
+    const prevAlert = initialState.safetyAlerts?.[zoneId];
+    const folderUri =
+      zoneObj?.localFolderPath ??
+      (initialState.activeZoneId === zoneId ? initialState.syncDirectoryUri : null);
+    if (folderUri) {
+      const freeBytes = await getPlatformFreeDiskBytes(folderUri);
+      const neededBytes = prevAlert?.requiredBytes ?? DISK_SAFETY_MARGIN_BYTES;
+      if (freeBytes !== null && freeBytes < neededBytes) {
+        const updatedAlert: ZoneSafetyAlert = {
+          zoneId,
+          zoneName: zoneObj?.zoneName || prevAlert?.zoneName || zoneId,
+          localFolderPath: folderUri,
+          kind: 'LOW_DISK_SPACE',
+          detectedAt: prevAlert?.detectedAt ?? new Date().toISOString(),
+          message: buildZoneSafetyAlertMessage(
+            'LOW_DISK_SPACE',
+            zoneObj?.zoneName || prevAlert?.zoneName || zoneId,
+            prevAlert?.baselineCount ?? 0,
+            0,
+            0,
+            {
+              availableBytes: freeBytes,
+              requiredBytes: neededBytes,
+              blockedPaths: prevAlert?.blockedPaths ?? [],
+            },
+          ),
+          baselineCount: prevAlert?.baselineCount ?? 0,
+          missingCount: 0,
+          addedCount: 0,
+          sampleMissingPaths: [],
+          sampleAddedPaths: [],
+          availableBytes: freeBytes,
+          requiredBytes: neededBytes,
+          blockedPaths: prevAlert?.blockedPaths ?? [],
+        };
+        const latest = await loadMobileConfig();
+        await saveMobileConfig({
+          ...latest,
+          safetyAlerts: {
+            ...(latest.safetyAlerts ?? {}),
+            [zoneId]: updatedAlert,
+          },
+        });
+        const finalState = await loadMobileConfig();
+        return {
+          updatedState: finalState,
+          summary: null,
+          pausedAlert: updatedAlert,
+        };
+      }
+    }
+
+    const nextAlerts = { ...(initialState.safetyAlerts ?? {}) };
+    delete nextAlerts[zoneId];
+    await saveMobileConfig({
+      ...initialState,
+      activeZoneId: zoneId,
+      syncDirectoryUri: zoneObj?.localFolderPath ?? initialState.syncDirectoryUri,
+      safetyAlerts: nextAlerts,
+    });
+    const syncRes = await runAndroidSyncNow('SAFETY_RETRY_DISK_SPACE', onProgress);
+    const finalState = await loadMobileConfig();
+    return {
+      updatedState: finalState,
+      summary: syncRes.summary,
+      document: syncRes.document,
+      uriMap: syncRes.uriMap,
+      pausedAlert: syncRes.pausedAlert ?? null,
+    };
+  }
+
   if (action === 'RESTORE_MISSING_KEEP_NEW') {
     const folderUri =
       zoneObj?.localFolderPath ??
@@ -1518,6 +1603,7 @@ export async function runAndroidSyncNow(
     const syncDirectoryUri = initialState.syncDirectoryUri;
     const activeZoneId = initialState.activeZoneId || DEFAULT_ZONE_ID;
     const initialZoneObj = (initialState.zones ?? []).find((z) => z.zoneId === activeZoneId);
+    const hadLowDiskBefore = initialState.safetyAlerts?.[activeZoneId]?.kind === 'LOW_DISK_SPACE';
     const initialBaseline =
       initialState.zoneBaselines?.[activeZoneId] ?? initialState.baselineHashes ?? {};
     const baselineKeys = Object.keys(initialBaseline);
@@ -1841,11 +1927,67 @@ export async function runAndroidSyncNow(
       onEmit: (p) => report(p),
     });
 
+    // Delete locally FIRST to free phone storage before downloading new files
+    for (const remDel of diff.toDeleteLocally) {
+      const existingUri = uriMap.get(remDel.relativePath);
+      if (existingUri) {
+        await deletePlatformFile(syncDirectoryUri, existingUri, remDel.relativePath);
+        uriMap.delete(remDel.relativePath);
+      }
+      finalMap.set(remDel.relativePath, {
+        ...remDel,
+        syncedDevices: Array.from(
+          new Set([...(remDel.syncedDevices ?? [remDel.updatedBy]), state.deviceName]),
+        ),
+      });
+      deletedLocallyCount += 1;
+      tracker.completeTask(
+        `del-local:${remDel.relativePath}`,
+        'DELETING',
+        remDel.relativePath,
+        'Đang dọn file đã xóa từ xa...',
+        0,
+      );
+    }
+
     // Download missing/updated files to Android folder (ưu tiên LAN Direct, fallback Drive hoặc @NEED_UPLOAD)
+    let diskFullDetected: {
+      availableBytes: number;
+      requiredBytes: number;
+      blockedPaths: string[];
+    } | null = null;
+    const recordDiskFull = (availableBytes: number, requiredBytes: number, relPath: string) => {
+      if (!diskFullDetected) {
+        diskFullDetected = { availableBytes, requiredBytes, blockedPaths: [relPath] };
+      } else {
+        diskFullDetected.availableBytes = Math.min(diskFullDetected.availableBytes, availableBytes);
+        diskFullDetected.requiredBytes = Math.max(diskFullDetected.requiredBytes, requiredBytes);
+        diskFullDetected.blockedPaths.push(relPath);
+      }
+    };
+
     await runWithConcurrency(diff.toDownload, 4, async (rem) => {
       await yieldToUi();
       const dlKey = `dl:${rem.relativePath}`;
       const expectedBytes = rem.size ?? 0;
+
+      if (diskFullDetected) {
+        diskFullDetected.blockedPaths.push(rem.relativePath);
+        tracker.resetTransfer(dlKey);
+        tracker.completeTask(dlKey, 'DOWNLOADING', rem.relativePath, 'Tạm dừng tải (đầy bộ nhớ)', 0);
+        return;
+      }
+
+      const requiredBytes = calculateRequiredDownloadBytes(expectedBytes, {
+        multiplier: isWebSimulator() ? 1 : 2,
+      });
+      const freeBytesBefore = await getPlatformFreeDiskBytes(syncDirectoryUri);
+      if (freeBytesBefore !== null && freeBytesBefore < requiredBytes) {
+        recordDiskFull(freeBytesBefore, requiredBytes, rem.relativePath);
+        tracker.resetTransfer(dlKey);
+        tracker.completeTask(dlKey, 'DOWNLOADING', rem.relativePath, 'Tạm dừng tải (đầy bộ nhớ)', 0);
+        return;
+      }
 
       if (preferredMode !== 'CLOUD_ONLY' && lanAuthSecret && zoneLanPeers.length > 0) {
         const syncedSet = new Set(rem.syncedDevices ?? [rem.updatedBy]);
@@ -1897,7 +2039,21 @@ export async function runAndroidSyncNow(
               'LAN',
             );
             return;
-          } catch {
+          } catch (err) {
+            if (isDiskSpaceError(err)) {
+              const curFree = (await getPlatformFreeDiskBytes(syncDirectoryUri)) ?? 0;
+              recordDiskFull(curFree, requiredBytes, rem.relativePath);
+              tracker.resetTransfer(dlKey);
+              tracker.completeTask(
+                dlKey,
+                'DOWNLOADING',
+                rem.relativePath,
+                'Tạm dừng tải (đầy bộ nhớ)',
+                0,
+                'LAN',
+              );
+              return;
+            }
             // Thử peer LAN khác hoặc rơi về Drive nếu ở chế độ AUTO
           }
         }
@@ -1967,34 +2123,25 @@ export async function runAndroidSyncNow(
         downloadedCount += 1;
         cloudFilesCount += 1;
         tracker.completeTask(dlKey, 'DOWNLOADING', rem.relativePath, dlMessage, expectedBytes, 'CLOUD');
-      } catch {
+      } catch (err) {
+        if (isDiskSpaceError(err)) {
+          const curFree = (await getPlatformFreeDiskBytes(syncDirectoryUri)) ?? 0;
+          recordDiskFull(curFree, requiredBytes, rem.relativePath);
+          tracker.resetTransfer(dlKey);
+          tracker.completeTask(
+            dlKey,
+            'DOWNLOADING',
+            rem.relativePath,
+            'Tạm dừng tải (đầy bộ nhớ)',
+            0,
+            'CLOUD',
+          );
+          return;
+        }
         // M6: Bỏ qua file lỗi đơn lẻ để chu kỳ đồng bộ không bị sập
         tracker.completeTask(dlKey, 'DOWNLOADING', rem.relativePath, 'Lỗi tải file, thử lại sau', 0, 'CLOUD');
       }
     });
-
-    // Delete locally when marked DELETED in list-file.md
-    for (const remDel of diff.toDeleteLocally) {
-      const existingUri = uriMap.get(remDel.relativePath);
-      if (existingUri) {
-        await deletePlatformFile(syncDirectoryUri, existingUri, remDel.relativePath);
-        uriMap.delete(remDel.relativePath);
-      }
-      finalMap.set(remDel.relativePath, {
-        ...remDel,
-        syncedDevices: Array.from(
-          new Set([...(remDel.syncedDevices ?? [remDel.updatedBy]), state.deviceName]),
-        ),
-      });
-      deletedLocallyCount += 1;
-      tracker.completeTask(
-        `del-local:${remDel.relativePath}`,
-        'DELETING',
-        remDel.relativePath,
-        'Đang dọn file đã xóa từ xa...',
-        0,
-      );
-    }
 
     // Upload new/edited files from Android (ưu tiên LAN Direct, bỏ qua Drive nếu tất cả máy khác đã nhận qua LAN)
     const otherMembers = knownDevices.filter((d) => d !== state.deviceName);
@@ -2479,7 +2626,82 @@ export async function runAndroidSyncNow(
       }
     }
 
-    await writePlatformFile(syncDirectoryUri, uriMap, LIST_FILE_NAME, serializedMd, false);
+    const freeBeforeListWrite = await getPlatformFreeDiskBytes(syncDirectoryUri);
+    if (freeBeforeListWrite === null || freeBeforeListWrite >= DISK_MIN_METADATA_BYTES) {
+      try {
+        await writePlatformFile(syncDirectoryUri, uriMap, LIST_FILE_NAME, serializedMd, false);
+      } catch (writeErr) {
+        if (!isDiskSpaceError(writeErr)) {
+          throw writeErr;
+        }
+      }
+    }
+
+    let lowDiskAlert: ZoneSafetyAlert | null = null;
+    if (diskFullDetected) {
+      const detected: {
+        availableBytes: number;
+        requiredBytes: number;
+        blockedPaths: string[];
+      } = diskFullDetected;
+      const zoneName = activeZoneObj?.zoneName || activeZoneId;
+      lowDiskAlert = {
+        zoneId: activeZoneId,
+        zoneName,
+        localFolderPath: syncDirectoryUri,
+        kind: 'LOW_DISK_SPACE',
+        detectedAt: new Date().toISOString(),
+        message: buildZoneSafetyAlertMessage(
+          'LOW_DISK_SPACE',
+          zoneName,
+          baselineKeys.length,
+          0,
+          0,
+          {
+            availableBytes: detected.availableBytes,
+            requiredBytes: detected.requiredBytes,
+            blockedPaths: detected.blockedPaths,
+          },
+        ),
+        baselineCount: baselineKeys.length,
+        missingCount: 0,
+        addedCount: 0,
+        sampleMissingPaths: [],
+        sampleAddedPaths: [],
+        availableBytes: detected.availableBytes,
+        requiredBytes: detected.requiredBytes,
+        blockedPaths: detected.blockedPaths,
+      };
+
+      if (
+        !hadLowDiskBefore &&
+        state.telegramBot.enabled &&
+        state.telegramBot.botToken &&
+        state.telegramBot.chatId
+      ) {
+        const preview = detected.blockedPaths.slice(0, 3).join(', ');
+        const extra =
+          detected.blockedPaths.length > 3 ? ` (+${detected.blockedPaths.length - 3} file khác)` : '';
+        const text = [
+          `💾 [FolderSync Cảnh Báo Đầy Bộ Nhớ]`,
+          `📱 Thiết bị: ${state.deviceName}`,
+          `🌐 Vùng đồng bộ: ${zoneName}`,
+          `📉 Còn trống: ${formatDiskBytes(detected.availableBytes)} · Cần tối thiểu: ${formatDiskBytes(detected.requiredBytes)}`,
+          detected.blockedPaths.length > 0 ? `⏸️ Đang hoãn tải: ${preview}${extra}` : '',
+          `ℹ️ Chỉ tạm dừng tải về trên ${state.deviceName}; các máy khác vẫn đồng bộ bình thường.`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+        await fetch(`https://api.telegram.org/bot${state.telegramBot.botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: state.telegramBot.chatId,
+            text,
+          }),
+        }).catch(() => undefined);
+      }
+    }
 
     const nextBaseline: Record<string, string> = {};
     for (const e of finalDoc.entries) {
@@ -2586,7 +2808,11 @@ export async function runAndroidSyncNow(
 
       const isStillActiveZone = latest.activeZoneId === activeZoneId;
       const nextSafetyAlerts = { ...(latest.safetyAlerts ?? {}) };
-      delete nextSafetyAlerts[activeZoneId];
+      if (lowDiskAlert) {
+        nextSafetyAlerts[activeZoneId] = lowDiskAlert;
+      } else {
+        delete nextSafetyAlerts[activeZoneId];
+      }
 
       return {
         ...latest,
@@ -2631,6 +2857,7 @@ export async function runAndroidSyncNow(
       },
       document: finalDoc,
       uriMap,
+      pausedAlert: lowDiskAlert,
       transferStatus: finalTransferStatus,
     };
   } finally {

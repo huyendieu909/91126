@@ -28,8 +28,10 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import {
   DEFAULT_ZONE_ID,
+  DISK_SAFETY_MARGIN_BYTES,
   buildZoneSafetyAlertMessage,
   computeZoneDeleteQuorum,
+  formatDiskBytes,
   formatSyncBytes,
   type FileIndexEntry,
   type ListFileDocument,
@@ -65,6 +67,7 @@ import {
   MissingLocalFolderError,
   deletePlatformFile,
   getMimeTypeFromFileName,
+  getPlatformFreeDiskBytes,
   isWebSimulator,
   openPlatformFileExternal,
   pickAndCopyFilesToSyncFolder,
@@ -369,9 +372,26 @@ export default function App() {
     [reloadLocalState],
   );
 
+  const probeLanStatusSilently = useCallback(async () => {
+    const cur = stateRef.current;
+    if (!cur || (!cur.googleAuth.accessToken && !cur.googleAuth.refreshToken)) return;
+    if ((cur.transferMode ?? 'AUTO') === 'CLOUD_ONLY') return;
+    try {
+      const res = await probeAndroidLanPeers();
+      setState((prev) =>
+        prev ? { ...prev, lastTransferStatus: res.transferStatus } : res.updatedState,
+      );
+    } catch {
+      // Bỏ qua lỗi dò LAN nền
+    }
+  }, []);
+
   useEffect(() => {
-    void reloadLocalState();
-  }, [reloadLocalState]);
+    void (async () => {
+      await reloadLocalState();
+      void probeLanStatusSilently();
+    })();
+  }, [reloadLocalState, probeLanStatusSilently]);
 
   /** Kích hoạt một chu kỳ đồng bộ 2 chiều chạy nền không khóa thao tác UI và tự chạy bù nếu phát sinh thay đổi giữa chừng. */
   const handleSyncNow = useCallback(async (reason = 'MANUAL') => {
@@ -543,15 +563,29 @@ export default function App() {
         prev !== 'active' &&
         nextAppState === 'active' &&
         !suppressForegroundSyncRef.current &&
-        !syncingRef.current &&
         curState?.syncDirectoryUri &&
         (curState?.googleAuth.accessToken || curState?.googleAuth.refreshToken)
       ) {
-        void handleSyncNow('APP_FOREGROUND');
+        void probeLanStatusSilently();
+        if (!syncingRef.current) {
+          const activeZ = curState.activeZoneId || DEFAULT_ZONE_ID;
+          const activeAlert = curState.safetyAlerts?.[activeZ];
+          if (activeAlert?.kind === 'LOW_DISK_SPACE') {
+            void (async () => {
+              const freeBytes = await getPlatformFreeDiskBytes(curState.syncDirectoryUri!);
+              const neededBytes = activeAlert.requiredBytes ?? DISK_SAFETY_MARGIN_BYTES;
+              if (freeBytes !== null && freeBytes >= neededBytes) {
+                void handleSyncNow('DISK_SPACE_RECOVERED');
+              }
+            })();
+          } else {
+            void handleSyncNow('APP_FOREGROUND');
+          }
+        }
       }
     });
     return () => sub.remove();
-  }, [handleSyncNow]);
+  }, [handleSyncNow, probeLanStatusSilently]);
 
   // Chặn nút Back vật lý trên Android để lùi về thư mục cha khi đang duyệt ở chế độ `FOLDER` và không có modal nào mở
   useEffect(() => {
@@ -1491,9 +1525,24 @@ export default function App() {
           <Text style={styles.safetyAlertTitle}>
             {activeSafetyAlert.kind === 'MISSING_LOCAL_FOLDER'
               ? `⚠️ Mất thư mục vùng "${activeSafetyAlert.zoneName}"`
-              : `🛡️ Chặn xóa hàng loạt — "${activeSafetyAlert.zoneName}"`}
+              : activeSafetyAlert.kind === 'LOW_DISK_SPACE'
+                ? `💾 Đầy bộ nhớ — "${activeSafetyAlert.zoneName}"`
+                : `🛡️ Chặn xóa hàng loạt — "${activeSafetyAlert.zoneName}"`}
           </Text>
           <Text style={styles.safetyAlertBody}>{activeSafetyAlert.message}</Text>
+          {activeSafetyAlert.kind === 'LOW_DISK_SPACE' ? (
+            <Text style={[styles.fileMeta, { color: '#fcd34d', marginBottom: 4 }]}>
+              Còn trống: {formatDiskBytes(activeSafetyAlert.availableBytes)} · Cần tối thiểu:{' '}
+              {formatDiskBytes(activeSafetyAlert.requiredBytes)}
+            </Text>
+          ) : null}
+          {activeSafetyAlert.kind === 'LOW_DISK_SPACE' &&
+          (activeSafetyAlert.blockedPaths?.length ?? 0) > 0 ? (
+            <Text style={[styles.fileMeta, { color: '#fde68a', marginBottom: 4 }]} numberOfLines={2}>
+              Chờ tải ({activeSafetyAlert.blockedPaths!.length}):{' '}
+              {activeSafetyAlert.blockedPaths!.slice(0, 4).join(', ')}
+            </Text>
+          ) : null}
           {activeSafetyAlert.sampleMissingPaths.length > 0 ? (
             <Text style={[styles.fileMeta, { color: '#fcd34d', marginBottom: 4 }]} numberOfLines={2}>
               Đã mất ({activeSafetyAlert.missingCount}):{' '}
@@ -1583,17 +1632,49 @@ export default function App() {
                   Đổi thư mục
                 </Text>
               </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.dangerOutlineBtn, { paddingVertical: 8, paddingHorizontal: 10 }]}
-                disabled={resolvingSafetyAction}
-                onPress={() => setConfirmSafetyAction('LEAVE_ZONE')}
-              >
-                <Text style={[styles.dangerBtnText, { fontSize: 11 }]} numberOfLines={1}>
-                  Rời vùng
-                </Text>
-              </TouchableOpacity>
-            </View>
-          ) : (
+                <TouchableOpacity
+                  style={[styles.dangerOutlineBtn, { paddingVertical: 8, paddingHorizontal: 10 }]}
+                  disabled={resolvingSafetyAction}
+                  onPress={() => setConfirmSafetyAction('LEAVE_ZONE')}
+                >
+                  <Text style={[styles.dangerBtnText, { fontSize: 11 }]} numberOfLines={1}>
+                    Rời vùng
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : activeSafetyAlert.kind === 'LOW_DISK_SPACE' ? (
+              <View style={[styles.rowGap, { marginTop: 6 }]}>
+                <TouchableOpacity
+                  style={[styles.primaryBtn, { flex: 1, paddingVertical: 8 }]}
+                  disabled={resolvingSafetyAction}
+                  onPress={() =>
+                    void handleResolveSafetyAlert(activeSafetyAlert, 'RETRY_AFTER_FREE_SPACE')
+                  }
+                >
+                  <Text style={[styles.primaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
+                    {resolvingSafetyAction ? 'Đang kiểm tra...' : '🔄 Thử lại'}
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.secondaryBtn, { paddingVertical: 8, paddingHorizontal: 10 }]}
+                  disabled={resolvingSafetyAction}
+                  onPress={() => void handleResolveSafetyAlert(activeSafetyAlert, 'REBIND_FOLDER')}
+                >
+                  <Text style={[styles.secondaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
+                    Đổi thư mục
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.dangerOutlineBtn, { paddingVertical: 8, paddingHorizontal: 10 }]}
+                  disabled={resolvingSafetyAction}
+                  onPress={() => setConfirmSafetyAction('LEAVE_ZONE')}
+                >
+                  <Text style={[styles.dangerBtnText, { fontSize: 11 }]} numberOfLines={1}>
+                    Rời vùng
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : (
             <View style={[styles.rowGap, { marginTop: 6 }]}>
               <TouchableOpacity
                 style={[styles.primaryBtn, { flex: 1, paddingVertical: 8 }]}
