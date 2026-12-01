@@ -14,6 +14,7 @@ import {
   DEFAULT_ZONE_ID,
   LIST_FILE_NAME,
   SYNC_TMP_DIR_NAME,
+  isDiskSpaceError,
   serializeListFile,
   shouldIgnoreSyncRelativePath,
   type ExistingDataStrategy,
@@ -706,7 +707,17 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
           sendJson(res, 400, { error: 'Đường dẫn hệ thống không được phép truyền qua LAN' });
           return;
         }
-        if (ctx.syncCoordinator?.hasSafetyAlert(zoneId)) {
+        const existingAlert = ctx.syncCoordinator?.getSafetyAlert(zoneId);
+        if (existingAlert?.kind === 'LOW_DISK_SPACE') {
+          sendJson(res, 507, {
+            error: 'Máy nhận đang đầy bộ nhớ',
+            code: 'DISK_FULL',
+            availableBytes: existingAlert.availableBytes,
+            requiredBytes: existingAlert.requiredBytes,
+          });
+          return;
+        }
+        if (existingAlert) {
           sendJson(res, 409, {
             error: 'Vùng đang tạm dừng bởi Safety Guard',
             code: 'SAFETY_PAUSED',
@@ -719,6 +730,33 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
             code: 'FOLDER_MISSING',
           });
           return;
+        }
+
+        const expectedLenHeader = Number(req.headers['content-length'] || 0);
+        const expectedLenBytes =
+          Number.isFinite(expectedLenHeader) && expectedLenHeader > 0 ? expectedLenHeader : 0;
+        if (ctx.syncCoordinator) {
+          const freeBytes = await ctx.syncCoordinator.getFreeDiskBytes(folderPath);
+          const requiredBytes = ctx.syncCoordinator.getRequiredDownloadBytes(expectedLenBytes);
+          if (freeBytes !== null && freeBytes < requiredBytes) {
+            const zoneName =
+              (cfg.zones ?? []).find((z) => z.zoneId === zoneId)?.zoneName ?? zoneId;
+            await ctx.syncCoordinator.reportLowDiskSpace({
+              zoneId,
+              zoneName,
+              localFolderPath: folderPath,
+              availableBytes: freeBytes,
+              requiredBytes,
+              blockedPaths: [normalizedRelPath],
+            });
+            sendJson(res, 507, {
+              error: 'Máy nhận không đủ bộ nhớ trống để nhận file qua LAN',
+              code: 'DISK_FULL',
+              availableBytes: freeBytes,
+              requiredBytes,
+            });
+            return;
+          }
         }
 
         const finalPath = safeJoinInside(folderPath, normalizedRelPath);
@@ -738,6 +776,33 @@ export function createAgentHttpServer(ctx: AgentServerContext): http.Server {
             size += buf.byteLength;
           }
           streamCompleted = true;
+        } catch (streamErr) {
+          if (isDiskSpaceError(streamErr)) {
+            await fh.close().catch(() => undefined);
+            await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+            if (ctx.syncCoordinator) {
+              const freeNow = (await ctx.syncCoordinator.getFreeDiskBytes(folderPath)) ?? 0;
+              const reqNow = ctx.syncCoordinator.getRequiredDownloadBytes(
+                Math.max(expectedLenBytes, size),
+              );
+              const zoneName =
+                (cfg.zones ?? []).find((z) => z.zoneId === zoneId)?.zoneName ?? zoneId;
+              await ctx.syncCoordinator.reportLowDiskSpace({
+                zoneId,
+                zoneName,
+                localFolderPath: folderPath,
+                availableBytes: freeNow,
+                requiredBytes: reqNow,
+                blockedPaths: [normalizedRelPath],
+              });
+            }
+            sendJson(res, 507, {
+              error: 'Máy nhận hết dung lượng ổ đĩa trong lúc nhận file LAN',
+              code: 'DISK_FULL',
+            });
+            return;
+          }
+          throw streamErr;
         } finally {
           await fh.close().catch(() => undefined);
           if (!streamCompleted) {

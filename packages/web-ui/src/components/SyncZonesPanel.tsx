@@ -429,7 +429,7 @@ export const SyncZonesPanel: React.FC<SyncZonesPanelProps> = ({
 
                     {zoneAlert ? (
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
-                        ⚠️ Tạm dừng
+                        {zoneAlert.kind === 'LOW_DISK_SPACE' ? '💾 Đầy bộ nhớ' : '⚠️ Tạm dừng'}
                       </span>
                     ) : isActive ? (
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 shrink-0">

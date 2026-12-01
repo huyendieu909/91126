@@ -10,6 +10,7 @@ import {
   DEFAULT_ZONE_NAME,
   LIST_FILE_NAME,
   ZONES_REGISTRY_FILE_NAME,
+  isCloudQuotaExceededError,
   parseListFile,
   parseZonesRegistry,
   serializeListFile,
@@ -602,9 +603,12 @@ export class GoogleDriveProvider implements CloudStorageProvider {
             onProgress?.(loaded, expectedTotal);
           }
         }
-      } finally {
-        await fh.close();
+      } catch (err) {
+        await fh.close().catch(() => undefined);
+        await fs.rm(destinationPath, { force: true }).catch(() => undefined);
+        throw err;
       }
+      await fh.close();
       onProgress?.(loaded, expectedTotal > 0 ? expectedTotal : loaded);
       return;
     }
@@ -702,7 +706,13 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     const res = await fetch(url, requestInit);
 
     if (!res.ok) {
-      throw new Error(`Lỗi tải dữ liệu lên Google Drive: ${await res.text()}`);
+      const errText = await res.text();
+      if (isCloudQuotaExceededError(errText)) {
+        throw new Error(
+          'Google Drive đã đầy dung lượng (storageQuotaExceeded). Hãy dọn bớt Google Drive, kiểm tra xem có thiết bị nào đang đầy bộ nhớ/offline làm kẹt tự dọn relay không, hoặc chuyển tạm sang chế độ Chỉ mạng LAN.',
+        );
+      }
+      throw new Error(`Lỗi tải dữ liệu lên Google Drive: ${errText}`);
     }
 
     onProgress?.(data.byteLength, data.byteLength);

@@ -227,6 +227,21 @@ export class TelegramService extends EventEmitter {
     }
   }
 
+  /** Gửi ngay một cảnh báo hệ thống (ví dụ khi đầy bộ nhớ cục bộ), bỏ qua nếu Telegram chưa cấu hình/tắt. */
+  public async sendSystemAlert(text: string): Promise<boolean> {
+    const cfg = await this.configService.loadConfig();
+    const token = this.resolveEffectiveToken(cfg.telegramBot.botToken);
+    if (!cfg.telegramBot.enabled || !token || !cfg.telegramBot.chatId) {
+      return false;
+    }
+    try {
+      await this.sendRawMessage(token, cfg.telegramBot.chatId, text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Gửi tin nhắn kiểm tra kết nối tới Bot Token và Chat ID hiện tại (hoặc giá trị override). */
   public async sendTestMessage(botTokenOverride?: string, chatIdOverride?: string): Promise<void> {
     const cfg = await this.configService.loadConfig();

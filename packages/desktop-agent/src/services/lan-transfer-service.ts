@@ -331,7 +331,7 @@ export async function uploadFileToLanPeer(params: {
   updatedBy: string;
   onProgress?: TransferProgressCallback;
   idleTimeoutMs?: number;
-}): Promise<{ ok: boolean; conflict?: boolean; sha256?: string; size?: number }> {
+}): Promise<{ ok: boolean; conflict?: boolean; diskFull?: boolean; sha256?: string; size?: number }> {
   const {
     endpoint,
     lanAuthSecret,
@@ -362,7 +362,7 @@ export async function uploadFileToLanPeer(params: {
 
   const transportLib = targetUrl.protocol === 'https:' ? https : http;
 
-  return new Promise<{ ok: boolean; conflict?: boolean; sha256?: string; size?: number }>(
+  return new Promise<{ ok: boolean; conflict?: boolean; diskFull?: boolean; sha256?: string; size?: number }>(
     (resolve, reject) => {
       let settled = false;
       let streamRef: ReturnType<typeof createReadStream> | null = null;
@@ -423,6 +423,11 @@ export async function uploadFileToLanPeer(params: {
             if (status === 409) {
               // Máy nhận phát hiện xung đột hoặc đang Safety Pause -> báo conflict để caller fallback sang Cloud
               resolve({ ok: false, conflict: true });
+              return;
+            }
+            if (status === 507) {
+              // Máy nhận đã đầy bộ nhớ (HTTP 507 Insufficient Storage)
+              resolve({ ok: false, diskFull: true });
               return;
             }
             reject(new Error(`LAN upload failed (${status}): ${raw}`));
