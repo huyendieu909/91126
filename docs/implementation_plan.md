@@ -105,8 +105,7 @@ File `list-file.md` được lưu cả ở thư mục đồng bộ nội bộ l�
 │   │           ├── google-drive-service.ts # OAuth2 + Streaming Upload/Download + list-file.md
 │   │           ├── sync-coordinator.ts     # Điều phối 3-way diff, Ephemeral Relay, Dual-Bar Progress
 │   │           └── telegram-service.ts     # Deep-Link Pairing 1-chạm + Thông báo 2 chiều
-│   ├── web-ui/                       # Giao diện React 18 + Vite + Tailwind CSS + Mobile Dev Simulator
-│   │   ├── vite.mobile.config.ts     # Dev server Mobile Web Simulator (cổng 8390) + /__mobile_dev_fs/*
+│   ├── web-ui/                       # Giao diện React 18 + Vite + Tailwind CSS cho Desktop Web Dashboard
 │   │   └── src/
 │   │       ├── App.tsx
 │   │       ├── components/           # OnboardingView, FolderBrowserModal, SyncZonesPanel, ListFileTable...
@@ -117,7 +116,7 @@ File `list-file.md` được lưu cả ở thư mục đồng bộ nội bộ l�
 │           ├── services/android-sync-engine.ts # Đồng bộ trực tiếp Drive/Telegram + Dual-Bar Progress
 │           └── storage/
 │               ├── mobile-config.ts  # Lưu cấu hình + Auto RefreshToken 4G/5G + PC 1-Tap Bridge
-│               └── platform-fs.ts    # Adapter SAF (Android) / Web Simulator (/ __mobile_dev_fs)
+│               └── platform-fs.ts    # Adapter SAF (Android)
 ```
 
 ---

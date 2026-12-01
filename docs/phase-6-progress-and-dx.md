@@ -1,6 +1,6 @@
 # Chi Tiết Phase 6: Tiến Độ Đồng Bộ 2 Thanh (Dual-Bar Progress), Lệnh Ngắn Mobile Expo & Đồng Bộ Tài Liệu
 
-> **Trạng thái**: ✅ Đã hoàn thành toàn bộ Phase 6 (`Task 6.1` -> `Task 6.16`)
+> **Trạng thái**: ✅ Đã hoàn thành toàn bộ Phase 6 (`Task 6.1` -> `Task 6.17`)
 > **Mục tiêu giai đoạn**:
 > 1. Bổ sung thanh **Tiến độ tổng** song song với thanh **Chi tiết byte cho file đang xử lý** trên cả Desktop (`@foldersync/desktop-agent` + `@foldersync/web-ui`) và Mobile (`@foldersync/mobile-app` Android thật & Web Simulator).
 > 2. Rút gọn lệnh khởi chạy Expo Mobile thật từ thư mục gốc monorepo (`pnpm mobile`) thay cho câu lệnh `npx --yes expo@...` dài dòng trước đây.
@@ -172,3 +172,10 @@
 - **Auto-Resume & Giao diện ([`web-ui/src/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/web-ui/src/App.tsx), [`mobile-app/App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx), [`platform-fs.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/platform-fs.ts))**:
   - `pollRemoteChangesOnce` / `FolderWatcher` trên PC và `AppState` foreground trên Mobile tự kiểm tra lại dung lượng trống; ngay khi đủ ngưỡng cần thiết sẽ tự động gỡ cảnh báo `LOW_DISK_SPACE` và đồng bộ bù, đồng thời hỗ trợ 3 nút thủ công: **`Thử lại`**, **`Đổi thư mục`** và **`Rời vùng`**.
   - Đổi `DocumentPicker.getDocumentAsync` sang `copyToCacheDirectory: false` kèm fallback `fetch(asset.uri)` để tránh lỗi sandbox `ExponentFileSystem.copyAsync ... isn't readable` trên Expo Go mà vẫn giữ nguyên tên file gốc, và tự động dò lại LAN nhẹ (`probeLanStatusSilently`) khi mở app hoặc quay lại từ nền để nhãn `⚡ LAN` luôn cập nhật theo mạng hiện tại.
+
+---
+
+## 14. Lưu Nhánh `legacy/mobile-web-sim` & Gỡ Bỏ Android Web Simulator (`Task 6.17`)
+
+- Tạo nhánh `legacy/mobile-web-sim` lưu trữ trọn vẹn trạng thái có bộ giả lập Android trên trình duyệt.
+- Xóa bỏ `packages/web-ui/vite.mobile.config.ts`, thư mục `packages/mobile-app/web-sim/`, các script `dev:mobile` / `sim:mobile` / `web:sim`, cùng toàn bộ nhánh `isWebSimulator()` / `/__mobile_dev_fs/*` trong `@foldersync/mobile-app` để app Mobile thuần 100% Native Android Expo (giữ nguyên Web Dashboard PC tại `packages/web-ui/src/*`).

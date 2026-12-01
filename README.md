@@ -75,18 +75,12 @@ pnpm start
 ```
 Sau đó mở trình duyệt truy cập: **`http://localhost:8384`**
 
-### 3. Debug Mobile App & Đa Thiết Bị Trực Tiếp Trên Máy Dev (Không Cần Expo Go / APK)
-- **Mở trình giả lập Mobile App trên trình duyệt máy Dev (Hot-Reload + `F12` Breakpoint)**:
-  ```bash
-  pnpm dev:mobile
-  # Hoặc: pnpm sim:mobile
-  ```
-  Sau đó mở trình duyệt tại **`http://localhost:8390`** (chạy trực tiếp `packages/mobile-app/App.tsx` và `android-sync-engine.ts` gắn với thư mục thật trên ổ cứng máy Dev).
+### 3. Debug Đa Thiết Bị PC Trực Tiếp Trên Máy Dev
 - **Chạy thêm Node PC thứ 2 độc lập ngay trên cùng máy (tự kế thừa sẵn khóa Google OAuth)**:
   ```bash
   pnpm dev:node2
   ```
-  Mở **`http://localhost:8385`** để kiểm thử đồng bộ song song 2–3 thiết bị / đa vùng ngay trên 1 màn hình.
+  Mở **`http://localhost:8385`** để kiểm thử đồng bộ song song 2 thiết bị / đa vùng ngay trên 1 màn hình.
 
 ### 4. Chạy trên Điện Thoại Android Thật (React Native / Expo SDK 58)
 Chạy trực tiếp từ thư mục gốc bằng lệnh ngắn:
