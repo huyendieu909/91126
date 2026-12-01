@@ -325,9 +325,10 @@ flowchart TD
     Fallback -- Không (LAN_ONLY) --> SkipWait["⏸️ Chờ thiết bị cùng mạng LAN"]
 ```
 
-- **Kiểm soát xung đột, an toàn & bảo mật LAN (`Task 6.15`)**:
+- **Kiểm soát xung đột, an toàn & bảo mật LAN (`Task 6.15` & `Task 6.16`)**:
   - `POST /api/lan/file` yêu cầu header `x-base-sha256` (nếu có baseline trước đó) và trả về `409 Conflict` khi bản cục bộ tại máy nhận cũng đã bị sửa khác baseline, buộc máy gửi fallback qua Google Drive để sinh bản `.conflict-*` an toàn.
   - Chặn nhận/gửi `list-file.md`, đường dẫn bị ignore (`.sync_tmp/...`) qua LAN (`400`), và từ chối ghi (`409`) khi vùng nhận đang tạm dừng vì `MISSING_LOCAL_FOLDER` / `MASS_DELETE_GUARD`.
+  - **Bảo vệ đầy bộ nhớ (`LOW_DISK_SPACE`, `Task 6.16`)**: Trước khi tải file từ LAN/Drive hoặc nhận `POST /api/lan/file`, cả Desktop Agent (`fs.statfs`, đệm an toàn `100 MiB`) và Mobile (`FileSystem.getFreeDiskStorageAsync`, đệm `2x + 100 MiB`) kiểm tra dung lượng trống; nếu thiếu chỗ hoặc gặp `ENOSPC`, máy chỉ tạm dừng chiều **tải về** cho riêng vùng đó (trả HTTP **`507 Insufficient Storage`** cho peer LAN, vẫn giữ nguyên các máy khác và vẫn cho phép xóa/đẩy file cục bộ), chạy xóa trước tải sau, dọn sạch file `.tmp`, gửi 1 cảnh báo Telegram duy nhất, nhận diện lỗi `storageQuotaExceeded` của Drive, và **tự động tiếp tục đồng bộ (Auto-Resume)** ngay khi giải phóng đủ bộ nhớ.
   - Giới hạn CORS chỉ cho phép origin loopback (`localhost`/`127.0.0.1`/`[::1]`), và bảo vệ endpoint `/api/auth/mobile-bridge` từ LAN bằng mã PIN 6 số dùng 1 lần (hết hạn sau 5 phút).
 
 ### 5.2. Đồng bộ nền không khóa thao tác trên Mobile (`Task 6.14` & `Task 6.15`)
