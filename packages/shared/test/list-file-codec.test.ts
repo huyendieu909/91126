@@ -1,8 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
+  computeZoneDeleteQuorum,
   diffListFiles,
+  evaluateMassDeleteGuard,
   parseListFile,
+  parseZonesRegistry,
   serializeListFile,
+  serializeZonesRegistry,
   type FileIndexEntry,
   type ListFileDocument,
 } from '../src/index.js';
@@ -201,5 +205,231 @@ describe('ListFileCodec (serialize, parse & diff)', () => {
     expect(diff.conflicts).toHaveLength(1);
     expect(diff.conflicts[0].relativePath).toBe('conflict.txt');
     expect(diff.conflicts[0].winner).toBe('REMOTE');
+  });
+
+  it('computes 2/3 delete quorum and preserves deleteVotes in zones-registry serialization', () => {
+    expect(computeZoneDeleteQuorum(['A'], ['A'])).toMatchObject({
+      memberCount: 1,
+      voteCount: 1,
+      requiredVotes: 1,
+      reached: true,
+    });
+    expect(computeZoneDeleteQuorum(['A', 'B'], ['A'])).toMatchObject({
+      memberCount: 2,
+      voteCount: 1,
+      requiredVotes: 2,
+      reached: false,
+    });
+    expect(computeZoneDeleteQuorum(['A', 'B'], ['A', 'B'])).toMatchObject({
+      memberCount: 2,
+      voteCount: 2,
+      requiredVotes: 2,
+      reached: true,
+    });
+    // Phieu cua 'Ghost' (khong con trong memberDevices) bi loai bo
+    expect(computeZoneDeleteQuorum(['A', 'B', 'C'], ['A', 'Ghost'])).toMatchObject({
+      memberCount: 3,
+      validVotes: ['A'],
+      voteCount: 1,
+      requiredVotes: 2,
+      reached: false,
+    });
+    expect(computeZoneDeleteQuorum(['A', 'B', 'C'], ['A', 'C'])).toMatchObject({
+      memberCount: 3,
+      voteCount: 2,
+      requiredVotes: 2,
+      reached: true,
+    });
+    expect(computeZoneDeleteQuorum(['A', 'B', 'C', 'D'], ['A', 'B'])).toMatchObject({
+      requiredVotes: 3,
+      reached: false,
+    });
+
+    const regJson = serializeZonesRegistry({
+      updatedAt: '2026-11-19T10:00:00.000Z',
+      zones: [
+        {
+          zoneId: 'zone-work',
+          zoneName: 'Work',
+          driveFolderId: 'fld_1',
+          listFileDriveId: null,
+          createdAt: '2026-11-19T09:00:00.000Z',
+          createdBy: 'Linux-PC',
+          memberDevices: ['Linux-PC', 'Windows-PC', 'Android-Phone'],
+          deleteVotes: ['Linux-PC', 'Linux-PC'],
+        },
+      ],
+    });
+    const reparsed = parseZonesRegistry(regJson);
+    expect(reparsed.zones[0].deleteVotes).toEqual(['Linux-PC']);
+  });
+
+  it('uses baselineHashes in Case 1 when local list-file.md is deleted along with files, and preserves newer remote edits', () => {
+    const baseline = {
+      'deleted_local_with_list.txt': 'hash_1',
+      'edited_remotely.txt': 'hash_2_old',
+    };
+    const remoteDoc: ListFileDocument = {
+      lastUpdatedAt: '2026-11-20T09:00:00.000Z',
+      updatedByDevice: 'Windows-PC',
+      revision: 5,
+      entries: [
+        {
+          relativePath: 'deleted_local_with_list.txt',
+          sha256: 'hash_1',
+          size: 100,
+          modifiedAt: '2026-11-20T08:00:00.000Z',
+          status: 'ACTIVE',
+          updatedBy: 'Linux-PC',
+          driveFileId: '-',
+        },
+        {
+          relativePath: 'edited_remotely.txt',
+          sha256: 'hash_2_newer',
+          size: 120,
+          modifiedAt: '2026-11-20T09:00:00.000Z',
+          status: 'ACTIVE',
+          updatedBy: 'Windows-PC',
+          driveFileId: 'drive_2',
+        },
+        {
+          relativePath: 'brand_new_remote.txt',
+          sha256: 'hash_3',
+          size: 80,
+          modifiedAt: '2026-11-20T09:00:00.000Z',
+          status: 'ACTIVE',
+          updatedBy: 'Windows-PC',
+          driveFileId: 'drive_3',
+        },
+      ],
+    };
+
+    // localEntries is empty (e.g., list-file.md was deleted alongside the files)
+    const diff = diffListFiles([], remoteDoc, baseline);
+    expect(diff.toMarkDeletedRemotely.map((e) => e.relativePath)).toEqual([
+      'deleted_local_with_list.txt',
+    ]);
+    expect(diff.toDownload.map((e) => e.relativePath)).toEqual([
+      'brand_new_remote.txt',
+      'edited_remotely.txt',
+    ]);
+  });
+
+  it('evaluates evaluateMassDeleteGuard thresholds accurately for full wipe + new files and >= 80% ratio', () => {
+    const makeEntry = (relativePath: string): FileIndexEntry => ({
+      relativePath,
+      sha256: `h_${relativePath}`,
+      size: 10,
+      modifiedAt: '2026-11-20T09:00:00.000Z',
+      status: 'ACTIVE',
+      updatedBy: 'Linux-PC',
+      driveFileId: '-',
+    });
+    const makeDeleted = (relativePath: string): FileIndexEntry => ({
+      relativePath,
+      sha256: '-',
+      size: 0,
+      modifiedAt: '2026-11-20T09:05:00.000Z',
+      status: 'DELETED',
+      updatedBy: 'Linux-PC',
+      driveFileId: '-',
+    });
+
+    // Deleting 1/2 files does not trigger (below minBaselineForFullWipe = 3)
+    const smallEval = evaluateMassDeleteGuard({
+      baselineHashes: { 'a.txt': 'h1', 'b.txt': 'h2' },
+      diff: {
+        toDownload: [],
+        toUpload: [],
+        toDeleteLocally: [],
+        toMarkDeletedRemotely: [makeDeleted('a.txt')],
+        conflicts: [],
+      },
+    });
+    expect(smallEval.triggered).toBe(false);
+
+    // Full wipe of 3/3 baseline files + copying 2 new files triggers guard cleanly
+    const wipeAndAddEval = evaluateMassDeleteGuard({
+      baselineHashes: { '1.txt': 'h1', '2.txt': 'h2', '3.txt': 'h3' },
+      diff: {
+        toDownload: [],
+        toUpload: [makeEntry('new1.txt'), makeEntry('new2.txt')],
+        toDeleteLocally: [],
+        toMarkDeletedRemotely: [
+          makeDeleted('1.txt'),
+          makeDeleted('2.txt'),
+          makeDeleted('3.txt'),
+        ],
+        conflicts: [],
+      },
+    });
+    expect(wipeAndAddEval.triggered).toBe(true);
+    expect(wipeAndAddEval.baselineCount).toBe(3);
+    expect(wipeAndAddEval.missingCount).toBe(3);
+    expect(wipeAndAddEval.addedCount).toBe(2);
+
+    // 4/5 = 80% triggers
+    const ratio80Eval = evaluateMassDeleteGuard({
+      baselineHashes: { '1': 'a', '2': 'b', '3': 'c', '4': 'd', '5': 'e' },
+      diff: {
+        toDownload: [],
+        toUpload: [],
+        toDeleteLocally: [],
+        toMarkDeletedRemotely: [
+          makeDeleted('1'),
+          makeDeleted('2'),
+          makeDeleted('3'),
+          makeDeleted('4'),
+        ],
+        conflicts: [],
+      },
+    });
+    expect(ratio80Eval.triggered).toBe(true);
+
+    // 3/5 = 60% does NOT trigger
+    const ratio60Eval = evaluateMassDeleteGuard({
+      baselineHashes: { '1': 'a', '2': 'b', '3': 'c', '4': 'd', '5': 'e' },
+      diff: {
+        toDownload: [],
+        toUpload: [],
+        toDeleteLocally: [],
+        toMarkDeletedRemotely: [makeDeleted('1'), makeDeleted('2'), makeDeleted('3')],
+        conflicts: [],
+      },
+    });
+    expect(ratio60Eval.triggered).toBe(false);
+  });
+
+  it('preserves lanAuthSecret and normalizes lanPeers in zones-registry serialization', () => {
+    const raw = serializeZonesRegistry({
+      updatedAt: '2026-11-26T10:00:00.000Z',
+      lanAuthSecret: '  secret-lan-token-123  ',
+      lanPeers: [
+        {
+          deviceName: 'Linux-PC',
+          endpoints: ['http://192.168.1.10:8384/', 'http://192.168.1.10:8384'],
+          zoneIds: ['default-zone', 'zone-work', 'default-zone'],
+          updatedAt: '2026-11-26T10:00:00.000Z',
+        },
+        {
+          deviceName: '',
+          endpoints: ['http://192.168.1.20:8384'],
+          zoneIds: ['default-zone'],
+          updatedAt: '2026-11-26T10:00:00.000Z',
+        },
+      ],
+      zones: [],
+    });
+
+    const parsed = parseZonesRegistry(raw);
+    expect(parsed.lanAuthSecret).toBe('secret-lan-token-123');
+    expect(parsed.lanPeers).toEqual([
+      {
+        deviceName: 'Linux-PC',
+        endpoints: ['http://192.168.1.10:8384'],
+        zoneIds: ['default-zone', 'zone-work'],
+        updatedAt: '2026-11-26T10:00:00.000Z',
+      },
+    ]);
   });
 });

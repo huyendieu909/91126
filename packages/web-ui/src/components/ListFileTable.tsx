@@ -1,3 +1,7 @@
+/**
+ * Component hiển thị và tra cứu bảng chỉ mục `list-file.md` của vùng đồng bộ.
+ * Hỗ trợ lọc theo tên/trạng thái (ACTIVE/DELETED), chuyển đổi vùng xem và xem Markdown gốc.
+ */
 import React, { useMemo, useState } from 'react';
 import {
   FileText,
@@ -10,15 +14,25 @@ import {
 } from 'lucide-react';
 import type { ListFileDocument, LocalZoneBinding } from '@foldersync/shared';
 
+/** Props cho component ListFileTable. */
 interface ListFileTableProps {
+  /** Tài liệu list-file.md đã parse thành cấu trúc JSON (hoặc null nếu chưa có). */
   document: ListFileDocument | null;
+  /** Nội dung Markdown thô của list-file.md để hiển thị ở chế độ xem mã nguồn. */
   markdown: string;
+  /** Danh sách các vùng đồng bộ để người dùng chuyển nhanh bảng chỉ mục cần xem. */
   zones?: LocalZoneBinding[];
+  /** ID của vùng đang được chọn để xem chỉ mục. */
   selectedZoneId?: string | null;
+  /** Callback khi người dùng đổi vùng cần xem trong dropdown. */
   onSelectZone?: (zoneId: string) => void;
+  /** Callback kích hoạt quét lại ổ đĩa và cập nhật list-file.md. */
   onRescan: () => Promise<void>;
 }
 
+/**
+ * Định dạng kích thước file từ byte sang chuỗi dễ đọc (B, KB, MB, GB).
+ */
 function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B';
   const k = 1024;
@@ -27,6 +41,9 @@ function formatBytes(bytes: number): string {
   return `${(bytes / Math.pow(k, i)).toFixed(i === 0 ? 0 : 1)} ${sizes[i]}`;
 }
 
+/**
+ * Bảng khám phá chỉ mục `list-file.md` với bộ lọc tìm kiếm, lọc trạng thái và nút quét lại ổ đĩa.
+ */
 export const ListFileTable: React.FC<ListFileTableProps> = ({
   document,
   markdown,
@@ -45,6 +62,7 @@ export const ListFileTable: React.FC<ListFileTableProps> = ({
   const [rawView, setRawView] = useState(false);
   const [scanning, setScanning] = useState(false);
 
+  // Lọc danh sách entry theo trạng thái và từ khóa đường dẫn
   const filteredEntries = useMemo(() => {
     const list = document?.entries ?? [];
     return list.filter((entry) => {
@@ -56,6 +74,7 @@ export const ListFileTable: React.FC<ListFileTableProps> = ({
     });
   }, [document, query, statusFilter]);
 
+  /** Gọi callback quét lại ổ đĩa và quản lý trạng thái loading của nút bấm. */
   const handleRescan = async () => {
     setScanning(true);
     try {

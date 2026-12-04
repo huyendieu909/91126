@@ -1,9 +1,17 @@
+/**
+ * @module telegram-service
+ * Tích hợp Telegram Bot API cho FolderSync:
+ * - Gom nhóm (batching) thông báo đồng bộ gửi đi để tránh spam khi nhiều file thay đổi cùng lúc.
+ * - Phân biệt tin nhắn đẩy thay đổi (`🔄`) và tin nhắn xác nhận đã nhận (`📥`) để chống vòng lặp ping-pong giữa các thiết bị.
+ * - Hỗ trợ ghép đôi 1-Chạm qua Deep-Link (`/start pair_xxxx`) và các lệnh điều khiển `/status`, `/list`, `/sync`.
+ */
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { TelegramChatCandidate, TelegramPairingSession } from '@foldersync/shared';
 import type { ConfigService } from './config-service.js';
 import type { FileIndexer } from './file-indexer.js';
 
+/** Dữ liệu một đợt đồng bộ đưa vào hàng đợi gom nhóm thông báo Telegram. */
 export interface TelegramSyncBatchItem {
   deviceName: string;
   revision: number;
@@ -15,28 +23,36 @@ export interface TelegramSyncBatchItem {
   deletedLocallyPaths?: string[];
 }
 
+/** Sự kiện phát ra khi nhận tín hiệu đồng bộ từ thiết bị khác hoặc lệnh `/sync` trên Telegram. */
 export interface TelegramRemoteTriggerEvent {
   revision: number;
   updatedBy: string;
 }
 
+/** Sự kiện phát ra sau khi gửi thông báo đồng bộ lên Telegram thành công. */
 export interface TelegramNotificationSentEvent {
   chatId: string;
   revision: number;
   isOutboundPush: boolean;
 }
 
+/** Sự kiện phát ra khi gửi thông báo Telegram thất bại. */
 export interface TelegramNotificationErrorEvent {
   chatId: string;
   error: string;
 }
 
+/** Tùy chọn cấu hình cho `TelegramService` (thời gian gom batch, chu kỳ polling, hàm fetch tùy biến khi test). */
 export interface TelegramServiceOptions {
   batchWindowMs?: number;
   pollIntervalMs?: number;
   fetchImpl?: typeof fetch;
 }
 
+/**
+ * Dịch vụ quản lý kết nối Telegram Bot:
+ * gom và gửi thông báo đồng bộ, lắng nghe tín hiệu từ thiết bị khác và xử lý lệnh từ người dùng.
+ */
 export class TelegramService extends EventEmitter {
   private batchTimer: NodeJS.Timeout | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
@@ -68,6 +84,7 @@ export class TelegramService extends EventEmitter {
     this.fetchFn = options.fetchImpl ?? fetch;
   }
 
+  /** Bắt đầu vòng lặp polling `getUpdates` định kỳ để nhận lệnh và tín hiệu từ Telegram. */
   public start(): void {
     if (this.pollTimer) return;
     this.pollTimer = setInterval(() => {
@@ -75,6 +92,7 @@ export class TelegramService extends EventEmitter {
     }, this.pollIntervalMs);
   }
 
+  /** Dừng polling và hủy timer gom thông báo đang chờ (nếu có). */
   public stop(): void {
     if (this.batchTimer) {
       clearTimeout(this.batchTimer);
@@ -86,6 +104,10 @@ export class TelegramService extends EventEmitter {
     }
   }
 
+  /**
+   * Đưa kết quả một chu kỳ đồng bộ vào hàng đợi gom nhóm (debounce theo `batchWindowMs`).
+   * Giúp gộp nhiều đợt sync liên tiếp thành một tin nhắn duy nhất thay vì gửi dồn dập lên Telegram.
+   */
   public queueSyncNotification(item: TelegramSyncBatchItem): void {
     for (const p of item.uploadedPaths) this.pendingUploaded.add(p);
     for (const p of item.deletedPaths) this.pendingDeleted.add(p);
@@ -100,6 +122,7 @@ export class TelegramService extends EventEmitter {
       this.latestDeviceName = item.deviceName;
     }
 
+    // Reset timer mỗi lần có item mới để đợi hết chuỗi thay đổi liên tiếp rồi mới xả một lần.
     if (this.batchTimer) {
       clearTimeout(this.batchTimer);
     }
@@ -110,7 +133,12 @@ export class TelegramService extends EventEmitter {
     }, this.batchWindowMs);
   }
 
+  /**
+   * Xả toàn bộ hàng đợi thông báo đã gom và gửi thành 1 tin nhắn lên Telegram.
+   * Phân biệt rõ thông báo đẩy thay đổi (`🔄`) với thông báo chỉ tải về (`📥`) để tránh vòng lặp kích hoạt chéo.
+   */
   public async flushNotification(): Promise<boolean> {
+    // Snapshot và xóa sạch hàng đợi ngay trước khi await I/O để không làm mất thay đổi mới phát sinh trong lúc gửi.
     const uploaded = [...this.pendingUploaded];
     const deleted = [...this.pendingDeleted];
     const conflicts = [...this.pendingConflicts];
@@ -147,6 +175,8 @@ export class TelegramService extends EventEmitter {
       return `${items.length} file (${head}${suffix})`;
     };
 
+    // Chống vòng lặp ping-pong: chỉ gắn header `🔄 [FolderSync Rev #... | By: ...]` khi thiết bị thực sự đẩy thay đổi mới lên Cloud.
+    // Nếu chỉ tải về/dọn file từ xa (`hasInbound`), dùng header `📥` để các thiết bị khác không hiểu nhầm là có revision mới cần sync lại.
     const lines: string[] = [
       hasOutbound
         ? `🔄 [FolderSync Rev #${rev} | By: ${device}]`
@@ -197,6 +227,22 @@ export class TelegramService extends EventEmitter {
     }
   }
 
+  /** Gửi ngay một cảnh báo hệ thống (ví dụ khi đầy bộ nhớ cục bộ), bỏ qua nếu Telegram chưa cấu hình/tắt. */
+  public async sendSystemAlert(text: string): Promise<boolean> {
+    const cfg = await this.configService.loadConfig();
+    const token = this.resolveEffectiveToken(cfg.telegramBot.botToken);
+    if (!cfg.telegramBot.enabled || !token || !cfg.telegramBot.chatId) {
+      return false;
+    }
+    try {
+      await this.sendRawMessage(token, cfg.telegramBot.chatId, text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Gửi tin nhắn kiểm tra kết nối tới Bot Token và Chat ID hiện tại (hoặc giá trị override). */
   public async sendTestMessage(botTokenOverride?: string, chatIdOverride?: string): Promise<void> {
     const cfg = await this.configService.loadConfig();
     const token = this.resolveEffectiveToken(cfg.telegramBot.botToken, botTokenOverride);
@@ -219,6 +265,7 @@ export class TelegramService extends EventEmitter {
     return (override?.trim() || cfgToken.trim() || process.env.TELEGRAM_BOT_TOKEN?.trim() || '');
   }
 
+  /** Gọi `/getMe` để xác thực Bot Token, lấy username của bot và lưu lại vào config. */
   public async getBotInfo(
     botTokenOverride?: string,
   ): Promise<{ username: string; firstName: string; token: string }> {
@@ -354,6 +401,7 @@ export class TelegramService extends EventEmitter {
         }
 
         const text = (upd.message?.text ?? '').trim();
+        // Khớp mã ghép đôi `pair_xxxx` từ Deep-Link `/start pair_xxxx` (hoặc `/start` đầu tiên khi máy chưa từng gắn chatId).
         if (
           candidate &&
           this.activePairCode &&
@@ -394,6 +442,7 @@ export class TelegramService extends EventEmitter {
     };
   }
 
+  /** Chọn thủ công một cuộc trò chuyện từ danh sách đã tương tác làm kênh nhận thông báo của thiết bị. */
   public async selectChat(
     chatId: string,
     chatTitle?: string,
@@ -422,6 +471,7 @@ export class TelegramService extends EventEmitter {
     );
   }
 
+  /** Ngắt liên kết kênh Telegram hiện tại và tắt thông báo tự động. */
   public async disconnect(): Promise<void> {
     this.activePairCode = null;
     await this.configService.saveConfig({
@@ -433,6 +483,12 @@ export class TelegramService extends EventEmitter {
     });
   }
 
+  /**
+   * Thực hiện một lượt polling `/getUpdates`:
+   * - Bảo vệ chống chạy chồng chéo bằng cờ `isPolling`.
+   * - Nếu đang có phiên ghép đôi 1-Chạm (`activePairCode`), ưu tiên quét tin `/start pair_xxxx` ngay cả khi bot chưa ở trạng thái `enabled`.
+   * - Dùng `offset = lastUpdateId + 1` để chỉ lấy các tin nhắn mới chưa xử lý.
+   */
   public async pollOnce(): Promise<void> {
     if (this.isPolling) return;
     this.isPolling = true;
@@ -491,6 +547,7 @@ export class TelegramService extends EventEmitter {
           this.recentChats.set(candidate.chatId, candidate);
         }
 
+        // Chỉ xử lý tin nhắn đến từ đúng chatId đã cấu hình để tránh người lạ điều khiển bot.
         const msgChatId = String(upd.message?.chat?.id ?? '');
         const text = (upd.message?.text ?? '').trim();
         if (!text || (chatId && msgChatId !== String(chatId))) {
@@ -512,6 +569,11 @@ export class TelegramService extends EventEmitter {
     }
   }
 
+  /**
+   * Phân tích nội dung tin nhắn đến:
+   * 1. Bắt tín hiệu `🔄 [FolderSync Rev #... | By: ...]` từ thiết bị khác (bỏ qua nếu do chính máy này gửi để chống lặp).
+   * 2. Xử lý các lệnh bot `/status`, `/list`, `/sync`.
+   */
   private async handleIncomingText(
     text: string,
     botToken: string,
@@ -524,6 +586,7 @@ export class TelegramService extends EventEmitter {
     if (match) {
       const rev = Number.parseInt(match[1], 10);
       const senderDevice = match[2].trim();
+      // Chỉ kích hoạt đồng bộ khi tên thiết bị gửi khác `localDeviceName` để tránh tự trigger chính mình.
       if (senderDevice !== localDeviceName && !Number.isNaN(rev)) {
         this.emit('remoteTrigger', {
           revision: rev,
@@ -567,6 +630,7 @@ export class TelegramService extends EventEmitter {
     }
 
     if (text.startsWith('/sync')) {
+      // Dùng `MAX_SAFE_INTEGER` để vượt qua bộ lọc `evt.revision > lastSyncedRevision` ở SyncCoordinator, ép kiểm tra Cloud ngay.
       this.emit('remoteTrigger', {
         revision: Number.MAX_SAFE_INTEGER,
         updatedBy: 'Telegram-Command',

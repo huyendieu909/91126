@@ -1,3 +1,7 @@
+/**
+ * Dịch vụ quét thư mục đồng bộ, tính mã băm SHA-256, quản lý bảng chỉ mục `list-file.md` cục bộ
+ * và tạo bản sao lưu khi xảy ra xung đột (conflict).
+ */
 import fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
@@ -12,11 +16,16 @@ import {
   type ListFileDocument,
 } from '@foldersync/shared';
 
+/**
+ * Đọc, lập chỉ mục và cập nhật file `list-file.md` trên ổ cứng cục bộ.
+ */
 export class FileIndexer {
+  /** Kiểm tra đường dẫn tương đối có thuộc danh sách bỏ qua (file tạm, `.git`, `list-file.md`...) hay không */
   public shouldIgnoreRelativePath(relativePath: string): boolean {
     return shouldIgnoreSyncRelativePath(relativePath);
   }
 
+  /** Tính mã băm SHA-256 dạng hex bằng stream để không tốn nhiều RAM với file lớn */
   public async computeFileSha256(filePath: string): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       const hash = crypto.createHash('sha256');
@@ -27,6 +36,7 @@ export class FileIndexer {
     });
   }
 
+  /** Đọc và phân tích `list-file.md` cục bộ; trả về document rỗng nếu chưa có file */
   public async readLocalListFile(syncFolderPath: string): Promise<ListFileDocument> {
     const listFilePath = path.join(syncFolderPath, LIST_FILE_NAME);
     try {
@@ -42,6 +52,7 @@ export class FileIndexer {
     }
   }
 
+  /** Ghi `list-file.md` qua file tạm trong `.sync_tmp` rồi rename để đảm bảo nguyên tử */
   public async writeLocalListFile(
     syncFolderPath: string,
     doc: ListFileDocument,
@@ -53,15 +64,47 @@ export class FileIndexer {
     const targetFile = path.join(syncFolderPath, LIST_FILE_NAME);
     const markdown = serializeListFile(doc);
 
-    await fs.writeFile(tmpFile, markdown, 'utf-8');
-    await fs.rename(tmpFile, targetFile);
+    try {
+      await fs.writeFile(tmpFile, markdown, 'utf-8');
+      await fs.rename(tmpFile, targetFile);
+    } catch (err) {
+      await fs.rm(tmpFile, { force: true }).catch(() => undefined);
+      throw err;
+    }
   }
 
+  /** Kiểm tra đường dẫn có tồn tại và là thư mục hợp lệ hay không */
+  public async directoryExists(targetPath: string): Promise<boolean> {
+    try {
+      const st = await fs.stat(targetPath);
+      return st.isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Quét toàn bộ thư mục đồng bộ, đối chiếu với `list-file.md` cũ để phát hiện file mới/sửa/xóa
+   * và cập nhật lại `list-file.md` cục bộ nếu có thay đổi.
+   */
   public async scanAndSyncLocalListFile(
     syncFolderPath: string,
     deviceName: string,
+    options?: { createIfMissing?: boolean; writeLocalList?: boolean },
   ): Promise<{ doc: ListFileDocument; changed: boolean }> {
-    await fs.mkdir(syncFolderPath, { recursive: true });
+    const createIfMissing = options?.createIfMissing !== false;
+    const writeLocalList = options?.writeLocalList !== false;
+
+    if (createIfMissing) {
+      await fs.mkdir(syncFolderPath, { recursive: true });
+    } else if (!(await this.directoryExists(syncFolderPath))) {
+      const err = new Error(
+        `Thư mục đồng bộ không tồn tại: "${syncFolderPath}".`,
+      ) as NodeJS.ErrnoException;
+      err.code = 'MISSING_LOCAL_FOLDER';
+      throw err;
+    }
+
     const listFilePath = path.join(syncFolderPath, LIST_FILE_NAME);
     const listFileExisted = await this.fileExists(listFilePath);
 
@@ -92,7 +135,7 @@ export class FileIndexer {
       const modifiedAt = new Date(Math.floor(stat.mtimeMs)).toISOString();
       const prev = existingMap.get(relPath);
 
-      // Fast path: unchanged size & mtime for an ACTIVE file
+      // Nhánh nhanh: bỏ qua tính lại SHA-256 nếu kích thước và thời gian sửa không đổi
       if (
         prev &&
         prev.status === 'ACTIVE' &&
@@ -109,12 +152,12 @@ export class FileIndexer {
       try {
         sha256 = await this.computeFileSha256(fullPath);
       } catch {
-        // File disappeared right between stat and stream read
+        // File vừa bị xóa ngay giữa lúc stat và lúc mở stream đọc
         continue;
       }
 
       if (prev && prev.status === 'ACTIVE' && prev.sha256 === sha256) {
-        // Content hash is identical even if mtime touched
+        // Nội dung vẫn y hệt dù mtime bị chạm vào -> chỉ cập nhật metadata, không tăng revision
         nextEntries.push({
           ...prev,
           size,
@@ -123,7 +166,7 @@ export class FileIndexer {
         continue;
       }
 
-      // New file or modified content
+      // File mới hoặc nội dung đã thay đổi -> đánh dấu changed để tăng revision
       changed = true;
       nextEntries.push({
         relativePath: relPath,
@@ -137,7 +180,7 @@ export class FileIndexer {
       });
     }
 
-    // Handle deletions (Tombstones)
+    // Xử lý các file đã biến mất trên đĩa thành Tombstone (DELETED)
     const nowIso = new Date().toISOString();
     for (const [relPath, prev] of existingMap.entries()) {
       if (seenOnDisk.has(relPath)) continue;
@@ -158,7 +201,7 @@ export class FileIndexer {
           driveFileId: '-',
         });
       } else {
-        // Already DELETED tombstone -> keep it
+        // Đã là tombstone DELETED từ trước -> giữ nguyên để đồng bộ trạng thái xóa
         nextEntries.push(prev);
       }
     }
@@ -172,7 +215,7 @@ export class FileIndexer {
       entries: nextEntries,
     };
 
-    if (changed || !listFileExisted) {
+    if (writeLocalList && (changed || !listFileExisted)) {
       await this.writeLocalListFile(syncFolderPath, nextDoc);
     }
 
@@ -208,6 +251,7 @@ export class FileIndexer {
     return conflictRelPath;
   }
 
+  /** Duyệt đệ quy thư mục để thu thập đường dẫn tương đối chuẩn hóa `/` của mọi file hợp lệ */
   private async walkDirectory(rootDir: string, currentDir: string): Promise<string[]> {
     const results: string[] = [];
     const entries = await fs.readdir(currentDir, { withFileTypes: true });

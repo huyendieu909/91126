@@ -74,40 +74,49 @@ File `list-file.md` được lưu cả ở thư mục đồng bộ nội bộ l�
 
 ---
 
+> 📌 **Ghi chú**: Đây là bản thiết kế nền tảng ban đầu. Chi tiết kiến trúc mới nhất (Multi-Zone Sync, Trạm Trung Chuyển Tự Hủy, Mobile Expo SDK 58, Dual-Bar Progress) được cập nhật đầy đủ tại [`docs/system-architecture.md`](./system-architecture.md) và [`docs/phase-6-progress-and-dx.md`](./phase-6-progress-and-dx.md).
+
 ## 4. Cấu Trúc Thư Mục Dự Án Monorepo (`pnpm`)
 
 ```text
 /home/quyhx/Downloads/tmp/91126/
 ├── docs/
 │   ├── implementation_plan.md
+│   ├── system-architecture.md
 │   └── task.md
 ├── package.json
 ├── pnpm-workspace.yaml
 ├── packages/
-│   ├── shared/                       # Logic xử lý list-file.md & kiểu dữ liệu dùng chung
+│   ├── shared/                       # Logic xử lý list-file.md, sync-ignore & Dual-Bar Progress
 │   │   └── src/
-│   │       ├── types.ts              # FileRecord, SyncConfig, SyncLogEntry, ConflictInfo
-│   │       └── list-file-codec.ts    # Bộ đọc (parse) & tạo (serialize) file list-file.md
-│   ├── desktop-agent/                # Node.js Sync Service cho Linux & Windows
+│   │       ├── types.ts              # AppConfig, ListFileDocument, SyncProgress, SyncZoneMetadata
+│   │       ├── list-file-codec.ts    # Bộ đọc (parse) & tạo (serialize) list-file.md + zones-registry
+│   │       ├── sync-ignore.ts        # Hằng số & bộ lọc bỏ qua file tạm/hệ thống dùng chung
+│   │       └── sync-progress.ts      # SyncProgressTracker & formatSyncBytes (Dual-Bar)
+│   ├── desktop-agent/                # Node.js Sync Service cho Linux & Windows (Port 8384)
 │   │   └── src/
-│   │       ├── index.ts              # HTTP/WS Server phục vụ Web UI tại localhost:8384
-│   │       ├── config-manager.ts     # Quản lý cấu hình & đổi thư mục (2 chế độ)
-│   │       ├── folder-watcher.ts     # Chokidar theo dõi thư mục + Debounce + Anti-Loop
-│   │       ├── google-drive.ts       # Xác thực Google OAuth2 & Upload/Download file + list-file.md
-│   │       ├── sync-coordinator.ts   # Đối chiếu list-file.md, tải file thiếu, xử lý .conflict
-│   │       └── telegram-service.ts   # Bắn thông báo & nhận tín hiệu Trigger qua Telegram Bot
-│   └── web-ui/                       # Giao diện React + Vite + Tailwind CSS + Capacitor (Android)
-│       ├── capacitor.config.ts
+│   │       ├── index.ts              # Khởi động Config, Watcher, Coordinator & HTTP/WS Server
+│   │       ├── server.ts             # Node HTTP REST API + WebSocket (/ws) + phục vụ Web UI
+│   │       └── services/
+│   │           ├── config-service.ts       # Quản lý cấu hình & tự nạp .env
+│   │           ├── folder-service.ts       # Đổi thư mục (2 chế độ) & bảo vệ dữ liệu cũ (3 chế độ)
+│   │           ├── file-indexer.ts         # Quét thư mục + SHA-256 + .conflict
+│   │           ├── folder-watcher.ts       # Chokidar multi-zone + Debounce + Anti-Loop
+│   │           ├── google-drive-service.ts # OAuth2 + Streaming Upload/Download + list-file.md
+│   │           ├── sync-coordinator.ts     # Điều phối 3-way diff, Ephemeral Relay, Dual-Bar Progress
+│   │           └── telegram-service.ts     # Deep-Link Pairing 1-chạm + Thông báo 2 chiều
+│   ├── web-ui/                       # Giao diện React 18 + Vite + Tailwind CSS cho Desktop Web Dashboard
+│   │   └── src/
+│   │       ├── App.tsx
+│   │       ├── components/           # OnboardingView, FolderBrowserModal, SyncZonesPanel, ListFileTable...
+│   │       └── services/api.ts
+│   └── mobile-app/                   # Ứng dụng Android React Native (Expo SDK 58)
+│       ├── App.tsx                   # Zone Pills, File Manager, In-App Viewer, Messenger Upload, Dual-Bar
 │       └── src/
-│           ├── App.tsx
-│           ├── components/
-│           │   ├── OnboardingView.tsx      # Đăng nhập Google + Chọn thư mục lần đầu
-│           │   ├── FolderSwitchModal.tsx   # Chọn thư mục mới + 2 tùy chọn xử lý dữ liệu cũ
-│           │   ├── ListFileViewer.tsx      # Hiển thị trực quan bảng list-file.md ngay trên UI
-│           │   ├── TelegramSettings.tsx    # Cài đặt Bot Token, Chat ID & Nút Test
-│           │   └── ActivityLogPanel.tsx    # Nhật ký đồng bộ thời gian thực
-│           └── services/
-│               └── api.ts
+│           ├── services/android-sync-engine.ts # Đồng bộ trực tiếp Drive/Telegram + Dual-Bar Progress
+│           └── storage/
+│               ├── mobile-config.ts  # Lưu cấu hình + Auto RefreshToken 4G/5G + PC 1-Tap Bridge
+│               └── platform-fs.ts    # Adapter SAF (Android)
 ```
 
 ---

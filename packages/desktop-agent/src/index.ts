@@ -1,3 +1,7 @@
+/**
+ * Điểm khởi chạy chính (entry point) của `@foldersync/desktop-agent`.
+ * Khởi tạo toàn bộ các dịch vụ đồng bộ, bộ theo dõi thư mục, bot Telegram và HTTP/WS server.
+ */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConfigService } from './services/config-service.js';
@@ -16,9 +20,13 @@ export * from './services/folder-watcher.js';
 export * from './services/cloud-storage.js';
 export * from './services/google-drive-service.js';
 export * from './services/telegram-service.js';
+export * from './services/lan-transfer-service.js';
 export * from './services/sync-coordinator.js';
 export * from './server.js';
 
+/**
+ * Khởi tạo và chạy Desktop Agent Server cùng các dịch vụ nền (Watcher, SyncCoordinator, Telegram).
+ */
 export function startAgentServer(options?: {
   port?: number;
   customConfigPath?: string;
@@ -43,6 +51,7 @@ export function startAgentServer(options?: {
     telegramService,
   );
 
+  // Chờ FolderWatcher quét xong lần đầu rồi mới đồng bộ khởi động và bật vòng lặp nền
   void folderWatcher.start().then(() => {
     void syncCoordinator.syncNow('STARTUP').catch(() => undefined);
     const bgPollMs = Number(process.env.SYNC_POLL_INTERVAL_MS || 15000);
@@ -67,6 +76,7 @@ export function startAgentServer(options?: {
   });
 }
 
+// Chỉ tự động chạy server khi file này được thực thi trực tiếp (tránh chạy ngoài ý muốn khi import trong test)
 const isMainModule =
   import.meta.url === `file://${process.argv[1]}` ||
   process.argv[1]?.endsWith('desktop-agent/src/index.ts') ||

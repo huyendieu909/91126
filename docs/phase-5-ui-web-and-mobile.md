@@ -1,6 +1,6 @@
 # Chi Tiết Giai Đoạn 5: Giao Diện Người Dùng (Web Dashboard cho PC & React Native App cho Android)
 
-> **Trạng thái**: ✅ Đã hoàn thành toàn bộ Giai đoạn 5 (Task 5.1 -> Task 5.5) — Đang để trong Git Changes chờ ck review
+> **Trạng thái**: ✅ Đã hoàn thành & merge toàn bộ Phase 5 vào nhánh `main` (các cải tiến tiếp theo chuyển sang [Phase 6](./phase-6-progress-and-dx.md))
 > **Mục tiêu giai đoạn**: Xây dựng hoàn chỉnh giao diện quản trị hiện đại (Dark Mode / Glassmorphism) cho Linux & Windows tại `http://localhost:8384` (`@foldersync/web-ui`) và ứng dụng di động Native cho Android bằng React Native / Expo (`@foldersync/mobile-app`) dùng chung lõi xử lý `list-file.md` từ `@foldersync/shared`.
 
 ---
@@ -77,5 +77,5 @@
 - **Bảo Vệ Thư Mục Đã Có Sẵn Dữ Liệu (`existingFilesCount > 0`)**:
   - Hỗ trợ 3 chế độ khi chọn thư mục không trống: `MERGE_ALL` (gộp chung), `ISOLATE_BACKUP` (di chuyển vào `.unsynced_local_backup/<timestamp>`), và `CREATE_SUBFOLDER` (tạo thư mục con `FolderSync`).
 - **Nâng Cấp Mobile App (Expo SDK 58 & Hoạt Động Độc Lập Trên 4G/5G)**:
-  - Nâng cấp lên `expo@~58.0.23`, quét đệ quy cây thư mục SAF (`scanSafDirectoryEntriesRecursive`).
+  - Nâng cấp lên `expo@~58.0.25`, quét đệ quy cây thư mục SAF (hỗ trợ giữ nguyên cấu trúc thư mục con trong `platform-fs.ts`).
   - Bổ sung `GET /api/auth/mobile-bridge` để chuyển giao `refreshToken` vĩnh viễn 1-chạm từ PC sang điện thoại và tự động gia hạn `accessToken` trực tiếp với Google trên mạng 4G/5G.

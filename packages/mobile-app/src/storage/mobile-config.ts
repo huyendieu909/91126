@@ -1,7 +1,15 @@
+/**
+ * Quản lý cấu hình bền vững cho ứng dụng Android (và Web Simulator):
+ * lưu trạng thái vùng đồng bộ, baseline hash, xác thực Google OAuth2 (qua PC Bridge hoặc độc lập 4G/5G),
+ * và cấu hình Telegram Bot.
+ */
 import {
   DEFAULT_ZONE_ID,
   DEFAULT_ZONE_NAME,
   type LocalZoneBinding,
+  type TransferModePreference,
+  type TransferRuntimeStatus,
+  type ZoneSafetyAlert,
 } from '@foldersync/shared';
 import {
   getDefaultDesktopBridgeUrl,
@@ -10,6 +18,7 @@ import {
   writeRawMobileConfigJson,
 } from './platform-fs';
 
+/** Trạng thái cấu hình & đồng bộ lưu cục bộ của FolderSync Mobile. */
 export interface MobileAppState {
   deviceId: string;
   deviceName: string;
@@ -21,7 +30,19 @@ export interface MobileAppState {
   activeZoneId: string;
   zones: LocalZoneBinding[];
   zoneBaselines: Record<string, Record<string, string>>;
+  safetyAlerts?: Record<string, ZoneSafetyAlert>;
   desktopBridgeUrl: string;
+  /** Chế độ kênh truyền tải: Tự động ưu tiên LAN / Chỉ LAN / Chỉ Google Drive */
+  transferMode: TransferModePreference;
+  /** Khóa bí mật xác thực truyền file trực tiếp qua mạng LAN */
+  lanAuthSecret: string | null;
+  /** Trạng thái kênh truyền tải đo được gần nhất để hiển thị trên UI */
+  lastTransferStatus?: TransferRuntimeStatus | null;
+  /** Bộ nhớ đệm size/localMtime/sha256 theo từng vùng để fast-path bỏ qua hash lại file tải từ PC về */
+  localFileStatCache?: Record<
+    string,
+    Record<string, { size: number; modifiedAt: string; sha256: string }>
+  >;
   googleAuth: {
     clientId: string;
     clientSecret: string;
@@ -44,6 +65,7 @@ const DEFAULT_CLIENT_ID = process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID ?? '';
 const DEFAULT_CLIENT_SECRET = process.env.EXPO_PUBLIC_GOOGLE_CLIENT_SECRET ?? '';
 const DEFAULT_REDIRECT_URI = 'http://localhost:8384/api/auth/google/callback';
 
+/** Khởi tạo cấu hình mặc định cho lần chạy đầu tiên với `deviceId` ngẫu nhiên. */
 function createDefaultState(): MobileAppState {
   const randomSuffix = Math.floor(1000 + Math.random() * 9000);
   return {
@@ -56,7 +78,12 @@ function createDefaultState(): MobileAppState {
     activeZoneId: DEFAULT_ZONE_ID,
     zones: [],
     zoneBaselines: {},
+    safetyAlerts: {},
     desktopBridgeUrl: getDefaultDesktopBridgeUrl(),
+    transferMode: 'AUTO',
+    lanAuthSecret: null,
+    lastTransferStatus: null,
+    localFileStatCache: {},
     googleAuth: {
       clientId: DEFAULT_CLIENT_ID,
       clientSecret: DEFAULT_CLIENT_SECRET,
@@ -75,6 +102,10 @@ function createDefaultState(): MobileAppState {
   };
 }
 
+/**
+ * Đọc cấu hình từ bộ nhớ thiết bị, hợp nhất với giá trị mặc định để tương thích ngược
+ * khi nâng cấp schema và tự động migrate cấu hình cũ sang danh sách `zones`.
+ */
 export async function loadMobileConfig(): Promise<MobileAppState> {
   try {
     const raw = await readRawMobileConfigJson();
@@ -91,7 +122,15 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
       activeZoneId: parsed.activeZoneId || DEFAULT_ZONE_ID,
       zones: Array.isArray(parsed.zones) ? parsed.zones : [],
       zoneBaselines: parsed.zoneBaselines ?? {},
+      safetyAlerts: parsed.safetyAlerts ?? {},
       desktopBridgeUrl: parsed.desktopBridgeUrl || defaults.desktopBridgeUrl,
+      transferMode:
+        parsed.transferMode === 'LAN_ONLY' || parsed.transferMode === 'CLOUD_ONLY'
+          ? parsed.transferMode
+          : 'AUTO',
+      lanAuthSecret: parsed.lanAuthSecret ?? null,
+      lastTransferStatus: parsed.lastTransferStatus ?? null,
+      localFileStatCache: parsed.localFileStatCache ?? {},
       googleAuth: {
         ...defaults.googleAuth,
         ...(parsed.googleAuth ?? {}),
@@ -100,6 +139,7 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
       },
       telegramBot: { ...defaults.telegramBot, ...(parsed.telegramBot ?? {}) },
     };
+    // Tự bật Telegram nếu đã có đủ token + chatId từ trước và người dùng chưa chủ động tắt
     if (
       merged.telegramBot.botToken &&
       merged.telegramBot.chatId &&
@@ -108,6 +148,7 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
     ) {
       merged.telegramBot.enabled = true;
     }
+    // Migrate cấu hình 1-thư-mục cũ thành binding cho Default Zone nếu mảng zones đang rỗng
     if (merged.syncDirectoryUri && merged.zones.length === 0) {
       merged.zones.push({
         zoneId: DEFAULT_ZONE_ID,
@@ -127,8 +168,33 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
   }
 }
 
+let configWriteChain: Promise<void> = Promise.resolve();
+
+/** Ghi toàn bộ `MobileAppState` xuống file JSON cục bộ. */
 export async function saveMobileConfig(nextState: MobileAppState): Promise<void> {
   await writeRawMobileConfigJson(JSON.stringify(nextState, null, 2));
+}
+
+/**
+ * Cập nhật từng phần cấu hình một cách tuần tự (đọc bản mới nhất -> áp dụng patch -> ghi lại),
+ * tránh lost-update khi người dùng bấm lưu UI trong lúc đồng bộ nền đang cập nhật baseline/zones.
+ */
+export async function patchMobileConfig(
+  updater: (latest: MobileAppState) => MobileAppState,
+): Promise<MobileAppState> {
+  let resultState: MobileAppState | null = null;
+  const run = configWriteChain.then(async () => {
+    const latest = await loadMobileConfig();
+    const next = updater(latest);
+    await saveMobileConfig(next);
+    resultState = next;
+  });
+  configWriteChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  await run;
+  return resultState!;
 }
 
 /**
@@ -190,15 +256,25 @@ export async function getValidMobileAccessToken(
  */
 export async function syncAuthFromDesktopBridge(
   bridgeUrlInput: string,
-  currentState: MobileAppState,
+  _currentState: MobileAppState,
+  pairCode?: string,
 ): Promise<MobileAppState> {
   const baseUrl = (bridgeUrlInput.trim() || 'http://10.10.10.66:8384').replace(/\/+$/, '');
-  const res = await fetch(`${baseUrl}/api/auth/mobile-bridge`);
+  const cleanCode = pairCode?.trim() || '';
+  const url = cleanCode
+    ? `${baseUrl}/api/auth/mobile-bridge?code=${encodeURIComponent(cleanCode)}`
+    : `${baseUrl}/api/auth/mobile-bridge`;
+  const res = await fetch(url);
   if (!res.ok) {
-    throw new Error(`Không thể kết nối tới PC tại ${baseUrl} (HTTP ${res.status})`);
+    const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(
+      errBody?.error || `Không thể kết nối tới PC tại ${baseUrl} (HTTP ${res.status})`,
+    );
   }
 
   const payload = (await res.json()) as {
+    lanAuthSecret?: string | null;
+    lanEndpoints?: string[];
     googleAuth: {
       clientId: string | null;
       clientSecret: string | null;
@@ -223,63 +299,63 @@ export async function syncAuthFromDesktopBridge(
     );
   }
 
-  const localZonesMap = new Map<string, LocalZoneBinding>();
-  for (const z of currentState.zones ?? []) {
-    localZonesMap.set(z.zoneId, z);
-  }
-  for (const rz of payload.zones ?? []) {
-    const existing = localZonesMap.get(rz.zoneId);
-    if (existing) {
-      localZonesMap.set(rz.zoneId, {
-        ...existing,
-        zoneName: rz.zoneName || existing.zoneName,
-        description: rz.description ?? existing.description,
-        driveFolderId: rz.driveFolderId || existing.driveFolderId,
-        memberDevices: rz.memberDevices ?? existing.memberDevices,
-      });
-    } else {
-      localZonesMap.set(rz.zoneId, {
-        zoneId: rz.zoneId,
-        zoneName: rz.zoneName,
-        description: rz.description,
-        joined: false,
-        localFolderPath: null,
-        driveFolderId: rz.driveFolderId,
-        listFileDriveId: rz.listFileDriveId,
-        lastSyncedRevision: 0,
-        lastSyncedAt: null,
-        memberDevices: rz.memberDevices ?? [],
-      });
+  return patchMobileConfig((latest) => {
+    const localZonesMap = new Map<string, LocalZoneBinding>();
+    for (const z of latest.zones ?? []) {
+      localZonesMap.set(z.zoneId, z);
     }
-  }
+    for (const rz of payload.zones ?? []) {
+      const existing = localZonesMap.get(rz.zoneId);
+      if (existing) {
+        localZonesMap.set(rz.zoneId, {
+          ...existing,
+          zoneName: rz.zoneName || existing.zoneName,
+          description: rz.description ?? existing.description,
+          driveFolderId: rz.driveFolderId || existing.driveFolderId,
+          memberDevices: rz.memberDevices ?? existing.memberDevices,
+        });
+      } else {
+        localZonesMap.set(rz.zoneId, {
+          zoneId: rz.zoneId,
+          zoneName: rz.zoneName,
+          description: rz.description,
+          joined: false,
+          localFolderPath: null,
+          driveFolderId: rz.driveFolderId,
+          listFileDriveId: rz.listFileDriveId,
+          lastSyncedRevision: 0,
+          lastSyncedAt: null,
+          memberDevices: rz.memberDevices ?? [],
+        });
+      }
+    }
 
-  const nextBotToken = payload.telegramBot.botToken || currentState.telegramBot.botToken;
-  const nextChatId = payload.telegramBot.chatId || currentState.telegramBot.chatId;
+    const nextBotToken = payload.telegramBot.botToken || latest.telegramBot.botToken;
+    const nextChatId = payload.telegramBot.chatId || latest.telegramBot.chatId;
 
-  const updated: MobileAppState = {
-    ...currentState,
-    desktopBridgeUrl: baseUrl,
-    zones: [...localZonesMap.values()],
-    googleAuth: {
-      clientId: payload.googleAuth.clientId || currentState.googleAuth.clientId,
-      clientSecret: payload.googleAuth.clientSecret || currentState.googleAuth.clientSecret,
-      email: payload.googleAuth.email,
-      accessToken: payload.googleAuth.accessToken,
-      refreshToken: payload.googleAuth.refreshToken,
-      expiryDate: payload.googleAuth.expiryDate,
-      driveRootFolderId: payload.googleAuth.driveRootFolderId,
-      listFileDriveId: payload.googleAuth.listFileDriveId,
-    },
-    telegramBot: {
-      enabled: Boolean(payload.telegramBot.enabled || (nextBotToken && nextChatId)),
-      pausedByUser: false,
-      botToken: nextBotToken,
-      chatId: nextChatId,
-    },
-  };
-
-  await saveMobileConfig(updated);
-  return updated;
+    return {
+      ...latest,
+      desktopBridgeUrl: baseUrl,
+      lanAuthSecret: payload.lanAuthSecret ?? latest.lanAuthSecret ?? null,
+      zones: [...localZonesMap.values()],
+      googleAuth: {
+        clientId: payload.googleAuth.clientId || latest.googleAuth.clientId,
+        clientSecret: payload.googleAuth.clientSecret || latest.googleAuth.clientSecret,
+        email: payload.googleAuth.email,
+        accessToken: payload.googleAuth.accessToken,
+        refreshToken: payload.googleAuth.refreshToken,
+        expiryDate: payload.googleAuth.expiryDate,
+        driveRootFolderId: payload.googleAuth.driveRootFolderId,
+        listFileDriveId: payload.googleAuth.listFileDriveId,
+      },
+      telegramBot: {
+        enabled: Boolean(payload.telegramBot.enabled || (nextBotToken && nextChatId)),
+        pausedByUser: false,
+        botToken: nextBotToken,
+        chatId: nextChatId,
+      },
+    };
+  });
 }
 
 /**

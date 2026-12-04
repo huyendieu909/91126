@@ -1,14 +1,23 @@
+/**
+ * Quy tắc bỏ qua (ignore) các file/thư mục tạm, metadata hệ điều hành và thành phần nội bộ
+ * để tránh vòng lặp đồng bộ (sync loop) hoặc đẩy rác lên Cloud.
+ */
 import { LIST_FILE_NAME } from './list-file-codec.js';
 
+/** Tên thư mục tạm dùng khi ghi file nguyên tử hoặc giải quyết xung đột */
 export const SYNC_TMP_DIR_NAME = '.sync_tmp';
+/** Tên thư mục sao lưu cục bộ các file chưa đồng bộ khi cô lập dữ liệu */
 export const UNSYNCED_BACKUP_DIR_NAME = '.unsynced_local_backup';
+/** Tên thư mục Git nội bộ (không đồng bộ để tránh hỏng repo hoặc tốn dung lượng) */
 export const GIT_DIR_NAME = '.git';
 
+/** Danh sách thư mục nội bộ do FolderSync tự tạo, luôn phải bỏ qua khi quét */
 export const INTERNAL_SYNC_ARTIFACT_NAMES = [
   SYNC_TMP_DIR_NAME,
   UNSYNCED_BACKUP_DIR_NAME,
 ] as const;
 
+/** Danh sách file/thư mục hệ thống đặc thù của OS/VCS không cần đồng bộ liên thiết bị */
 export const SYSTEM_IGNORED_NAMES = [
   GIT_DIR_NAME,
   '.DS_Store',
@@ -16,6 +25,7 @@ export const SYSTEM_IGNORED_NAMES = [
   'desktop.ini',
 ] as const;
 
+/** Tiền tố của các file khóa/tạm do trình soạn thảo (Office, LibreOffice, Emacs...) sinh ra */
 export const TRANSIENT_FILE_PREFIXES = [
   SYNC_TMP_DIR_NAME,
   UNSYNCED_BACKUP_DIR_NAME,
@@ -24,6 +34,7 @@ export const TRANSIENT_FILE_PREFIXES = [
   '.#',
 ] as const;
 
+/** Hậu tố của các file đang tải dở hoặc file tạm trình soạn thảo (Vim, trình duyệt...) */
 export const TRANSIENT_FILE_SUFFIXES = [
   SYNC_TMP_DIR_NAME,
   '.swp',

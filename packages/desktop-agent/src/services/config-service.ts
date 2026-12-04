@@ -1,3 +1,7 @@
+/**
+ * Dịch vụ quản lý cấu hình ứng dụng (`config.json`) và nạp biến môi trường `.env` của workspace.
+ * Đảm bảo ghi file cấu hình nguyên tử (atomic write) để tránh hỏng JSON khi tắt đột ngột.
+ */
 import fs from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -10,8 +14,13 @@ import {
   type AppConfig,
   type LocalZoneBinding,
   type PublicAppConfig,
+  type TransferModePreference,
 } from '@foldersync/shared';
 
+/**
+ * Nạp biến môi trường từ file `.env` (ưu tiên thư mục hiện tại hoặc gốc monorepo)
+ * nếu biến đó chưa được thiết lập sẵn trong `process.env`.
+ */
 function loadWorkspaceEnv(): void {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -42,13 +51,16 @@ function loadWorkspaceEnv(): void {
       }
       break;
     } catch {
-      // Ignore env read errors
+      // Bỏ qua lỗi đọc file .env để không chặn quá trình khởi động
     }
   }
 }
 
 loadWorkspaceEnv();
 
+/**
+ * Đọc, chuẩn hóa và lưu trữ cấu hình cục bộ của Desktop Agent (`AppConfig`).
+ */
 export class ConfigService {
   private readonly configPath: string;
   private cachedConfig: AppConfig | null = null;
@@ -60,10 +72,12 @@ export class ConfigService {
       path.join(os.homedir(), '.config', 'foldersync', 'config.json');
   }
 
+  /** Trả về đường dẫn tuyệt đối tới file `config.json` đang sử dụng */
   public getConfigFilePath(): string {
     return this.configPath;
   }
 
+  /** Tạo cấu hình mặc định ban đầu với `deviceId` ngẫu nhiên và thông tin từ env */
   private createDefaultConfig(): AppConfig {
     return {
       deviceId: crypto.randomUUID(),
@@ -72,6 +86,8 @@ export class ConfigService {
       lastSyncedRevision: 0,
       activeZoneId: DEFAULT_ZONE_ID,
       zones: [],
+      transferMode: 'AUTO',
+      lanAuthSecret: null,
       googleAuth: {
         clientId: process.env.GOOGLE_CLIENT_ID || null,
         clientSecret: process.env.GOOGLE_CLIENT_SECRET || null,
@@ -94,6 +110,9 @@ export class ConfigService {
     };
   }
 
+  /**
+   * Đọc cấu hình từ bộ nhớ đệm hoặc đĩa; tự động tạo file mặc định nếu chưa tồn tại.
+   */
   public async loadConfig(): Promise<AppConfig> {
     if (this.cachedConfig) {
       return this.cachedConfig;
@@ -106,14 +125,22 @@ export class ConfigService {
 
       const mergedBotToken = parsed.telegramBot?.botToken || defaults.telegramBot.botToken;
       const mergedChatId = (parsed.telegramBot?.chatId ?? '').trim();
+      // Tự động bật lại Telegram cho các bản config cũ đã có token+chatId nhưng chưa lưu cờ enabled (trừ khi người dùng chủ động tắt)
       const autoEnableLegacyTele =
         Boolean(mergedBotToken && mergedChatId) &&
         !parsed.telegramBot?.enabled &&
         !parsed.telegramBot?.pausedByUser;
 
+      const validTransferMode: TransferModePreference =
+        parsed.transferMode === 'LAN_ONLY' || parsed.transferMode === 'CLOUD_ONLY'
+          ? parsed.transferMode
+          : 'AUTO';
+
       this.cachedConfig = {
         ...defaults,
         ...parsed,
+        transferMode: validTransferMode,
+        lanAuthSecret: parsed.lanAuthSecret ?? defaults.lanAuthSecret ?? null,
         googleAuth: {
           ...defaults.googleAuth,
           ...(parsed.googleAuth ?? {}),
@@ -142,6 +169,9 @@ export class ConfigService {
     }
   }
 
+  /**
+   * Chuẩn hóa danh sách Vùng Đồng Bộ khi nâng cấp từ bản cũ chỉ có `syncFolderPath` đơn lẻ.
+   */
   private normalizeZonesInConfig(cfg: AppConfig): AppConfig {
     const zones = Array.isArray(cfg.zones) ? [...cfg.zones] : [];
     const activeZoneId = cfg.activeZoneId || DEFAULT_ZONE_ID;
@@ -167,12 +197,17 @@ export class ConfigService {
     };
   }
 
+  /**
+   * Cập nhật từng phần cấu hình, đồng bộ trạng thái vùng đang active và ghi ra đĩa nguyên tử.
+   */
   public async saveConfig(partial: {
     deviceName?: string;
     syncFolderPath?: string | null;
     lastSyncedRevision?: number;
     activeZoneId?: string | null;
     zones?: LocalZoneBinding[];
+    transferMode?: TransferModePreference;
+    lanAuthSecret?: string | null;
     googleAuth?: Partial<AppConfig['googleAuth']>;
     telegramBot?: Partial<AppConfig['telegramBot']>;
   }): Promise<AppConfig> {
@@ -194,7 +229,7 @@ export class ConfigService {
     let nextZones =
       partial.zones !== undefined ? [...partial.zones] : [...(current.zones ?? [])];
 
-    // Keep active zone synchronized when syncFolderPath or lastSyncedRevision is updated
+    // Giữ đồng bộ đường dẫn & revision của vùng đang active khi cập nhật từ các luồng cũ
     if (partial.zones === undefined && nextActiveZoneId) {
       const idx = nextZones.findIndex((z) => z.zoneId === nextActiveZoneId);
       if (idx >= 0) {
@@ -246,6 +281,14 @@ export class ConfigService {
       lastSyncedRevision: nextRevision,
       activeZoneId: nextActiveZoneId,
       zones: nextZones,
+      transferMode:
+        partial.transferMode !== undefined
+          ? partial.transferMode
+          : (current.transferMode ?? 'AUTO'),
+      lanAuthSecret:
+        partial.lanAuthSecret !== undefined
+          ? partial.lanAuthSecret
+          : (current.lanAuthSecret ?? null),
       googleAuth: {
         ...current.googleAuth,
         ...(partial.googleAuth ?? {}),
@@ -258,11 +301,13 @@ export class ConfigService {
     return updated;
   }
 
+  /** Kiểm tra thiết bị đã cấu hình thư mục đồng bộ hay chưa */
   public async isConfigured(): Promise<boolean> {
     const cfg = await this.loadConfig();
     return Boolean(cfg.syncFolderPath && cfg.syncFolderPath.trim().length > 0);
   }
 
+  /** Trả về cấu hình công khai an toàn (ẩn token/secret) để gửi cho Web UI */
   public async getPublicConfig(): Promise<PublicAppConfig> {
     const cfg = await this.loadConfig();
     const isConfigured = Boolean(cfg.syncFolderPath && cfg.syncFolderPath.trim().length > 0);
@@ -277,6 +322,7 @@ export class ConfigService {
       lastSyncedRevision: cfg.lastSyncedRevision,
       activeZoneId: cfg.activeZoneId || DEFAULT_ZONE_ID,
       zones: cfg.zones ?? [],
+      transferMode: cfg.transferMode ?? 'AUTO',
       isFirstRun: !isConfigured,
       googleAuth: {
         isConnected: Boolean(cfg.googleAuth.accessToken || cfg.googleAuth.refreshToken),
@@ -299,11 +345,17 @@ export class ConfigService {
     };
   }
 
+  /** Ghi cấu hình qua file tạm rồi rename để đảm bảo tính nguyên tử (atomic write) */
   private async writeAtomically(config: AppConfig): Promise<void> {
     const dir = path.dirname(this.configPath);
     await fs.mkdir(dir, { recursive: true });
     const tmpPath = `${this.configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(config, null, 2), 'utf-8');
-    await fs.rename(tmpPath, this.configPath);
+    try {
+      await fs.writeFile(tmpPath, JSON.stringify(config, null, 2), 'utf-8');
+      await fs.rename(tmpPath, this.configPath);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
   }
 }

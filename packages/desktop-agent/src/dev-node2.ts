@@ -1,3 +1,7 @@
+/**
+ * Script khởi chạy node PC thứ 2 cục bộ (`pnpm dev:node2`) phục vụ kiểm thử đồng bộ đa thiết bị.
+ * Tự động kế thừa thông tin xác thực Google Drive và Telegram từ cấu hình node chính nếu có.
+ */
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -5,6 +9,9 @@ import { DEFAULT_ZONE_ID, DEFAULT_ZONE_NAME } from '@foldersync/shared';
 import { ConfigService } from './services/config-service.js';
 import { startAgentServer } from './index.js';
 
+/**
+ * Khởi tạo cấu hình độc lập cho Node #2 (cổng 8385, thư mục đồng bộ riêng) rồi khởi chạy Agent Server.
+ */
 async function bootstrapSecondDevNode(): Promise<void> {
   const port = Number(process.env.PORT || 8385);
   const nodeLabel = process.env.NODE_NAME || 'Dev-PC-2';
@@ -24,7 +31,7 @@ async function bootstrapSecondDevNode(): Promise<void> {
   const primaryCfg = await primaryCfgSvc.loadConfig();
   const node2Cfg = await node2CfgSvc.loadConfig();
 
-  // Inherit Google OAuth & Telegram tokens from primary PC node automatically if not yet connected
+  // Tự động kế thừa Google OAuth & cấu hình Telegram từ node PC chính nếu node #2 chưa kết nối
   const needsAuthSeed =
     !node2Cfg.googleAuth.refreshToken && Boolean(primaryCfg.googleAuth.refreshToken);
   const needsFolderSeed = !node2Cfg.syncFolderPath;

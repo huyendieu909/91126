@@ -1,3 +1,7 @@
+/**
+ * Màn hình thiết lập lần đầu (Onboarding) khi desktop-agent chưa có thư mục đồng bộ.
+ * Cho phép người dùng đặt tên thiết bị và chọn thư mục gốc trước khi vào Dashboard chính.
+ */
 import React, { useState } from 'react';
 import { FolderSync, FolderOpen, Laptop, CheckCircle2, ArrowRight } from 'lucide-react';
 import type {
@@ -8,11 +12,17 @@ import type {
 import { FolderBrowserModal } from './FolderBrowserModal';
 import { api } from '../services/api';
 
+/** Props cho màn hình Onboarding. */
 interface OnboardingViewProps {
+  /** Cấu hình công khai hiện tại từ desktop-agent. */
   config: PublicAppConfig;
+  /** Callback gọi sau khi hoàn tất chọn thư mục để App làm mới trạng thái. */
   onCompleted: (updatedConfig: PublicAppConfig) => void;
 }
 
+/**
+ * Giao diện hướng dẫn thiết lập ban đầu gồm 2 bước: đặt tên thiết bị và chọn thư mục đồng bộ.
+ */
 export const OnboardingView: React.FC<OnboardingViewProps> = ({ config, onCompleted }) => {
   const [deviceName, setDeviceName] = useState(config.deviceName);
   const [selectedFolder, setSelectedFolder] = useState<string>('');
@@ -21,6 +31,9 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({ config, onComple
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  /**
+   * Lưu tên thiết bị (nếu người dùng sửa) và trỏ vùng đồng bộ mặc định vào thư mục đã chọn.
+   */
   const handleFinishOnboarding = async () => {
     if (!selectedFolder.trim()) {
       setError('Vui lòng chọn một thư mục để làm nơi đồng bộ trước khi bắt đầu.');
@@ -30,9 +43,11 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({ config, onComple
     setSaving(true);
     setError(null);
     try {
+      // Chỉ gọi API cập nhật tên thiết bị khi tên thực sự thay đổi để tránh ghi config thừa
       if (deviceName.trim() && deviceName.trim() !== config.deviceName) {
         await api.updateConfig({ deviceName: deviceName.trim() });
       }
+      // Dùng POINT_ONLY vì đây là lần thiết lập đầu tiên, chưa có thư mục cũ để sao chép
       const res = await api.switchFolder(
         selectedFolder.trim(),
         'POINT_ONLY',

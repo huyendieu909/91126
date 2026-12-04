@@ -1,15 +1,21 @@
+/**
+ * Adapter hệ thống tệp trên Android cho FolderSync Mobile:
+ * - Sử dụng Expo FileSystem + Storage Access Framework (SAF) để đọc/ghi thư mục người dùng cấp quyền.
+ */
 import { Linking, Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Crypto from 'expo-crypto';
 import * as IntentLauncher from 'expo-intent-launcher';
-import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
-import { LIST_FILE_NAME, shouldIgnoreSyncEntryName } from '@foldersync/shared';
+import {
+  LIST_FILE_NAME,
+  resolveUniqueUploadPath,
+  shouldIgnoreSyncEntryName,
+  type LanPeerInfo,
+  type ReachableLanPeer,
+} from '@foldersync/shared';
 
 const { StorageAccessFramework } = FileSystem;
-
-const WEB_CONFIG_STORAGE_KEY = 'foldersync_mobile_config_v1';
-const DEV_FS_PREFIX = 'devfs://';
 
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const B64_LOOKUP = new Uint8Array(256);
@@ -17,18 +23,32 @@ for (let i = 0; i < B64_CHARS.length; i++) {
   B64_LOOKUP[B64_CHARS.charCodeAt(i)] = i;
 }
 
-export function isWebSimulator(): boolean {
-  return Platform.OS === 'web';
-}
-
+/** Trả về URL mặc định của PC Desktop Bridge trong mạng LAN. */
 export function getDefaultDesktopBridgeUrl(): string {
-  return isWebSimulator() ? 'http://localhost:8384' : 'http://10.10.10.66:8384';
+  return 'http://10.10.10.66:8384';
 }
 
+/** Trả về tên thiết bị Android mặc định. */
 export function getDefaultMobileDeviceName(): string {
-  return isWebSimulator() ? 'Android-Sim' : 'Android-Phone';
+  return 'Android-Phone';
 }
 
+/** Nhả luồng JS ngắn (`setTimeout 0`) để giao diện không bị đơ khi xử lý nhiều file liên tiếp. */
+export function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** Tính chính xác số byte gốc từ chuỗi Base64 trong O(1) mà không cần decode sang Uint8Array. */
+export function getBase64ByteLength(base64: string): number {
+  const clean = /\s/.test(base64) ? base64.replace(/[\r\n\s]/g, '') : base64;
+  if (!clean) return 0;
+  let padding = 0;
+  if (clean.endsWith('==')) padding = 2;
+  else if (clean.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
+
+/** Giải mã chuỗi Base64 sang `Uint8Array` thuần JS (không phụ thuộc `Buffer` của Node). */
 export function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
   const clean = base64.replace(/[\r\n\s]/g, '');
   if (!clean) {
@@ -56,6 +76,7 @@ export function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+/** Mã hóa mảng byte `Uint8Array` sang chuỗi Base64 để ghi qua SAF hoặc gửi API JSON. */
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   let result = '';
   const len = bytes.length;
@@ -81,16 +102,14 @@ function arrayBufferToHex(buffer: ArrayBuffer): string {
   return hex;
 }
 
+/** Tính mã băm SHA-256 dạng hex từ dữ liệu Base64 bằng `expo-crypto` trên Android. */
 export async function computeSha256HexFromBase64(base64Content: string): Promise<string> {
   const bytes = base64ToUint8Array(base64Content);
-  if (isWebSimulator() && globalThis.crypto?.subtle) {
-    const digestBuf = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-    return arrayBufferToHex(digestBuf);
-  }
   const digestBuf = await Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, bytes);
   return arrayBufferToHex(digestBuf);
 }
 
+/** Kiểm tra tên file/thư mục có thuộc danh sách bỏ qua đồng bộ (nhưng vẫn giữ `list-file.md` để đọc chỉ mục). */
 export function shouldIgnoreSyncFileName(name: string): boolean {
   return shouldIgnoreSyncEntryName(name, { ignoreListFile: false });
 }
@@ -99,14 +118,8 @@ const NATIVE_CONFIG_FILE_URI = `${
   FileSystem.documentDirectory ?? 'file:///data/local/tmp/'
 }foldersync-mobile-config.json`;
 
+/** Đọc chuỗi JSON cấu hình thô từ file nội bộ của app Android. */
 export async function readRawMobileConfigJson(): Promise<string | null> {
-  if (isWebSimulator()) {
-    try {
-      return globalThis.localStorage?.getItem(WEB_CONFIG_STORAGE_KEY) ?? null;
-    } catch {
-      return null;
-    }
-  }
   const info = await FileSystem.getInfoAsync(NATIVE_CONFIG_FILE_URI);
   if (!info.exists) {
     return null;
@@ -114,16 +127,9 @@ export async function readRawMobileConfigJson(): Promise<string | null> {
   return FileSystem.readAsStringAsync(NATIVE_CONFIG_FILE_URI);
 }
 
+/** Ghi chuỗi JSON cấu hình thô xuống file nội bộ của app Android. */
 export async function writeRawMobileConfigJson(json: string): Promise<void> {
-  if (isWebSimulator()) {
-    globalThis.localStorage?.setItem(WEB_CONFIG_STORAGE_KEY, json);
-    return;
-  }
   await FileSystem.writeAsStringAsync(NATIVE_CONFIG_FILE_URI, json);
-}
-
-function extractLinuxPathFromDevUri(uri: string): string {
-  return uri.startsWith(DEV_FS_PREFIX) ? uri.slice(DEV_FS_PREFIX.length) : uri;
 }
 
 function extractFileNameFromSafUri(uri: string): string {
@@ -132,44 +138,8 @@ function extractFileNameFromSafUri(uri: string): string {
   return parts[parts.length - 1] || 'unknown';
 }
 
-export async function requestSyncDirectoryUri(suggestedLabel?: string): Promise<string | null> {
-  if (isWebSimulator()) {
-    const customPicker = (
-      globalThis as unknown as {
-        __pickMobileSimFolder?: (label?: string) => Promise<string | null>;
-      }
-    ).__pickMobileSimFolder;
-
-    let chosenPath: string | null = null;
-    if (customPicker) {
-      chosenPath = await customPicker(suggestedLabel);
-    } else if (typeof globalThis.prompt === 'function') {
-      const suffix = suggestedLabel
-        ? `-${suggestedLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
-        : '';
-      chosenPath = globalThis.prompt(
-        'Nhập đường dẫn thư mục trên máy Dev để giả lập bộ nhớ Điện thoại Android:',
-        `/tmp/foldersync-android-sim${suffix}`,
-      );
-    }
-
-    if (!chosenPath || !chosenPath.trim()) {
-      return null;
-    }
-
-    const res = await fetch('/__mobile_dev_fs/mkdir', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dir: chosenPath.trim() }),
-    });
-    if (!res.ok) {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errData.error || `Không thể tạo thư mục giả lập: ${chosenPath}`);
-    }
-    const data = (await res.json()) as { dir: string };
-    return `${DEV_FS_PREFIX}${data.dir}`;
-  }
-
+/** Mở hộp thoại chọn thư mục đồng bộ (Android SAF picker). */
+export async function requestSyncDirectoryUri(_suggestedLabel?: string): Promise<string | null> {
   const perm = await StorageAccessFramework.requestDirectoryPermissionsAsync();
   if (!perm.granted) {
     return null;
@@ -177,23 +147,11 @@ export async function requestSyncDirectoryUri(suggestedLabel?: string): Promise<
   return perm.directoryUri;
 }
 
+/** Sao chép các file cấp 1 từ thư mục cũ sang thư mục mới khi người dùng chọn chế độ `COPY_EXISTING`. */
 export async function copyDirectoryFilesFlat(
   fromDirUri: string,
   toDirUri: string,
 ): Promise<number> {
-  if (isWebSimulator()) {
-    const res = await fetch('/__mobile_dev_fs/copy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        fromDir: extractLinuxPathFromDevUri(fromDirUri),
-        toDir: extractLinuxPathFromDevUri(toDirUri),
-      }),
-    });
-    if (!res.ok) return 0;
-    const data = (await res.json()) as { copiedCount?: number };
-    return data.copiedCount ?? 0;
-  }
 
   let copiedCount = 0;
   const childUris = await StorageAccessFramework.readDirectoryAsync(fromDirUri);
@@ -220,6 +178,10 @@ export async function copyDirectoryFilesFlat(
   return copiedCount;
 }
 
+/**
+ * Quét đệ quy toàn bộ cây thư mục SAF trên Android thật, đồng thời đọc trước nội dung Base64 của từng file.
+ * Dùng cho chu kỳ đồng bộ đầy đủ (khi cần tính SHA-256 và phát hiện xóa/sửa cục bộ).
+ */
 async function scanNativeSafRecursive(
   dirUri: string,
   prefix: string,
@@ -245,6 +207,7 @@ async function scanNativeSafRecursive(
       continue;
     }
 
+    // Thử đọc như thư mục trước bằng `readDirectoryAsync`: nếu thành công thì đệ quy để giữ nguyên cấu trúc thư mục con
     // Prefer directory detection first to preserve folder structure correctly.
     try {
       await StorageAccessFramework.readDirectoryAsync(uri);
@@ -266,6 +229,10 @@ async function scanNativeSafRecursive(
   }
 }
 
+/**
+ * Tìm thư mục con `dirName` trong `parentDirUri` hoặc tạo mới nếu chưa tồn tại,
+ * đảm bảo không tạo thư mục trùng tên trên SAF khi ghi file ở đường dẫn con.
+ */
 async function ensureNativeSafSubdirectory(
   parentDirUri: string,
   dirName: string,
@@ -285,7 +252,29 @@ async function ensureNativeSafSubdirectory(
   return StorageAccessFramework.makeDirectoryAsync(parentDirUri, dirName);
 }
 
-export async function scanPlatformDirectory(directoryUri: string): Promise<{
+/** Lỗi ném ra khi thư mục đồng bộ đã bị xóa hoặc mất quyền SAF (kích hoạt Safety Guard thay vì đồng bộ xóa hàng loạt). */
+export class MissingLocalFolderError extends Error {
+  public readonly code = 'MISSING_LOCAL_FOLDER';
+
+  constructor(directoryUri: string) {
+    super(`Thư mục đồng bộ không còn tồn tại hoặc mất quyền truy cập: ${directoryUri}`);
+    this.name = 'MissingLocalFolderError';
+  }
+}
+
+/** Android SAF yêu cầu người dùng chọn lại quyền thư mục nên luôn trả về `false`. */
+export async function recreatePlatformDirectory(_directoryUri: string): Promise<boolean> {
+  return false;
+}
+
+/**
+ * Quét đầy đủ thư mục đồng bộ (trả về `uriMap`, nội dung Base64 của mọi file và `list-file.md`).
+ * Nếu `requireExisting: true` mà thư mục không tồn tại/mất quyền SAF, ném `MissingLocalFolderError`.
+ */
+export async function scanPlatformDirectory(
+  directoryUri: string,
+  options?: { requireExisting?: boolean },
+): Promise<{
   uriMap: Map<string, string>;
   fileContentsB64: Map<string, string>;
   listFileMarkdown: string | null;
@@ -293,28 +282,13 @@ export async function scanPlatformDirectory(directoryUri: string): Promise<{
   const uriMap = new Map<string, string>();
   const fileContentsB64 = new Map<string, string>();
 
-  if (isWebSimulator()) {
-    const dir = extractLinuxPathFromDevUri(directoryUri);
-    const res = await fetch(`/__mobile_dev_fs/scan?dir=${encodeURIComponent(dir)}`);
-    if (!res.ok) {
-      return { uriMap, fileContentsB64, listFileMarkdown: null };
+  try {
+    await StorageAccessFramework.readDirectoryAsync(directoryUri);
+  } catch {
+    if (options?.requireExisting) {
+      throw new MissingLocalFolderError(directoryUri);
     }
-    const data = (await res.json()) as {
-      files: Array<{ relPath: string; b64: string }>;
-      listFileMarkdown: string | null;
-    };
-    for (const item of data.files) {
-      uriMap.set(item.relPath, `${DEV_FS_PREFIX}${dir}/${item.relPath}`);
-      fileContentsB64.set(item.relPath, item.b64);
-    }
-    if (data.listFileMarkdown !== null) {
-      uriMap.set(LIST_FILE_NAME, `${DEV_FS_PREFIX}${dir}/${LIST_FILE_NAME}`);
-    }
-    return {
-      uriMap,
-      fileContentsB64,
-      listFileMarkdown: data.listFileMarkdown,
-    };
+    return { uriMap, fileContentsB64, listFileMarkdown: null };
   }
 
   await scanNativeSafRecursive(directoryUri, '', uriMap, fileContentsB64);
@@ -333,6 +307,129 @@ export async function scanPlatformDirectory(directoryUri: string): Promise<{
   return { uriMap, fileContentsB64, listFileMarkdown };
 }
 
+export interface PlatformFastFileMeta {
+  relPath: string;
+  size?: number;
+  modifiedAt?: string;
+}
+
+/**
+ * Quét đệ quy chỉ thu thập danh sách `relPath` và `uriMap` trên SAF,
+ * bỏ qua bước đọc Base64 từng file để tránh nghẽn JS thread khi chuyển vùng hoặc mở danh sách file.
+ */
+async function scanNativeSafMetadataRecursive(
+  dirUri: string,
+  prefix: string,
+  uriMap: Map<string, string>,
+  fileMetaList: PlatformFastFileMeta[],
+  includeStat = false,
+): Promise<void> {
+  let childUris: string[] = [];
+  try {
+    childUris = await StorageAccessFramework.readDirectoryAsync(dirUri);
+  } catch {
+    return;
+  }
+
+  let processedCount = 0;
+  for (const uri of childUris) {
+    const name = extractFileNameFromSafUri(uri);
+    if (shouldIgnoreSyncFileName(name)) {
+      continue;
+    }
+
+    const relPath = prefix ? `${prefix}/${name}` : name;
+    if (relPath === LIST_FILE_NAME) {
+      uriMap.set(relPath, uri);
+      continue;
+    }
+
+    try {
+      await StorageAccessFramework.readDirectoryAsync(uri);
+      await scanNativeSafMetadataRecursive(uri, relPath, uriMap, fileMetaList, includeStat);
+      continue;
+    } catch {
+      // Not a directory -> record URI only without reading Base64 or hashing
+    }
+
+    uriMap.set(relPath, uri);
+    let size: number | undefined;
+    let modifiedAt: string | undefined;
+    if (includeStat) {
+      try {
+        const info = await FileSystem.getInfoAsync(uri);
+        if (info.exists) {
+          if ('size' in info && typeof info.size === 'number') {
+            size = info.size;
+          }
+          if ('modificationTime' in info && typeof info.modificationTime === 'number') {
+            const rawMs =
+              info.modificationTime < 1e12 ? info.modificationTime * 1000 : info.modificationTime;
+            modifiedAt = new Date(rawMs).toISOString();
+          }
+        }
+      } catch {
+        // Bỏ qua lỗi đọc stat trên một số SAF provider
+      }
+      processedCount += 1;
+      if (processedCount % 4 === 0) {
+        await yieldToUi();
+      }
+    }
+    fileMetaList.push({ relPath, size, modifiedAt });
+  }
+}
+
+/**
+ * Quét nhanh chỉ mục & URI để hiển thị UI / chuyển vùng tức thì,
+ * KHÔNG đọc nội dung Base64 và KHÔNG băm SHA-256 trên JS thread.
+ */
+export async function scanPlatformDirectoryFast(
+  directoryUri: string,
+  options?: { requireExisting?: boolean; includeStat?: boolean },
+): Promise<{
+  uriMap: Map<string, string>;
+  fileMetaList: PlatformFastFileMeta[];
+  listFileMarkdown: string | null;
+}> {
+  const uriMap = new Map<string, string>();
+  const fileMetaList: PlatformFastFileMeta[] = [];
+
+  try {
+    await StorageAccessFramework.readDirectoryAsync(directoryUri);
+  } catch {
+    if (options?.requireExisting) {
+      throw new MissingLocalFolderError(directoryUri);
+    }
+    return { uriMap, fileMetaList, listFileMarkdown: null };
+  }
+
+  await scanNativeSafMetadataRecursive(
+    directoryUri,
+    '',
+    uriMap,
+    fileMetaList,
+    Boolean(options?.includeStat),
+  );
+  let listFileMarkdown: string | null = null;
+  const listFileUri = uriMap.get(LIST_FILE_NAME);
+  if (listFileUri) {
+    try {
+      listFileMarkdown = await FileSystem.readAsStringAsync(listFileUri, {
+        encoding: FileSystem.EncodingType.UTF8,
+      });
+    } catch {
+      listFileMarkdown = null;
+    }
+  }
+
+  return { uriMap, fileMetaList, listFileMarkdown };
+}
+
+/**
+ * Ghi file (text UTF-8 hoặc binary Base64) vào thư mục đồng bộ, tự tạo thư mục con nếu cần.
+ * Trên Android SAF luôn tìm URI sẵn có trước khi gọi `createFileAsync` để tránh sinh file trùng tên kiểu `file (1).jpg`.
+ */
 export async function writePlatformFile(
   directoryUri: string,
   uriMap: Map<string, string>,
@@ -341,26 +438,6 @@ export async function writePlatformFile(
   isBase64: boolean,
 ): Promise<string> {
   const normalizedRelPath = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-
-  if (isWebSimulator()) {
-    const dir = extractLinuxPathFromDevUri(directoryUri);
-    const res = await fetch('/__mobile_dev_fs/write', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        dir,
-        relPath: normalizedRelPath,
-        content,
-        isBase64,
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`Không thể ghi file giả lập "${normalizedRelPath}".`);
-    }
-    const uri = `${DEV_FS_PREFIX}${dir}/${normalizedRelPath}`;
-    uriMap.set(normalizedRelPath, uri);
-    return uri;
-  }
 
   let existingUri = uriMap.get(normalizedRelPath);
   if (!existingUri) {
@@ -418,76 +495,466 @@ export async function writePlatformFile(
   return fileUri;
 }
 
+/** Lỗi ném ra khi người dùng mở một file có trong `list-file.md` nhưng chưa tải về máy cục bộ. */
+export class FileNotLocalYetError extends Error {
+  public readonly code = 'FILE_NOT_LOCAL_YET';
+
+  constructor(relativePath: string) {
+    super(
+      `File "${relativePath}" chưa tải về điện thoại (đang chờ máy khác đồng bộ). Hãy đợi đồng bộ xong hoặc bấm Đồng bộ ngay!`,
+    );
+    this.name = 'FileNotLocalYetError';
+  }
+}
+
+/**
+ * Tìm lại URI của một file theo `relativePath` nếu `uriMap` cục bộ chưa có (ví dụ vừa tải hoặc vừa đổi vùng).
+ */
+export async function resolvePlatformFileUri(
+  directoryUri: string,
+  uriMap: Map<string, string>,
+  relativePath: string,
+): Promise<string | null> {
+  const normalizedRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const cached = uriMap.get(normalizedRel);
+  if (cached) {
+    return cached;
+  }
+
+  if (!directoryUri) return null;
+  try {
+    let currentDirUri = directoryUri;
+    const segments = normalizedRel.split('/').filter(Boolean);
+    if (segments.length === 0) return null;
+
+    for (let i = 0; i < segments.length; i++) {
+      const targetName = segments[i];
+      const children = await StorageAccessFramework.readDirectoryAsync(currentDirUri);
+      const matched = children.find((childUri) => extractFileNameFromSafUri(childUri) === targetName);
+      if (!matched) return null;
+      if (i === segments.length - 1) {
+        uriMap.set(normalizedRel, matched);
+        return matched;
+      }
+      currentDirUri = matched;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Đọc nội dung một file dưới dạng chuỗi Base64 từ SAF URI (chặn URI rỗng). */
 export async function readPlatformFileBase64(
   directoryUri: string,
   fileUri: string,
   relativePath: string,
 ): Promise<string> {
-  if (isWebSimulator()) {
-    const dir = extractLinuxPathFromDevUri(directoryUri);
-    const res = await fetch(
-      `/__mobile_dev_fs/read?dir=${encodeURIComponent(dir)}&relPath=${encodeURIComponent(
-        relativePath,
-      )}`,
-    );
-    if (!res.ok) {
-      throw new Error(`Không thể đọc file giả lập "${relativePath}".`);
-    }
-    const data = (await res.json()) as { b64: string };
-    return data.b64;
+  const effectiveUri =
+    fileUri || (await resolvePlatformFileUri(directoryUri, new Map(), relativePath));
+  if (!effectiveUri) {
+    throw new FileNotLocalYetError(relativePath);
   }
 
-  return FileSystem.readAsStringAsync(fileUri, {
+  return FileSystem.readAsStringAsync(effectiveUri, {
     encoding: FileSystem.EncodingType.Base64,
   });
 }
 
+/** Xóa file cục bộ qua `StorageAccessFramework.deleteAsync`. */
 export async function deletePlatformFile(
-  directoryUri: string,
+  _directoryUri: string,
   fileUri: string | undefined,
-  relativePath: string,
+  _relativePath: string,
 ): Promise<void> {
-  if (isWebSimulator()) {
-    const dir = extractLinuxPathFromDevUri(directoryUri);
-    await fetch('/__mobile_dev_fs/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dir, relPath: relativePath }),
-    }).catch(() => undefined);
-    return;
-  }
-
   if (fileUri) {
     await StorageAccessFramework.deleteAsync(fileUri, { idempotent: true });
   }
 }
 
+/**
+ * Tải file từ URL (Google Drive hoặc LAN) về dạng Base64 kèm callback tiến độ theo byte
+ * bằng `FileSystem.createDownloadResumable` ra file cache tạm rồi xóa file tạm.
+ */
 export async function downloadUrlAsBase64(
   url: string,
   headers: Record<string, string>,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void,
+  idleTimeoutMs = 15_000,
 ): Promise<string> {
-  if (isWebSimulator()) {
-    const res = await fetch(url, { headers });
-    if (!res.ok) {
-      throw new Error(`Tải file từ Google Drive thất bại (HTTP ${res.status}).`);
-    }
-    const buf = await res.arrayBuffer();
-    return uint8ArrayToBase64(new Uint8Array(buf));
-  }
-
   const tmpLocal = `${FileSystem.cacheDirectory ?? ''}dl_${Date.now()}_${Math.random()
     .toString(36)
     .slice(2, 8)}`;
-  const dlRes = await FileSystem.downloadAsync(url, tmpLocal, { headers });
+  onProgress?.(0, 0);
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  let downloadResumable: ReturnType<typeof FileSystem.createDownloadResumable> | null = null;
+  const resetIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      void downloadResumable?.cancelAsync().catch(() => undefined);
+    }, idleTimeoutMs);
+  };
+  const clearIdle = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  downloadResumable = FileSystem.createDownloadResumable(
+    url,
+    tmpLocal,
+    { headers },
+    (dp) => {
+      resetIdle();
+      const total = dp.totalBytesExpectedToWrite > 0 ? dp.totalBytesExpectedToWrite : 0;
+      onProgress?.(dp.totalBytesWritten, total);
+    },
+  );
+  resetIdle();
+  let dlRes: Awaited<ReturnType<typeof downloadResumable.downloadAsync>> | undefined;
   try {
+    dlRes = await downloadResumable.downloadAsync();
+    if (timedOut) {
+      throw new Error(`Tải file bị ngắt do hết thời gian chờ (${idleTimeoutMs}ms).`);
+    }
+    if (!dlRes || !dlRes.uri) {
+      throw new Error('Không thể tải file.');
+    }
+    if (typeof dlRes.status === 'number' && dlRes.status >= 400) {
+      throw new Error(`Tải file thất bại (HTTP ${dlRes.status}).`);
+    }
     return await FileSystem.readAsStringAsync(dlRes.uri, {
       encoding: FileSystem.EncodingType.Base64,
     });
   } finally {
-    await FileSystem.deleteAsync(dlRes.uri, { idempotent: true });
+    clearIdle();
+    await FileSystem.deleteAsync(dlRes?.uri ?? tmpLocal, { idempotent: true });
   }
 }
 
+/** Trả về dung lượng bộ nhớ trống còn lại (byte) trên thiết bị Android, hoặc `null` nếu không đọc được. */
+export async function getPlatformFreeDiskBytes(_directoryUri: string): Promise<number | null> {
+  try {
+    const free = await FileSystem.getFreeDiskStorageAsync();
+    return typeof free === 'number' && Number.isFinite(free) ? free : null;
+  } catch {
+    return null;
+  }
+}
+
+const LAN_AUTH_HEADER = 'x-foldersync-lan-token';
+
+/**
+ * Dò song song các thiết bị cùng mạng LAN (từ `zones-registry.json` và `desktopBridgeUrl` dự phòng)
+ * qua endpoint `/api/lan/ping` với timeout ngắn (~700ms).
+ */
+export async function probeMobileLanPeers(params: {
+  selfDeviceName: string;
+  peers: LanPeerInfo[];
+  desktopBridgeUrl?: string;
+  lanAuthSecret: string | null;
+  timeoutMs?: number;
+}): Promise<ReachableLanPeer[]> {
+  const { selfDeviceName, peers, desktopBridgeUrl, lanAuthSecret, timeoutMs = 700 } = params;
+  if (!lanAuthSecret) {
+    return [];
+  }
+
+  const candidateEndpoints = new Map<string, string[]>();
+  for (const peer of peers) {
+    if (!peer.deviceName || peer.deviceName === selfDeviceName) continue;
+    for (const rawEp of peer.endpoints) {
+      const ep = rawEp.trim().replace(/\/+$/, '');
+      if (!ep) continue;
+      if (!candidateEndpoints.has(ep)) {
+        candidateEndpoints.set(ep, peer.zoneIds);
+      }
+    }
+  }
+
+  const bridgeEp = desktopBridgeUrl?.trim().replace(/\/+$/, '');
+  if (bridgeEp && !candidateEndpoints.has(bridgeEp)) {
+    candidateEndpoints.set(bridgeEp, []);
+  }
+
+  if (candidateEndpoints.size === 0) {
+    return [];
+  }
+
+  const checks = [...candidateEndpoints.entries()].map(
+    async ([endpoint, fallbackZones]): Promise<ReachableLanPeer | null> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const startedAt = Date.now();
+      try {
+        const res = await fetch(`${endpoint}/api/lan/ping`, {
+          method: 'GET',
+          headers: { [LAN_AUTH_HEADER]: lanAuthSecret },
+          signal: controller.signal,
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          deviceName?: string;
+          zoneIds?: string[];
+        };
+        if (!data.ok || !data.deviceName || data.deviceName === selfDeviceName) {
+          return null;
+        }
+        return {
+          deviceName: data.deviceName,
+          endpoint,
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          zoneIds: Array.isArray(data.zoneIds) ? data.zoneIds.map(String) : fallbackZones,
+        };
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  );
+
+  const settled = await Promise.all(checks);
+  const bestByDevice = new Map<string, ReachableLanPeer>();
+  for (const item of settled) {
+    if (!item) continue;
+    const prev = bestByDevice.get(item.deviceName);
+    if (!prev || item.latencyMs < prev.latencyMs) {
+      bestByDevice.set(item.deviceName, item);
+    }
+  }
+
+  return [...bestByDevice.values()].sort((a, b) => a.latencyMs - b.latencyMs);
+}
+
+/** Tải trực tiếp một file từ máy cùng mạng LAN về dạng Base64 kèm tiến độ theo byte. */
+export async function downloadFromLanPeerAsBase64(params: {
+  endpoint: string;
+  lanAuthSecret: string;
+  zoneId: string;
+  relativePath: string;
+  onProgress?: (loadedBytes: number, totalBytes: number) => void;
+}): Promise<string> {
+  const base = params.endpoint.replace(/\/+$/, '');
+  const url = `${base}/api/lan/file?zoneId=${encodeURIComponent(
+    params.zoneId,
+  )}&path=${encodeURIComponent(params.relativePath)}`;
+  return downloadUrlAsBase64(url, { [LAN_AUTH_HEADER]: params.lanAuthSecret }, params.onProgress);
+}
+
+/**
+ * Đẩy trực tiếp một file từ điện thoại sang máy cùng mạng LAN qua HTTP POST:
+ * - Trên Android thật: stream native qua `FileSystem.createUploadTask` (`BINARY_CONTENT`) không nghẽn JS thread.
+ * - Trên Web Simulator: dùng `predecodedBytes` + XHR có idle timeout chống treo.
+ * - Trả về `{ ok: false, conflict: true }` khi máy nhận báo `409` để engine đẩy qua Cloud xử lý xung đột.
+ */
+export async function uploadBase64ToLanPeer(params: {
+  endpoint: string;
+  lanAuthSecret: string;
+  zoneId: string;
+  relativePath: string;
+  fileUri?: string;
+  base64Content?: string;
+  predecodedBytes?: Uint8Array<ArrayBuffer>;
+  sha256: string;
+  baseSha256?: string;
+  modifiedAt: string;
+  updatedBy: string;
+  expectedFileBytes?: number;
+  idleTimeoutMs?: number;
+  onProgress?: (loadedBytes: number, totalBytes: number) => void;
+}): Promise<{ ok: boolean; conflict?: boolean; diskFull?: boolean }> {
+  const idleTimeoutMs = params.idleTimeoutMs ?? 15_000;
+  const base = params.endpoint.replace(/\/+$/, '');
+  const baseParam = params.baseSha256 ? `&baseSha256=${encodeURIComponent(params.baseSha256)}` : '';
+  const url = `${base}/api/lan/file?zoneId=${encodeURIComponent(
+    params.zoneId,
+  )}&path=${encodeURIComponent(params.relativePath)}&sha256=${encodeURIComponent(
+    params.sha256,
+  )}${baseParam}&modifiedAt=${encodeURIComponent(params.modifiedAt)}&updatedBy=${encodeURIComponent(
+    params.updatedBy,
+  )}`;
+
+  // Nhánh native Android: stream nhị phân trực tiếp qua FileSystem.createUploadTask (tránh decode Base64 trong JS)
+  if (params.fileUri) {
+    const targetTotal = params.expectedFileBytes ?? 0;
+    params.onProgress?.(0, targetTotal);
+
+    let localFileUri = params.fileUri;
+    let tempCacheUri: string | null = null;
+    if (!localFileUri.startsWith('file://')) {
+      tempCacheUri = `${FileSystem.cacheDirectory ?? ''}lan_up_${Date.now()}_${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+      await FileSystem.copyAsync({ from: params.fileUri, to: tempCacheUri });
+      localFileUri = tempCacheUri;
+    }
+
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    let task: ReturnType<typeof FileSystem.createUploadTask> | null = null;
+    const resetIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        void task?.cancelAsync().catch(() => undefined);
+      }, idleTimeoutMs);
+    };
+    const clearIdle = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    try {
+      task = FileSystem.createUploadTask(
+        url,
+        localFileUri,
+        {
+          httpMethod: 'POST',
+          uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+          headers: {
+            [LAN_AUTH_HEADER]: params.lanAuthSecret,
+            'Content-Type': 'application/octet-stream',
+          },
+        },
+        (up) => {
+          resetIdle();
+          const denom = up.totalBytesExpectedToSend > 0 ? up.totalBytesExpectedToSend : targetTotal;
+          params.onProgress?.(up.totalBytesSent, denom);
+        },
+      );
+      resetIdle();
+      const upRes = await task.uploadAsync();
+      clearIdle();
+      if (timedOut) {
+        throw new Error(`Đẩy file qua LAN quá thời gian chờ (${idleTimeoutMs}ms).`);
+      }
+      if (!upRes) {
+        throw new Error('Không nhận được phản hồi khi gửi file qua LAN.');
+      }
+      if (upRes.status === 409) {
+        return { ok: false, conflict: true };
+      }
+      if (upRes.status === 507) {
+        return { ok: false, diskFull: true };
+      }
+      if (upRes.status >= 200 && upRes.status < 300) {
+        params.onProgress?.(targetTotal, targetTotal);
+        return { ok: true };
+      }
+      throw new Error(`Đẩy file qua LAN thất bại (HTTP ${upRes.status}).`);
+    } finally {
+      clearIdle();
+      if (tempCacheUri) {
+        await FileSystem.deleteAsync(tempCacheUri, { idempotent: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  let bytes = params.predecodedBytes;
+  if (!bytes) {
+    await yieldToUi();
+    bytes = base64ToUint8Array(params.base64Content ?? '');
+  }
+  const targetTotal =
+    params.expectedFileBytes && params.expectedFileBytes > 0
+      ? params.expectedFileBytes
+      : bytes.byteLength;
+
+  if (typeof XMLHttpRequest !== 'undefined') {
+    params.onProgress?.(0, targetTotal);
+    return new Promise<{ ok: boolean; conflict?: boolean; diskFull?: boolean }>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearIdle = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+      };
+      const resetIdle = () => {
+        clearIdle();
+        idleTimer = setTimeout(() => {
+          xhr.abort();
+          reject(new Error(`Đẩy file qua LAN quá thời gian chờ (${idleTimeoutMs}ms).`));
+        }, idleTimeoutMs);
+      };
+
+      xhr.open('POST', url, true);
+      xhr.setRequestHeader(LAN_AUTH_HEADER, params.lanAuthSecret);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+      xhr.upload.onprogress = (ev) => {
+        resetIdle();
+        const denom = ev.lengthComputable && ev.total > 0 ? ev.total : targetTotal;
+        const ratio = denom > 0 ? Math.min(1, ev.loaded / denom) : 0;
+        params.onProgress?.(Math.round(ratio * targetTotal), targetTotal);
+      };
+
+      xhr.onload = () => {
+        clearIdle();
+        if (xhr.status === 409) {
+          resolve({ ok: false, conflict: true });
+          return;
+        }
+        if (xhr.status === 507) {
+          resolve({ ok: false, diskFull: true });
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          params.onProgress?.(targetTotal, targetTotal);
+          resolve({ ok: true });
+          return;
+        }
+        reject(new Error(`Đẩy file qua LAN thất bại (HTTP ${xhr.status}).`));
+      };
+      xhr.onerror = () => {
+        clearIdle();
+        reject(new Error('Lỗi kết nối LAN khi gửi file.'));
+      };
+      xhr.onabort = () => {
+        clearIdle();
+        reject(new Error('Đã hủy gửi file qua LAN.'));
+      };
+      resetIdle();
+      xhr.send(bytes!.buffer);
+    });
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), idleTimeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        [LAN_AUTH_HEADER]: params.lanAuthSecret,
+        'Content-Type': 'application/octet-stream',
+      },
+      body: bytes.buffer,
+      signal: controller.signal,
+    });
+    if (res.status === 409) {
+      return { ok: false, conflict: true };
+    }
+    if (res.status === 507) {
+      return { ok: false, diskFull: true };
+    }
+    if (!res.ok) {
+      throw new Error(`Đẩy file qua LAN thất bại (HTTP ${res.status}).`);
+    }
+    return { ok: true };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Suy đoán MIME type từ phần mở rộng tên file để xem ảnh hoặc mở bằng app ngoài trên Android. */
 export function getMimeTypeFromFileName(relativePath: string): string {
   const ext = relativePath.split('.').pop()?.toLowerCase() ?? '';
   switch (ext) {
@@ -528,21 +995,23 @@ export function getMimeTypeFromFileName(relativePath: string): string {
   }
 }
 
+/** Đọc nội dung file văn bản UTF-8 để hiển thị trong trình xem/sửa in-app. */
 export async function readPlatformFileText(
   directoryUri: string,
   fileUri: string,
   relativePath: string,
 ): Promise<string> {
-  if (!isWebSimulator() && fileUri) {
-    return FileSystem.readAsStringAsync(fileUri, {
-      encoding: FileSystem.EncodingType.UTF8,
-    });
+  const effectiveUri =
+    fileUri || (await resolvePlatformFileUri(directoryUri, new Map(), relativePath));
+  if (!effectiveUri) {
+    throw new FileNotLocalYetError(relativePath);
   }
-  const b64 = await readPlatformFileBase64(directoryUri, fileUri, relativePath);
-  const bytes = base64ToUint8Array(b64);
-  return new TextDecoder('utf-8').decode(bytes);
+  return FileSystem.readAsStringAsync(effectiveUri, {
+    encoding: FileSystem.EncodingType.UTF8,
+  });
 }
 
+/** Đổi tên hoặc di chuyển đường dẫn file bằng cách ghi sang đường dẫn mới rồi xóa bản cũ. */
 export async function renamePlatformFile(
   directoryUri: string,
   uriMap: Map<string, string>,
@@ -557,22 +1026,17 @@ export async function renamePlatformFile(
   return newUri;
 }
 
+/**
+ * Mở file bằng ứng dụng ngoài trên Android:
+ * sao chép từ SAF sang cache nội bộ rồi lấy `content://` FileProvider URI kèm quyền đọc
+ * (`FLAG_GRANT_READ_URI_PERMISSION`) để các app xem ảnh/video/PDF không bị lỗi từ chối truy cập SAF.
+ */
 export async function openPlatformFileExternal(
-  directoryUri: string,
+  _directoryUri: string,
   fileUri: string | undefined,
   relativePath: string,
 ): Promise<void> {
   const mimeType = getMimeTypeFromFileName(relativePath);
-  if (isWebSimulator()) {
-    const b64 = await readPlatformFileBase64(directoryUri, fileUri ?? '', relativePath);
-    const bytes = base64ToUint8Array(b64);
-    const blob = new Blob([bytes], { type: mimeType });
-    const blobUrl = URL.createObjectURL(blob);
-    window.open(blobUrl, '_blank', 'noopener,noreferrer');
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
-    return;
-  }
-
   if (!fileUri) {
     throw new Error('Không tìm thấy URI của file trên thiết bị.');
   }
@@ -625,6 +1089,10 @@ function inferExtensionFromMime(mimeType?: string | null, fallbackKind?: Messeng
   return 'bin';
 }
 
+/**
+ * Mở bộ chọn ảnh/video (`ImagePicker`) hoặc tài liệu (`DocumentPicker`) kiểu Messenger
+ * rồi sao chép các tệp được chọn vào thư mục đồng bộ hiện tại (theo `targetSubDir`).
+ */
 export async function pickAndCopyFilesToSyncFolder(options: {
   directoryUri: string;
   uriMap: Map<string, string>;
@@ -637,91 +1105,86 @@ export async function pickAndCopyFilesToSyncFolder(options: {
     uri: string;
     name: string;
     mimeType?: string | null;
+    fallbackKind: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
   }
   const assets: PickedAsset[] = [];
 
-  if (kind === 'DOCUMENT') {
-    const docRes = await DocumentPicker.getDocumentAsync({
-      multiple: true,
-      copyToCacheDirectory: true,
+  // Dùng DocumentPicker cho cả Ảnh/Video/Tài liệu để Android giữ nguyên 100% tên file gốc thật
+  // thay vì bị Android Photo Picker ẩn tên gốc thành chuỗi số MediaStore (1000047145.jpg).
+  const mimeFilter: string | string[] =
+    kind === 'IMAGE'
+      ? 'image/*'
+      : kind === 'VIDEO'
+        ? 'video/*'
+        : kind === 'MEDIA'
+          ? ['image/*', 'video/*']
+          : '*/*';
+
+  const docRes = await DocumentPicker.getDocumentAsync({
+    type: mimeFilter,
+    multiple: true,
+    copyToCacheDirectory: false,
+  });
+  if (docRes.canceled || !docRes.assets || docRes.assets.length === 0) {
+    return [];
+  }
+  for (const a of docRes.assets) {
+    const inferredKind: 'IMAGE' | 'VIDEO' | 'DOCUMENT' =
+      kind === 'VIDEO' || a.mimeType?.startsWith('video/')
+        ? 'VIDEO'
+        : kind === 'IMAGE' || a.mimeType?.startsWith('image/')
+          ? 'IMAGE'
+          : 'DOCUMENT';
+    assets.push({
+      uri: a.uri,
+      name: a.name || decodeURIComponent(a.uri.split('/').pop() || ''),
+      mimeType: a.mimeType,
+      fallbackKind: inferredKind,
     });
-    if (docRes.canceled || !docRes.assets || docRes.assets.length === 0) {
-      return [];
-    }
-    for (const a of docRes.assets) {
-      assets.push({
-        uri: a.uri,
-        name: a.name || a.uri.split('/').pop() || `doc_${Date.now()}.bin`,
-        mimeType: a.mimeType,
-      });
-    }
-  } else {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) {
-      throw new Error('Vui lòng cấp quyền truy cập Thư viện ảnh & video cho ứng dụng.');
-    }
-    const mediaTypes: ImagePicker.MediaType[] =
-      kind === 'IMAGE'
-        ? ['images']
-        : kind === 'VIDEO'
-          ? ['videos']
-          : ['images', 'videos'];
-    const imgRes = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes,
-      allowsMultipleSelection: true,
-      quality: 1,
-    });
-    if (imgRes.canceled || !imgRes.assets || imgRes.assets.length === 0) {
-      return [];
-    }
-    for (let i = 0; i < imgRes.assets.length; i++) {
-      const a = imgRes.assets[i];
-      const ext = inferExtensionFromMime(a.mimeType, a.type === 'video' ? 'VIDEO' : 'IMAGE');
-      const rawName = a.fileName || decodeURIComponent(a.uri.split('/').pop() || '');
-      const fallbackName = `${a.type === 'video' ? 'video' : 'image'}_${Date.now()}_${i + 1}.${ext}`;
-      const chosenName =
-        rawName && rawName.includes('.') ? rawName : fallbackName;
-      assets.push({
-        uri: a.uri,
-        name: chosenName,
-        mimeType: a.mimeType,
-      });
-    }
   }
 
   const copiedPaths: string[] = [];
+  const existingPaths = new Set<string>(uriMap.keys());
   const cleanPrefix = targetSubDir ? targetSubDir.replace(/^\/+|\/+$/g, '') : '';
 
   for (const asset of assets) {
-    const safeFileName = asset.name.replace(/[\\/]+/g, '_').trim() || `file_${Date.now()}`;
-    const relPath = cleanPrefix ? `${cleanPrefix}/${safeFileName}` : safeFileName;
+    const relPath = resolveUniqueUploadPath({
+      rawName: asset.name,
+      fallbackKind: asset.fallbackKind,
+      mimeType: asset.mimeType,
+      existingPaths,
+      subDir: cleanPrefix,
+    });
+    existingPaths.add(relPath);
 
     let b64 = '';
-    if (isWebSimulator()) {
+    try {
+      b64 = await FileSystem.readAsStringAsync(asset.uri, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+    } catch {
+      const safeBase = relPath.split('/').pop() || 'file';
+      const tmpUri = `${FileSystem.cacheDirectory ?? ''}pick_${Date.now()}_${safeBase}`;
       try {
-        const res = await fetch(asset.uri);
-        const buf = await res.arrayBuffer();
-        b64 = uint8ArrayToBase64(new Uint8Array(buf));
-      } finally {
-        if (asset.uri.startsWith('blob:')) {
-          URL.revokeObjectURL(asset.uri);
-        }
-      }
-    } else {
-      try {
-        b64 = await FileSystem.readAsStringAsync(asset.uri, {
+        await FileSystem.copyAsync({ from: asset.uri, to: tmpUri });
+        b64 = await FileSystem.readAsStringAsync(tmpUri, {
           encoding: FileSystem.EncodingType.Base64,
         });
       } catch {
-        const tmpUri = `${FileSystem.cacheDirectory ?? ''}pick_${Date.now()}_${safeFileName}`;
-        await FileSystem.copyAsync({ from: asset.uri, to: tmpUri });
-        try {
-          b64 = await FileSystem.readAsStringAsync(tmpUri, {
-            encoding: FileSystem.EncodingType.Base64,
-          });
-        } finally {
-          await FileSystem.deleteAsync(tmpUri, { idempotent: true });
+        // Fallback cuối cho Expo Go / Android OEM khi SAF chặn FileSystem: đọc luồng content:// qua fetch()
+        const res = await fetch(asset.uri);
+        if (!res.ok) {
+          throw new Error(`Không thể đọc file "${safeBase}" (HTTP ${res.status}).`);
         }
+        const buf = await res.arrayBuffer();
+        b64 = uint8ArrayToBase64(new Uint8Array(buf));
+      } finally {
+        await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => undefined);
+      }
+    } finally {
+      const cacheDir = FileSystem.cacheDirectory;
+      if (cacheDir && asset.uri.startsWith(cacheDir)) {
+        await FileSystem.deleteAsync(asset.uri, { idempotent: true }).catch(() => undefined);
       }
     }
 

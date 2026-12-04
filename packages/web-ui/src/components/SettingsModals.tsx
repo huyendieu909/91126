@@ -1,3 +1,7 @@
+/**
+ * Panel quản lý tích hợp dịch vụ ngoài: đăng nhập Google Drive OAuth và ghép nối Telegram 1-Chạm.
+ * Hỗ trợ tự động dò chat Telegram sau khi người dùng bấm START trong app Telegram.
+ */
 import React, { useEffect, useState } from 'react';
 import {
   Cloud,
@@ -10,24 +14,48 @@ import {
   KeyRound,
   ExternalLink,
   MessageSquare,
+  Wifi,
+  Zap,
 } from 'lucide-react';
 import type {
   PublicAppConfig,
+  SyncStatusSnapshot,
   TelegramChatCandidate,
   TelegramPairingSession,
+  TransferModePreference,
+  TransferRuntimeStatus,
 } from '@foldersync/shared';
 import { api } from '../services/api';
 
+/** Props cho component IntegrationsPanel. */
 interface IntegrationsPanelProps {
+  /** Cấu hình công khai hiện tại (chứa trạng thái Google Auth, Telegram Bot và chế độ truyền tải). */
   config: PublicAppConfig;
+  /** Trạng thái kênh truyền tải LAN / Google Drive thời gian thực. */
+  transferStatus?: TransferRuntimeStatus | null;
+  /** Callback cập nhật cấu hình lên component cha sau khi kết nối/ngắt kết nối. */
   onConfigUpdated: (cfg: PublicAppConfig) => void;
+  /** Callback cập nhật trạng thái kênh truyền tải lên component cha sau khi đổi chế độ hoặc dò LAN. */
+  onTransferUpdated?: (transfer: TransferRuntimeStatus, status?: SyncStatusSnapshot) => void;
 }
 
+/**
+ * Hiển thị thẻ cấu hình Google Drive, Telegram Thông Báo 1-Chạm và Kênh Truyền Tải (LAN / Cloud).
+ */
 export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
   config,
+  transferStatus,
   onConfigUpdated,
+  onTransferUpdated,
 }) => {
   const [googleMsg, setGoogleMsg] = useState<string | null>(null);
+  const [savingTransferMode, setSavingTransferMode] = useState(false);
+  const [probingLan, setProbingLan] = useState(false);
+  const [transferMsg, setTransferMsg] = useState<string | null>(null);
+  const [mobilePairCode, setMobilePairCode] = useState<{ code: string; expiresAt: number } | null>(
+    null,
+  );
+  const [creatingPairCode, setCreatingPairCode] = useState(false);
 
   // Telegram 1-Click Pairing & Auto-Discovery states
   const hasSavedToken = config.telegramBot.hasToken;
@@ -93,6 +121,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     };
   }, [pairingSession, botToken, onConfigUpdated]);
 
+  /** Mở popup đăng nhập Google OAuth2; khi xong popup sẽ gửi postMessage GOOGLE_AUTH_SUCCESS về App. */
   const handleGoogleLogin = async () => {
     setGoogleMsg(null);
     try {
@@ -103,11 +132,74 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
+  /** Ngắt kết nối tài khoản Google Drive hiện tại. */
   const handleGoogleDisconnect = async () => {
     const updated = await api.disconnectGoogle();
     onConfigUpdated(updated);
   };
 
+  /** Cập nhật chế độ truyền tải (Tự động / Chỉ mạng LAN / Chỉ Google Drive) và dò lại LAN ngay. */
+  const handleSelectTransferMode = async (mode: TransferModePreference) => {
+    setSavingTransferMode(true);
+    setTransferMsg(null);
+    try {
+      const updated = await api.updateConfig({ transferMode: mode });
+      onConfigUpdated(updated);
+      const status = await api.getSyncStatus();
+      if (status.transfer) {
+        onTransferUpdated?.(status.transfer, status);
+      }
+      setTransferMsg(
+        mode === 'AUTO'
+          ? '✅ Đã chuyển sang chế độ Tự động (ưu tiên truyền trực tiếp qua LAN).'
+          : mode === 'LAN_ONLY'
+            ? '⚡ Đã bật chế độ Chỉ mạng LAN (không đẩy file lên Google Drive).'
+            : '☁️ Đã bật chế độ Chỉ Google Drive (bỏ qua LAN Direct).',
+      );
+    } catch (err) {
+      setTransferMsg(
+        err instanceof Error ? `❌ ${err.message}` : '❌ Không thể đổi chế độ truyền tải.',
+      );
+    } finally {
+      setSavingTransferMode(false);
+    }
+  };
+
+  /** Chủ động dò lại các thiết bị cùng mạng LAN. */
+  const handleProbeLan = async () => {
+    setProbingLan(true);
+    setTransferMsg(null);
+    try {
+      const res = await api.probeLanPeers();
+      onTransferUpdated?.(res.transfer, res.status);
+      setTransferMsg(
+        res.transfer.reachablePeers.length > 0
+          ? `⚡ Phát hiện ${res.transfer.reachablePeers.length} thiết bị cùng mạng LAN!`
+          : 'ℹ️ Chưa thấy thiết bị nào khác phản hồi trong mạng LAN.',
+      );
+    } catch (err) {
+      setTransferMsg(err instanceof Error ? `❌ ${err.message}` : '❌ Không thể dò mạng LAN.');
+    } finally {
+      setProbingLan(false);
+    }
+  };
+
+  /** Tạo mã PIN 6 số tạm thời (hiệu lực 5 phút) để ghép nối điện thoại qua mạng LAN an toàn. */
+  const handleCreateMobilePairCode = async () => {
+    setCreatingPairCode(true);
+    try {
+      const res = await api.createMobilePairCode();
+      setMobilePairCode(res);
+    } catch (err) {
+      setTransferMsg(
+        err instanceof Error ? `❌ ${err.message}` : '❌ Không thể tạo mã ghép nối điện thoại.',
+      );
+    } finally {
+      setCreatingPairCode(false);
+    }
+  };
+
+  /** Bắt đầu phiên ghép nối Telegram 1-Chạm và mở deep link sang ứng dụng Telegram. */
   const handleStartPairing = async (target: 'private' | 'group') => {
     setLoadingPair(true);
     setTeleStatus(null);
@@ -127,6 +219,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
+  /** Quét thủ công các cuộc trò chuyện gần đây với bot để chọn kênh nhận thông báo. */
   const handleDiscoverChats = async () => {
     setScanningChats(true);
     setTeleStatus(null);
@@ -157,6 +250,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
+  /** Lưu cuộc trò chuyện đã chọn từ dropdown làm kênh nhận thông báo mặc định. */
   const handleSelectChat = async () => {
     if (!selectedChatId) return;
     setSelectingChat(true);
@@ -182,6 +276,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
+  /** Bật hoặc tạm dừng gửi thông báo Telegram mà không xóa cấu hình bot/chat đã liên kết. */
   const handleToggleTelegramEnabled = async (nextEnabled: boolean) => {
     setTeleStatus(null);
     try {
@@ -199,6 +294,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     }
   };
 
+  /** Ngắt hoàn toàn liên kết Telegram khỏi cấu hình. */
   const handleTelegramDisconnect = async () => {
     setTeleStatus(null);
     const updated = await api.disconnectTelegram();
@@ -207,6 +303,7 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
     setTeleStatus('ℹ️ Đã ngắt liên kết kênh thông báo Telegram.');
   };
 
+  /** Gửi một tin nhắn thử nghiệm để xác nhận bot và chat ID hoạt động bình thường. */
   const handleTestTelegram = async () => {
     setTestingTele(true);
     setTeleStatus(null);
@@ -528,6 +625,207 @@ export const IntegrationsPanel: React.FC<IntegrationsPanelProps> = ({
 
         {teleStatus && <p className="text-xs text-slate-300">{teleStatus}</p>}
       </div>
+
+      {/* Transport Mode & LAN Direct Transfer Card */}
+      {(() => {
+        const currentMode: TransferModePreference = config.transferMode ?? 'AUTO';
+        const activeTransport = transferStatus?.activeTransport ?? 'IDLE';
+        const reachablePeers = transferStatus?.reachablePeers ?? [];
+        const localEndpoints = transferStatus?.localEndpoints ?? [];
+
+        const transportBadge =
+          activeTransport === 'LAN'
+            ? {
+                label: '⚡ Đang dùng mạng LAN nội bộ',
+                cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+              }
+            : activeTransport === 'MIXED'
+              ? {
+                  label: '⚡+☁️ Kết hợp LAN & Google Drive',
+                  cls: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+                }
+              : activeTransport === 'CLOUD'
+                ? {
+                    label: '☁️ Đang dùng Google Drive',
+                    cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+                  }
+                : {
+                    label: '⏸️ Chờ thiết bị cùng mạng LAN',
+                    cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+                  };
+
+        const modeOptions: Array<{
+          value: TransferModePreference;
+          title: string;
+          desc: string;
+        }> = [
+          {
+            value: 'AUTO',
+            title: '⚡ Tự động (Ưu tiên LAN)',
+            desc: 'Cùng Wi-Fi/LAN thì truyền thẳng tốc độ cao; tự dùng Drive nếu máy kia offline.',
+          },
+          {
+            value: 'LAN_ONLY',
+            title: '📡 Chỉ mạng LAN',
+            desc: 'Chỉ truyền trực tiếp nội bộ, tuyệt đối không đẩy file lên Google Drive.',
+          },
+          {
+            value: 'CLOUD_ONLY',
+            title: '☁️ Chỉ Google Drive',
+            desc: 'Bỏ qua kết nối LAN nội bộ, luôn trung chuyển qua Google Drive.',
+          },
+        ];
+
+        return (
+          <div className="lg:col-span-2 rounded-2xl border border-slate-800/80 bg-slate-900/60 backdrop-blur-md p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 rounded-xl bg-emerald-500/15 text-emerald-400">
+                  <Wifi className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-semibold text-white">
+                    Kênh Truyền Tải (Mạng LAN / Google Drive)
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Tự động phát hiện các thiết bị chung mạng để truyền file trực tiếp tốc độ cao
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <span
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${transportBadge.cls}`}
+                >
+                  {transportBadge.label}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleProbeLan()}
+                  disabled={probingLan}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 transition"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${probingLan ? 'animate-spin' : ''}`} />
+                  {probingLan ? 'Đang dò...' : 'Dò lại mạng LAN'}
+                </button>
+              </div>
+            </div>
+
+            {/* Mode Selector */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {modeOptions.map((opt) => {
+                const selected = currentMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={savingTransferMode}
+                    onClick={() => void handleSelectTransferMode(opt.value)}
+                    className={`text-left p-3.5 rounded-xl border transition ${
+                      selected
+                        ? 'bg-indigo-600/20 border-indigo-500/60 ring-1 ring-indigo-500/40'
+                        : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">{opt.title}</span>
+                      {selected && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/30 text-indigo-200">
+                          Đang chọn
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">{opt.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Local endpoints & Discovered LAN peers */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+              <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5 text-amber-400" />
+                  Địa chỉ LAN của máy này
+                </div>
+                {localEndpoints.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {localEndpoints.map((ep) => (
+                      <code
+                        key={ep}
+                        className="text-[11px] px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-200 font-mono"
+                      >
+                        {ep}
+                      </code>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">Chưa phát hiện IP mạng LAN nội bộ.</p>
+                )}
+                <div className="pt-2 mt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] text-slate-300">
+                    📱 Mã ghép nối điện thoại:{' '}
+                    {mobilePairCode && Date.now() < mobilePairCode.expiresAt ? (
+                      <strong className="text-emerald-300 font-mono text-sm tracking-widest ml-1">
+                        {mobilePairCode.code.slice(0, 3)} {mobilePairCode.code.slice(3)}
+                      </strong>
+                    ) : (
+                      <span className="text-slate-500">Chưa tạo (hiệu lực 5 phút)</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={creatingPairCode}
+                    onClick={() => void handleCreateMobilePairCode()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-[11px] font-semibold text-indigo-200 transition"
+                  >
+                    <KeyRound className="w-3 h-3" />
+                    {creatingPairCode ? 'Đang tạo...' : 'Tạo mã 6 số'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Thiết bị cùng mạng LAN ({reachablePeers.length})
+                </div>
+                {reachablePeers.length > 0 ? (
+                  <div className="space-y-1">
+                    {reachablePeers.map((peer) => (
+                      <div
+                        key={peer.deviceName}
+                        className="flex items-center justify-between text-xs text-slate-200"
+                      >
+                        <span className="font-medium truncate">
+                          🟢 {peer.deviceName}{' '}
+                          <span className="text-[11px] text-slate-400 font-mono">
+                            ({peer.endpoint})
+                          </span>
+                        </span>
+                        <span className="text-[11px] text-emerald-300 font-mono shrink-0 ml-2">
+                          {peer.latencyMs} ms
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    {currentMode === 'CLOUD_ONLY'
+                      ? 'Đang tắt dò LAN (chế độ Chỉ Google Drive).'
+                      : 'Chưa có thiết bị nào khác phản hồi trong mạng LAN.'}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {(transferMsg || transferStatus?.lastMessage) && (
+              <p className="text-xs text-slate-300">
+                {transferMsg || transferStatus?.lastMessage}
+              </p>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 };

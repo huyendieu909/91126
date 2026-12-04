@@ -27,19 +27,20 @@
    - Khi 1 máy xóa file, dòng file trong `list-file.md` chuyển thành `DELETED` để các máy khác xóa theo. Ngay khi tất cả máy trong `knownDevices` đã xóa xong, **dòng `DELETED` tự động được xóa hẳn khỏi `list-file.md`**.
    - Tải file qua `.sync_tmp` kèm khóa `Anti-Loop` chống lặp vô tận; tự động tách bản lưu `<tên_file>.conflict-<tên_máy>` khi 2 máy cùng sửa 1 file lúc offline.
 
-4. **Hỗ trợ Android (Expo SDK 58) hoạt động độc lập trên cả 4G/5G**:
-   - Quét đệ quy cây thư mục Android Storage Access Framework (SAF) an toàn.
-   - Hỗ trợ **Liên kết 1-Chạm** nhận khóa `refreshToken` vĩnh viễn từ PC (`GET /api/auth/mobile-bridge`) hoặc **Đăng nhập độc lập trên 4G/5G** bằng mã xác thực trình duyệt, tự động gia hạn `accessToken` trực tiếp với Google mà không cần PC.
+4. **Mạng lưới Đa Vùng Đồng Bộ (`Multi-Zone Sync Network`) & Quản lý file trên Android (Expo SDK 58)**:
+   - Mỗi vùng có thư mục đồng bộ, bảng chỉ mục `list-file.md` (`Zone_<zoneId>`) và danh sách thành viên (`knownDevices`) độc lập, quản lý qua `zones-registry.json`.
+   - Hỗ trợ **Liên kết 1-Chạm** nhận `refreshToken` vĩnh viễn từ PC (`GET /api/auth/mobile-bridge`) hoặc **Đăng nhập độc lập trên 4G/5G**, tự gia hạn `accessToken` trực tiếp với Google.
+   - Trên Android hỗ trợ quét đệ quy SAF giữ nguyên cây thư mục, thanh chuyển vùng nhanh Zone Pills, In-App Viewer/Editor, mở video/file bằng app ngoài (`FileProvider`), và nút **`📤 Tải lên`** kiểu Messenger.
 
-5. **Thông báo & Kích hoạt tức thì qua Telegram Bot**:
-   - Tự động bắn thông báo gộp về Telegram khi vùng sync có cập nhật và kích hoạt các máy khác kéo file ngay lập tức.
-   - Hỗ trợ lệnh `/status`, `/list`, `/sync` trực tiếp trên Telegram.
+5. **Thanh Tiến Độ 2 Tầng (Dual-Bar Progress) & Thông Báo Telegram 1-Chạm**:
+   - Khi đồng bộ nhiều file, UI cả PC và Android hiển thị đồng thời **Thanh Tiến Độ Tổng** (số file + tổng dung lượng xuyên suốt mọi pha) và **Thanh File Đang Xử Lý** (cập nhật byte thực tế theo thời gian thực).
+   - Tự nạp `TELEGRAM_BOT_TOKEN` từ `.env`, ghép đôi **Liên kết 1-Chạm** qua Deep-Link (`t.me/<bot>?start=pair_xxxx`), gửi thông báo đồng bộ 2 chiều và hỗ trợ lệnh `/status`, `/list`, `/sync`.
 
 ---
 
 ## ⚙️ Cấu Hình Biến Môi Trường (`.env`)
 
-Sao chép file `.env.example` thành `.env` ở thư mục gốc của dự án để `desktop-agent` tự động nạp thông tin Google OAuth2:
+Sao chép file `.env.example` thành `.env` ở thư mục gốc của dự án để `desktop-agent` và Mobile App tự động nạp thông tin Google OAuth2 / Telegram:
 
 ```bash
 cp .env.example .env
@@ -47,9 +48,13 @@ cp .env.example .env
 
 Nội dung `.env`:
 ```env
+PORT=8384
 GOOGLE_CLIENT_ID=<client-id-của-bạn>.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=<client-secret-của-bạn>
-PORT=8384
+EXPO_PUBLIC_GOOGLE_CLIENT_ID=<client-id-của-bạn>.apps.googleusercontent.com
+EXPO_PUBLIC_GOOGLE_CLIENT_SECRET=<client-secret-của-bạn>
+TELEGRAM_BOT_TOKEN=<tùy-chọn-token-bot-telegram>
+SYNC_POLL_INTERVAL_MS=15000
 ```
 
 ---
@@ -65,26 +70,24 @@ pnpm build
 ### 2. Chạy trên Linux & Windows (Desktop Agent + Web Dashboard)
 ```bash
 pnpm start
+# Hoặc chạy chế độ dev tự động reload: pnpm dev
 # Hoặc: pnpm --filter @foldersync/desktop-agent start
 ```
 Sau đó mở trình duyệt truy cập: **`http://localhost:8384`**
 
-### 3. Debug Mobile App & Đa Thiết Bị Trực Tiếp Trên Máy Dev (Không Cần Expo Go / APK)
-- **Mở trình giả lập Mobile App trên trình duyệt máy Dev (Hot-Reload + `F12` Breakpoint)**:
-  ```bash
-  pnpm dev:mobile
-  ```
-  Sau đó mở trình duyệt tại **`http://localhost:8390`** (chạy trực tiếp `packages/mobile-app/App.tsx` và `android-sync-engine.ts` gắn với thư mục thật trên ổ cứng máy Dev).
+### 3. Debug Đa Thiết Bị PC Trực Tiếp Trên Máy Dev
 - **Chạy thêm Node PC thứ 2 độc lập ngay trên cùng máy (tự kế thừa sẵn khóa Google OAuth)**:
   ```bash
   pnpm dev:node2
   ```
-  Mở **`http://localhost:8385`** để kiểm thử đồng bộ song song 2–3 thiết bị / đa vùng ngay trên 1 màn hình.
+  Mở **`http://localhost:8385`** để kiểm thử đồng bộ song song 2 thiết bị / đa vùng ngay trên 1 màn hình.
 
 ### 4. Chạy trên Điện Thoại Android Thật (React Native / Expo SDK 58)
+Chạy trực tiếp từ thư mục gốc bằng lệnh ngắn:
 ```bash
-npx --yes expo@58.0.23 start --dir packages/mobile-app --lan
+pnpm mobile
 ```
+*(Lệnh này gọi trực tiếp `expo start --lan` từ CLI cục bộ của `packages/mobile-app` — không cần gõ `npx --yes expo@...` dài dòng).*
 Mở ứng dụng **Expo Go (SDK 58)** trên điện thoại Android để quét mã QR (hoặc nhập URL `exp://<IP-LAN>:8081`).
 
 ### 5. Chạy bộ kiểm thử tự động (Unit & Multi-Device Integration Tests)
@@ -96,10 +99,11 @@ pnpm test
 
 ## 📚 Danh Mục Tài Liệu Trong `docs/`
 
-- [`docs/system-architecture.md`](./docs/system-architecture.md) — **Kiến trúc hệ thống & Sơ đồ Mermaid chi tiết (Phase 1 -> Phase 8)**.
+- [`docs/system-architecture.md`](./docs/system-architecture.md) — **Kiến trúc hệ thống & Sơ đồ Mermaid chi tiết (Phase 1 -> Phase 6)**.
 - [`docs/task.md`](./docs/task.md) — Bảng theo dõi tiến độ từng Task.
-- [`docs/implementation_plan.md`](./docs/implementation_plan.md) — Kế hoạch triển khai tổng thể.
+- [`docs/implementation_plan.md`](./docs/implementation_plan.md) — Kế hoạch triển khai & cấu trúc monorepo.
 - [`docs/phase-2-setup-and-config.md`](./docs/phase-2-setup-and-config.md) — Chi tiết Giai đoạn 2 (`ConfigService`, `FolderService`).
 - [`docs/phase-3-watcher-and-list-file.md`](./docs/phase-3-watcher-and-list-file.md) — Chi tiết Giai đoạn 3 (`FileIndexer`, `FolderWatcher`, `list-file.md`).
 - [`docs/phase-4-gdrive-and-telegram-sync.md`](./docs/phase-4-gdrive-and-telegram-sync.md) — Chi tiết Giai đoạn 4 (`GoogleDriveProvider`, `TelegramService`, `SyncCoordinator`).
-- [`docs/phase-5-ui-web-and-mobile.md`](./docs/phase-5-ui-web-and-mobile.md) — Chi tiết Giai đoạn 5–8 (`@foldersync/web-ui`, `@foldersync/mobile-app`, Ephemeral Relay, 4G/5G Auth).
+- [`docs/phase-5-ui-web-and-mobile.md`](./docs/phase-5-ui-web-and-mobile.md) — Chi tiết Phase 5 (`@foldersync/web-ui`, `@foldersync/mobile-app`, Ephemeral Relay, 4G/5G Auth).
+- [`docs/phase-6-progress-and-dx.md`](./docs/phase-6-progress-and-dx.md) — **Chi tiết Phase 6 (Tiến độ 2 thanh tổng & file, lệnh ngắn `pnpm mobile`, đồng bộ tài liệu)**.
