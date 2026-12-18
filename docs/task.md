@@ -170,3 +170,5 @@
 > 📄 **Tài liệu chi tiết giai đoạn này**: [docs/phase-7-mobile-optimization.md](file:///home/quyhx/Downloads/tmp/91126/docs/phase-7-mobile-optimization.md)
 
 - [x] **Task 7.1**: Tối ưu & cắt giảm tối đa mã nguồn `mobile-app` (gỡ dead code/deps, gom logic giao thức chung vào `@foldersync/shared`, tách `mobile-drive-api.ts`, `mobile-zones-service.ts`, `styles.ts`, `UiPrimitives.tsx`, các modal khỏi `App.tsx`)
+- [x] **Task 7.2**: Chuyển màn hình chính Mobile sang 1 `FlatList` cuộn toàn trang (giữ cố định Header + Zone Pills, Card TỆP không bị che trên màn hình nhỏ), đồng thời làm gọn Card Vùng và bổ sung thu gọn/đóng nhanh banner thông báo
+- [x] **Task 7.3**: Bổ sung điều hướng nhanh cho danh sách tệp dài trên Mobile (cụm FAB `🔄` + `↑` ở góc dưới phải, chạm Header/pill về đầu trang, và thanh công cụ Card TỆP dính nổi khi cuộn qua Card Vùng)

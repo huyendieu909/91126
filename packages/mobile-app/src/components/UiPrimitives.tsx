@@ -73,14 +73,17 @@ export function SearchInputBar({
   value,
   onChangeText,
   placeholder,
+  inputRef,
 }: {
   value: string;
   onChangeText: (text: string) => void;
   placeholder: string;
+  inputRef?: React.RefObject<React.ComponentRef<typeof TextInput> | null>;
 }) {
   return (
     <View style={styles.searchBox}>
       <TextInput
+        ref={inputRef}
         style={styles.searchInput}
         value={value}
         onChangeText={onChangeText}

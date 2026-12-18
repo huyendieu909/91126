@@ -9,6 +9,8 @@ import {
   AppState,
   BackHandler,
   FlatList,
+  NativeScrollEvent,
+  NativeSyntheticEvent,
   ScrollView,
   Text,
   TextInput,
@@ -121,6 +123,9 @@ export default function App() {
   const [probingLan, setProbingLan] = useState(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
   const [statusMessage, setStatusMessage] = useState('');
+  const [statusExpanded, setStatusExpanded] = useState(false);
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const [showStickyExplorerBar, setShowStickyExplorerBar] = useState(false);
 
   const [switchModalVisible, setSwitchModalVisible] = useState(false);
   const [settingsModalVisible, setSettingsModalVisible] = useState(false);
@@ -154,10 +159,38 @@ export default function App() {
   const pendingSyncReasonRef = useRef<string | null>(null);
   const stateRef = useRef<MobileAppState | null>(null);
   const appStateRef = useRef(AppState.currentState);
+  const mainListRef = useRef<FlatList<ExplorerItem>>(null);
+  const explorerTopYRef = useRef(220);
+  const searchInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+
+  const scrollToTop = useCallback(() => {
+    mainListRef.current?.scrollToOffset({ offset: 0, animated: true });
+  }, []);
+
+  const handleStickySearchPress = useCallback(() => {
+    const targetY = Math.max(0, explorerTopYRef.current - 6);
+    mainListRef.current?.scrollToOffset({ offset: targetY, animated: true });
+    setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 220);
+  }, []);
+
+  const handleMainScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const y = e.nativeEvent.contentOffset.y;
+    setShowScrollTop((prev) => (y > 200 ? true : y < 150 ? false : prev));
+    const stickyTrigger = Math.max(120, explorerTopYRef.current + 36);
+    setShowStickyExplorerBar((prev) =>
+      y > stickyTrigger + 12 ? true : y < stickyTrigger - 12 ? false : prev,
+    );
+  }, []);
 
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
+
+  useEffect(() => {
+    setStatusExpanded(false);
+  }, [statusMessage]);
 
   const reloadLocalState = useCallback(async (overrideState?: MobileAppState) => {
     const seq = ++reloadSeqRef.current;
@@ -433,6 +466,9 @@ export default function App() {
       }
 
       setCurrentSubDir('');
+      mainListRef.current?.scrollToOffset({ offset: 0, animated: false });
+      setShowScrollTop(false);
+      setShowStickyExplorerBar(false);
       setState({
         ...curState,
         activeZoneId: zoneId,
@@ -825,38 +861,63 @@ export default function App() {
     return (
       <View style={styles.container}>
         <StatusBar style="light" />
-        <View style={styles.onboardingCard}>
-          <Text style={styles.badge}>FolderSync Mobile</Text>
-          <Text style={styles.title}>Đồng bộ 2 chiều qua Cloud</Text>
-          <Text style={styles.subtitle}>
-            Chọn một thư mục trên điện thoại để đồng bộ. Mọi thay đổi được cập nhật qua Google
-            Drive bất kể bạn dùng Wi-Fi hay 4G/5G.
-          </Text>
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={styles.mainListContent}
+          keyboardShouldPersistTaps="handled"
+        >
+          <View style={styles.onboardingCard}>
+            <Text style={styles.badge}>FolderSync Mobile</Text>
+            <Text style={styles.title}>Đồng bộ 2 chiều qua Cloud</Text>
+            <Text style={styles.subtitle}>
+              Chọn một thư mục trên điện thoại để đồng bộ. Mọi thay đổi được cập nhật qua Google
+              Drive bất kể bạn dùng Wi-Fi hay 4G/5G.
+            </Text>
 
-          <Text style={styles.label}>Tên thiết bị hiển thị</Text>
-          <TextInput
-            style={styles.input}
-            value={state.deviceName}
-            onChangeText={(val) => setState({ ...state, deviceName: val })}
-            placeholder="Android-Phone"
-            placeholderTextColor="#64748b"
-          />
+            <Text style={styles.label}>Tên thiết bị hiển thị</Text>
+            <TextInput
+              style={styles.input}
+              value={state.deviceName}
+              onChangeText={(val) => setState({ ...state, deviceName: val })}
+              placeholder="Android-Phone"
+              placeholderTextColor="#64748b"
+            />
 
-          <TouchableOpacity
-            style={[styles.primaryBtn, { marginTop: 14 }]}
-            onPress={async () => {
-              await saveMobileConfig(state);
-              handlePickInitialFolder();
-            }}
-          >
-            <Text style={styles.primaryBtnText}>📁 Chọn thư mục đồng bộ trên máy</Text>
-          </TouchableOpacity>
-          {statusMessage ? (
-            <View style={[styles.statusBanner, styles.statusBannerInfo]}>
-              <Text style={styles.statusText}>{statusMessage}</Text>
-            </View>
-          ) : null}
-        </View>
+            <TouchableOpacity
+              style={[styles.primaryBtn, { marginTop: 14 }]}
+              onPress={async () => {
+                await saveMobileConfig(state);
+                handlePickInitialFolder();
+              }}
+            >
+              <Text style={styles.primaryBtnText}>📁 Chọn thư mục đồng bộ trên máy</Text>
+            </TouchableOpacity>
+            {statusMessage ? (
+              <View style={[styles.statusBanner, styles.statusBannerInfo]}>
+                <TouchableOpacity
+                  style={{ flex: 1 }}
+                  activeOpacity={0.8}
+                  onPress={() => setStatusExpanded((prev) => !prev)}
+                >
+                  <Text style={styles.statusText} numberOfLines={statusExpanded ? undefined : 3}>
+                    {statusMessage}
+                  </Text>
+                  {!statusExpanded &&
+                  (statusMessage.length > 110 || statusMessage.includes('\n')) ? (
+                    <Text style={styles.statusExpandHint}>Chạm để xem đầy đủ</Text>
+                  ) : null}
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.statusCloseBtn}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  onPress={() => setStatusMessage('')}
+                >
+                  <Text style={styles.statusCloseText}>✕</Text>
+                </TouchableOpacity>
+              </View>
+            ) : null}
+          </View>
+        </ScrollView>
       </View>
     );
   }
@@ -942,84 +1003,8 @@ export default function App() {
   const showLanBadge =
     isGoogleConnected && lanPeersOnline.length > 0 && transferMode !== 'CLOUD_ONLY';
 
-  return (
-    <View style={styles.container}>
-      <StatusBar style="light" />
-
-      {/* Header */}
-      <View style={styles.header}>
-        <View style={styles.headerInfo}>
-          <View style={styles.headerTitleRow}>
-            <Text style={styles.headerTitle} numberOfLines={1}>
-              FolderSync
-            </Text>
-            <View
-              style={[
-                styles.statusBadge,
-                isGoogleConnected ? styles.statusBadgeOk : styles.statusBadgeWarn,
-              ]}
-            >
-              <Text style={isGoogleConnected ? styles.statusBadgeTextOk : styles.statusBadgeTextWarn}>
-                {isGoogleConnected ? '● Cloud OK' : '○ Chưa kết nối'}
-              </Text>
-            </View>
-            {showLanBadge ? (
-              <TouchableOpacity
-                style={[styles.transportChip, styles.transportChipLan]}
-                onPress={() => setSettingsModalVisible(true)}
-              >
-                <Text style={[styles.transportChipText, styles.transportChipTextLan]}>⚡ LAN</Text>
-              </TouchableOpacity>
-            ) : null}
-          </View>
-          <Text style={styles.headerSub} numberOfLines={1}>
-            📱 {state.deviceName} · Rev #{state.lastSyncedRevision}
-            {state.googleAuth.email ? ` · ${state.googleAuth.email}` : ''}
-          </Text>
-        </View>
-        <TouchableOpacity
-          style={styles.headerSettingsBtn}
-          onPress={() => setSettingsModalVisible(true)}
-        >
-          <Text style={styles.secondaryBtnText}>⚙️</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Quick 1-Tap Horizontal Zone Pills */}
-      <View style={styles.zonePillsBar}>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.zonePillsScroll}
-        >
-          {joinedZones.map((z) => {
-            const isSelected = z.zoneId === activeZoneId;
-            const hasAlert = Boolean(state.safetyAlerts?.[z.zoneId]);
-            return (
-              <TouchableOpacity
-                key={z.zoneId}
-                style={[styles.zonePill, isSelected && styles.zonePillActive]}
-                onPress={() => void handleSwitchActiveZone(z.zoneId, z.zoneName)}
-              >
-                <Text style={[styles.zonePillText, isSelected && styles.zonePillTextActive]}>
-                  {hasAlert ? '⚠️ ' : isSelected ? '✨ ' : '📁 '}
-                  {z.zoneName}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-          <TouchableOpacity
-            style={styles.zonePillAdd}
-            onPress={() => {
-              setZonesModalVisible(true);
-              void refreshZonesFromCloudSilently();
-            }}
-          >
-            <Text style={styles.zonePillAddText}>🌐 + Vùng</Text>
-          </TouchableOpacity>
-        </ScrollView>
-      </View>
-
+  const listHeaderElement = (
+    <>
       {/* Current Folder & Sync Trigger Card */}
       <View style={styles.card}>
         <View style={styles.cardHeaderRow}>
@@ -1182,7 +1167,26 @@ export default function App() {
 
         {statusMessage ? (
           <View style={[styles.statusBanner, bannerToneStyle]}>
-            <Text style={styles.statusText}>{statusMessage}</Text>
+            <TouchableOpacity
+              style={{ flex: 1 }}
+              activeOpacity={0.8}
+              onPress={() => setStatusExpanded((prev) => !prev)}
+            >
+              <Text style={styles.statusText} numberOfLines={statusExpanded ? undefined : 3}>
+                {statusMessage}
+              </Text>
+              {!statusExpanded &&
+              (statusMessage.length > 110 || statusMessage.includes('\n')) ? (
+                <Text style={styles.statusExpandHint}>Chạm để xem đầy đủ</Text>
+              ) : null}
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.statusCloseBtn}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              onPress={() => setStatusMessage('')}
+            >
+              <Text style={styles.statusCloseText}>✕</Text>
+            </TouchableOpacity>
           </View>
         ) : null}
       </View>
@@ -1305,8 +1309,13 @@ export default function App() {
         </View>
       ) : null}
 
-      {/* File Explorer */}
-      <View style={[styles.card, { flex: 1, marginBottom: 0 }]}>
+      {/* File Explorer Card Header */}
+      <View
+        style={styles.explorerCardTop}
+        onLayout={(e) => {
+          explorerTopYRef.current = e.nativeEvent.layout.y;
+        }}
+      >
         <View style={styles.explorerHeaderRow}>
           <Text style={styles.sectionLabel} numberOfLines={1}>
             TỆP · {activeZoneTitle.toUpperCase()} ({filteredEntries.length})
@@ -1366,35 +1375,142 @@ export default function App() {
 
         {activeEntries.length > 0 ? (
           <SearchInputBar
+            inputRef={searchInputRef}
             value={searchQuery}
             onChangeText={setSearchQuery}
             placeholder="🔍 Tìm nhanh tên file..."
           />
         ) : null}
+      </View>
+    </>
+  );
 
+  return (
+    <View style={styles.container}>
+      <StatusBar style="light" />
+
+      {/* Header */}
+      <View style={styles.header}>
+        <View style={styles.headerInfo}>
+          <View style={styles.headerTitleRow}>
+            <TouchableOpacity activeOpacity={0.7} onPress={scrollToTop}>
+              <Text style={styles.headerTitle} numberOfLines={1}>
+                FolderSync
+              </Text>
+            </TouchableOpacity>
+            <View
+              style={[
+                styles.statusBadge,
+                isGoogleConnected ? styles.statusBadgeOk : styles.statusBadgeWarn,
+              ]}
+            >
+              <Text style={isGoogleConnected ? styles.statusBadgeTextOk : styles.statusBadgeTextWarn}>
+                {isGoogleConnected ? '● Cloud OK' : '○ Chưa kết nối'}
+              </Text>
+            </View>
+            {showLanBadge ? (
+              <TouchableOpacity
+                style={[styles.transportChip, styles.transportChipLan]}
+                onPress={() => setSettingsModalVisible(true)}
+              >
+                <Text style={[styles.transportChipText, styles.transportChipTextLan]}>⚡ LAN</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+          <TouchableOpacity activeOpacity={0.7} onPress={scrollToTop}>
+            <Text style={styles.headerSub} numberOfLines={1}>
+              📱 {state.deviceName} · Rev #{state.lastSyncedRevision}
+              {state.googleAuth.email ? ` · ${state.googleAuth.email}` : ''}
+            </Text>
+          </TouchableOpacity>
+        </View>
+        <TouchableOpacity
+          style={styles.headerIconBtn}
+          onPress={() => setSettingsModalVisible(true)}
+        >
+          <Text style={styles.secondaryBtnText}>⚙️</Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Quick 1-Tap Horizontal Zone Pills */}
+      <View style={styles.zonePillsBar}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.zonePillsScroll}
+        >
+          {joinedZones.map((z) => {
+            const isSelected = z.zoneId === activeZoneId;
+            const hasAlert = Boolean(state.safetyAlerts?.[z.zoneId]);
+            return (
+              <TouchableOpacity
+                key={z.zoneId}
+                style={[styles.zonePill, isSelected && styles.zonePillActive]}
+                onPress={() => {
+                  if (isSelected) {
+                    scrollToTop();
+                  } else {
+                    void handleSwitchActiveZone(z.zoneId, z.zoneName);
+                  }
+                }}
+              >
+                <Text style={[styles.zonePillText, isSelected && styles.zonePillTextActive]}>
+                  {hasAlert ? '⚠️ ' : isSelected ? '✨ ' : '📁 '}
+                  {z.zoneName}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+          <TouchableOpacity
+            style={styles.zonePillAdd}
+            onPress={() => {
+              setZonesModalVisible(true);
+              void refreshZonesFromCloudSilently();
+            }}
+          >
+            <Text style={styles.zonePillAddText}>🌐 + Vùng</Text>
+          </TouchableOpacity>
+        </ScrollView>
+      </View>
+
+      {/* Full-screen scrollable content (Folder Card + Safety Alert + File Explorer) */}
+      <View style={styles.mainListWrap}>
         <FlatList
+          ref={mainListRef}
+          style={{ flex: 1 }}
           data={explorerItems}
           keyExtractor={(item) =>
             item.type === 'DIR' ? `dir:${item.fullPath}` : `file:${item.entry.relativePath}`
           }
+          contentContainerStyle={styles.mainListContent}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          onScroll={handleMainScroll}
+          scrollEventThrottle={16}
           refreshing={pullRefreshing}
-          onRefresh={() => {
-            setPullRefreshing(true);
-            void handleSyncNow('PULL_TO_REFRESH');
-            setTimeout(() => setPullRefreshing(false), 300);
-          }}
-          ListEmptyComponent={
-            <Text style={styles.emptyText}>
+        onRefresh={() => {
+          setPullRefreshing(true);
+          void handleSyncNow('PULL_TO_REFRESH');
+          setTimeout(() => setPullRefreshing(false), 300);
+        }}
+        ListHeaderComponent={listHeaderElement}
+        ListEmptyComponent={
+          <View style={styles.explorerEmptyWrap}>
+            <Text style={[styles.emptyText, { marginTop: 0 }]}>
               {searchQuery.trim()
                 ? 'Không tìm thấy file nào khớp từ khóa.'
                 : 'Chưa có file nào trong vùng này. Kéo xuống hoặc bấm "+ Tạo file"!'}
             </Text>
-          }
-          renderItem={({ item }) => {
-            if (item.type === 'DIR') {
-              return (
+          </View>
+        }
+        ListFooterComponent={<View style={styles.explorerCardBottom} />}
+        renderItem={({ item, index }) => {
+          const isLastItem = index === explorerItems.length - 1;
+          if (item.type === 'DIR') {
+            return (
+              <View style={styles.explorerItemWrap}>
                 <TouchableOpacity
-                  style={styles.fileRow}
+                  style={[styles.fileRow, isLastItem && { borderBottomWidth: 0 }]}
                   onPress={() => setCurrentSubDir(item.fullPath)}
                 >
                   <View style={[styles.fileIconBadge, styles.dirIconBadge]}>
@@ -1408,18 +1524,20 @@ export default function App() {
                   </View>
                   <Text style={styles.dirChevron}>›</Text>
                 </TouchableOpacity>
-              );
-            }
+              </View>
+            );
+          }
 
-            const entry = item.entry;
-            const displayName =
-              browseMode === 'FOLDER' && currentSubDir && !searchQuery.trim()
-                ? entry.relativePath.slice(currentSubDir.length + 1)
-                : entry.relativePath;
+          const entry = item.entry;
+          const displayName =
+            browseMode === 'FOLDER' && currentSubDir && !searchQuery.trim()
+              ? entry.relativePath.slice(currentSubDir.length + 1)
+              : entry.relativePath;
 
-            return (
+          return (
+            <View style={styles.explorerItemWrap}>
               <TouchableOpacity
-                style={styles.fileRow}
+                style={[styles.fileRow, isLastItem && { borderBottomWidth: 0 }]}
                 onPress={() => void handleOpenFile(entry)}
                 onLongPress={() => setActionFile(entry)}
               >
@@ -1442,9 +1560,60 @@ export default function App() {
                   <Text style={styles.fileMoreText}>⋮</Text>
                 </TouchableOpacity>
               </TouchableOpacity>
-            );
-          }}
+            </View>
+          );
+        }}
         />
+
+        {showStickyExplorerBar ? (
+          <View style={styles.stickyExplorerBar}>
+            <TouchableOpacity
+              style={styles.stickySearchPill}
+              activeOpacity={0.8}
+              onPress={handleStickySearchPress}
+            >
+              <Text style={styles.stickySearchText} numberOfLines={1}>
+                {searchQuery.trim()
+                  ? `🔍 ${searchQuery.trim()}`
+                  : `🔍 Tìm trong ${filteredEntries.length} tệp...`}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.miniChipBtn}
+              onPress={() => setCreateFileModalVisible(true)}
+            >
+              <Text style={styles.miniChipText}>+ File</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.miniChipBtn, styles.miniChipPrimary]}
+              disabled={uploadingLocal}
+              onPress={() => setUploadPickerVisible(true)}
+            >
+              <Text style={styles.miniChipPrimaryText}>
+                {uploadingLocal ? '⏳' : '📤 Tải lên'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
+        {showScrollTop ? (
+          <View style={styles.fabColumn}>
+            <TouchableOpacity
+              style={[styles.syncFab, syncing && styles.syncFabActive]}
+              activeOpacity={0.85}
+              onPress={() => void handleSyncNow('MANUAL')}
+            >
+              <Text style={styles.syncFabText}>{syncing ? '⏳' : '🔄'}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.scrollTopFab}
+              activeOpacity={0.85}
+              onPress={scrollToTop}
+            >
+              <Text style={styles.scrollTopFabText}>↑</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
       </View>
 
       {/* Modals */}

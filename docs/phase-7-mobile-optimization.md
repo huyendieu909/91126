@@ -9,3 +9,26 @@
   - [`mobile-drive-api.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/mobile-drive-api.ts): Client Google Drive REST/Multipart & Telegram.
   - [`mobile-zones-service.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/mobile-zones-service.ts): Quản lý vùng, đổi thư mục, dò LAN, xử lý Safety Alert.
   - [`styles.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/styles.ts) & [`src/components/`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/components): Tách `UiPrimitives.tsx`, `ZonesModal.tsx`, `SettingsModal.tsx`, `FileModals.tsx` khỏi [`App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx), đảm bảo tuân thủ React Rules of Hooks.
+
+---
+
+## 2. Cuộn Toàn Màn Hình Mobile & Gọn Banner Trạng Thái (`Task 7.2`)
+
+- **Bố cục cuộn toàn trang ([`App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx), [`styles.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/styles.ts))**:
+  - Giữ cố định ở đỉnh màn hình phần **Header** (`FolderSync`, `Cloud OK`, `⚡ LAN`, `⚙️`) và dải **Zone Pills** để chuyển vùng 1 chạm bất kỳ lúc nào.
+  - Gộp Card Vùng/Đồng bộ, Card Safety Alert và phần đầu Card TỆP vào `ListHeaderComponent` (truyền dạng React element giữ focus bàn phím cho thanh tìm kiếm) của một `<FlatList>` duy nhất, giữ nguyên pull-to-refresh và giao diện bo góc Card TỆP (`explorerCardTop`, `explorerItemWrap`, `explorerEmptyWrap`, `explorerCardBottom`).
+  - Bọc màn Onboarding trong `<ScrollView>` để tránh bị che trên màn hình nhỏ khi mở bàn phím.
+- **Thu gọn Card Vùng & banner thông báo**:
+  - Giảm nhẹ padding/margin giữa các card và nút để hiển thị được nhiều file hơn ngay từ đầu.
+  - `statusBanner` mặc định giới hạn 3 dòng (`numberOfLines={3}`), chạm để xem đầy đủ (`statusExpanded`) và có nút `✕` đóng nhanh.
+
+---
+
+## 3. Điều Hướng Nhanh Cho Danh Sách Tệp Dài (`Task 7.3`)
+
+- **Nút nổi `↑` & chạm Header/pill về đầu trang ([`App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx), [`styles.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/styles.ts))**:
+  - Theo dõi `onScroll` của `FlatList` với hysteresis (`y > 200` hiện cụm 2 nút nổi ở góc dưới bên phải, `y < 150` ẩn); chạm vào `↑`, tiêu đề `FolderSync`, phụ đề thiết bị hoặc pill vùng đang chọn sẽ cuộn mượt về đầu trang (`offset: 0`).
+- **Nút đồng bộ nhanh trong cụm FAB (`syncFab`)**:
+  - Đặt nút tròn `🔄` (hiển thị `⏳` khi đang đồng bộ nền) ngay phía trên nút `↑` trong cụm FAB góc dưới bên phải khi cuộn qua Card Vùng, giữ Header gọn với 1 nút `⚙️` duy nhất để không chạm vào nhãn `⚡ LAN`.
+- **Thanh công cụ Card TỆP dính nổi (`stickyExplorerBar`)**:
+  - Khi cuộn vượt qua đầu Card TỆP, hiển thị thanh nổi gọn dạng overlay (không làm nhảy layout `FlatList`) gồm ô chạm mở nhanh tìm kiếm (cuộn tới thanh tìm kiếm và tự `focus` qua `inputRef` của [`UiPrimitives.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/components/UiPrimitives.tsx)), `+ File` và `📤 Tải lên`.
