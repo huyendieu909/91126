@@ -7,10 +7,10 @@
 
 ## Repo overview
 - pnpm monorepo (`pnpm-workspace.yaml`), Node/TS (ESM). Main packages:
-  - `packages/shared` (`@foldersync/shared`): sync domain types, `list-file.md`/zones registry codec (`list-file-codec.ts`), diff logic, shared ignore constants/helpers (`sync-ignore.ts`), and dual-bar progress tracker (`sync-progress.ts`). Built to `dist/` and consumed by other packages.
+  - `packages/shared` (`@foldersync/shared`): sync domain types, `list-file.md`/zones registry codec (`list-file-codec.ts`), diff logic, shared sync protocol helpers (`sync-protocol.ts`), shared ignore constants/helpers (`sync-ignore.ts`), and dual-bar progress tracker (`sync-progress.ts`). Built to `dist/` and consumed by other packages.
   - `packages/desktop-agent` (`@foldersync/desktop-agent`): core PC agent/server (HTTP+WS), Google Drive/Telegram integration, folder watching/indexing, and sync orchestration. Serves static Web UI from `packages/web-ui/dist` when present.
   - `packages/web-ui` (`@foldersync/web-ui`): React/Vite dashboard (port 8384 via agent).
-  - `packages/mobile-app` (`@foldersync/mobile-app`): Expo/React Native (SDK 58) app with separate Android sync engine (`src/services/android-sync-engine.ts`) and SAF storage adapter (`src/storage/platform-fs.ts`).
+  - `packages/mobile-app` (`@foldersync/mobile-app`): Expo/React Native (SDK 58) app with modular Android sync engine (`src/services/android-sync-engine.ts`, `mobile-drive-api.ts`, `mobile-zones-service.ts`), UI modals/styles (`src/styles.ts`, `src/components/*`), and SAF storage adapter (`src/storage/platform-fs.ts`).
 - Canonical architecture/behavior docs: `docs/system-architecture.md`, `docs/implementation_plan.md`, phase docs in `docs/`.
 
 ## Commands (verified)

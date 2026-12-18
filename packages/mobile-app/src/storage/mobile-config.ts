@@ -1,11 +1,12 @@
 /**
- * Quản lý cấu hình bền vững cho ứng dụng Android (và Web Simulator):
+ * Quản lý cấu hình bền vững cho ứng dụng Android:
  * lưu trạng thái vùng đồng bộ, baseline hash, xác thực Google OAuth2 (qua PC Bridge hoặc độc lập 4G/5G),
  * và cấu hình Telegram Bot.
  */
 import {
   DEFAULT_ZONE_ID,
   DEFAULT_ZONE_NAME,
+  mergeRemoteZonesIntoLocal,
   type LocalZoneBinding,
   type TransferModePreference,
   type TransferRuntimeStatus,
@@ -22,7 +23,6 @@ import {
 export interface MobileAppState {
   deviceId: string;
   deviceName: string;
-  /** Android SAF Directory URI (null on first launch) */
   syncDirectoryUri: string | null;
   lastSyncedRevision: number;
   lastSyncedAt: string | null;
@@ -32,13 +32,9 @@ export interface MobileAppState {
   zoneBaselines: Record<string, Record<string, string>>;
   safetyAlerts?: Record<string, ZoneSafetyAlert>;
   desktopBridgeUrl: string;
-  /** Chế độ kênh truyền tải: Tự động ưu tiên LAN / Chỉ LAN / Chỉ Google Drive */
   transferMode: TransferModePreference;
-  /** Khóa bí mật xác thực truyền file trực tiếp qua mạng LAN */
   lanAuthSecret: string | null;
-  /** Trạng thái kênh truyền tải đo được gần nhất để hiển thị trên UI */
   lastTransferStatus?: TransferRuntimeStatus | null;
-  /** Bộ nhớ đệm size/localMtime/sha256 theo từng vùng để fast-path bỏ qua hash lại file tải từ PC về */
   localFileStatCache?: Record<
     string,
     Record<string, { size: number; modifiedAt: string; sha256: string }>
@@ -65,11 +61,9 @@ const DEFAULT_CLIENT_ID = process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID ?? '';
 const DEFAULT_CLIENT_SECRET = process.env.EXPO_PUBLIC_GOOGLE_CLIENT_SECRET ?? '';
 const DEFAULT_REDIRECT_URI = 'http://localhost:8384/api/auth/google/callback';
 
-/** Khởi tạo cấu hình mặc định cho lần chạy đầu tiên với `deviceId` ngẫu nhiên. */
 function createDefaultState(): MobileAppState {
-  const randomSuffix = Math.floor(1000 + Math.random() * 9000);
   return {
-    deviceId: `android-${Date.now()}-${randomSuffix}`,
+    deviceId: `android-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
     deviceName: getDefaultMobileDeviceName(),
     syncDirectoryUri: null,
     lastSyncedRevision: 0,
@@ -94,18 +88,11 @@ function createDefaultState(): MobileAppState {
       driveRootFolderId: null,
       listFileDriveId: null,
     },
-    telegramBot: {
-      enabled: false,
-      botToken: '',
-      chatId: '',
-    },
+    telegramBot: { enabled: false, botToken: '', chatId: '' },
   };
 }
 
-/**
- * Đọc cấu hình từ bộ nhớ thiết bị, hợp nhất với giá trị mặc định để tương thích ngược
- * khi nâng cấp schema và tự động migrate cấu hình cũ sang danh sách `zones`.
- */
+/** Đọc cấu hình từ bộ nhớ thiết bị, hợp nhất với mặc định và tự migrate cấu hình cũ sang `zones`. */
 export async function loadMobileConfig(): Promise<MobileAppState> {
   try {
     const raw = await readRawMobileConfigJson();
@@ -139,7 +126,6 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
       },
       telegramBot: { ...defaults.telegramBot, ...(parsed.telegramBot ?? {}) },
     };
-    // Tự bật Telegram nếu đã có đủ token + chatId từ trước và người dùng chưa chủ động tắt
     if (
       merged.telegramBot.botToken &&
       merged.telegramBot.chatId &&
@@ -148,7 +134,6 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
     ) {
       merged.telegramBot.enabled = true;
     }
-    // Migrate cấu hình 1-thư-mục cũ thành binding cho Default Zone nếu mảng zones đang rỗng
     if (merged.syncDirectoryUri && merged.zones.length === 0) {
       merged.zones.push({
         zoneId: DEFAULT_ZONE_ID,
@@ -175,10 +160,7 @@ export async function saveMobileConfig(nextState: MobileAppState): Promise<void>
   await writeRawMobileConfigJson(JSON.stringify(nextState, null, 2));
 }
 
-/**
- * Cập nhật từng phần cấu hình một cách tuần tự (đọc bản mới nhất -> áp dụng patch -> ghi lại),
- * tránh lost-update khi người dùng bấm lưu UI trong lúc đồng bộ nền đang cập nhật baseline/zones.
- */
+/** Cập nhật từng phần cấu hình tuần tự (đọc mới nhất -> áp dụng patch -> ghi lại) để tránh lost-update. */
 export async function patchMobileConfig(
   updater: (latest: MobileAppState) => MobileAppState,
 ): Promise<MobileAppState> {
@@ -197,63 +179,51 @@ export async function patchMobileConfig(
   return resultState!;
 }
 
-/**
- * Tự động kiểm tra và gia hạn accessToken trực tiếp với máy chủ Google bằng refreshToken.
- * Hoạt động độc lập 100% trên 4G/5G mà không cần kết nối với máy tính PC.
- */
+/** Gửi yêu cầu tới Google OAuth2 token endpoint (dùng chung cho refresh token và authorization_code). */
+async function requestGoogleOAuthToken(params: Record<string, string>): Promise<{
+  access_token: string;
+  refresh_token?: string;
+  expires_in: number;
+}> {
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(params).toString(),
+  });
+  if (!res.ok) {
+    throw new Error(`Lỗi xác thực Google OAuth2: ${await res.text()}`);
+  }
+  return (await res.json()) as { access_token: string; refresh_token?: string; expires_in: number };
+}
+
+/** Tự động kiểm tra và gia hạn accessToken trực tiếp với Google bằng refreshToken (chạy được trên 4G/5G). */
 export async function getValidMobileAccessToken(
   state: MobileAppState,
 ): Promise<{ token: string; updatedState: MobileAppState }> {
   const { accessToken, refreshToken, expiryDate, clientId, clientSecret } = state.googleAuth;
-
   if (accessToken && (!expiryDate || Date.now() < expiryDate)) {
     return { token: accessToken, updatedState: state };
   }
-
   if (!refreshToken) {
-    if (accessToken) {
-      return { token: accessToken, updatedState: state };
-    }
+    if (accessToken) return { token: accessToken, updatedState: state };
     throw new Error('Chưa đăng nhập tài khoản Google trên điện thoại.');
   }
 
-  const body = new URLSearchParams({
+  const data = await requestGoogleOAuthToken({
     client_id: clientId || DEFAULT_CLIENT_ID,
     client_secret: clientSecret || DEFAULT_CLIENT_SECRET,
     refresh_token: refreshToken,
     grant_type: 'refresh_token',
   });
-
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Không thể gia hạn phiên Google OAuth2: ${await res.text()}`);
-  }
-
-  const data = (await res.json()) as { access_token: string; expires_in: number };
   const nextExpiry = Date.now() + (data.expires_in - 60) * 1000;
-
-  const updatedState: MobileAppState = {
-    ...state,
-    googleAuth: {
-      ...state.googleAuth,
-      accessToken: data.access_token,
-      expiryDate: nextExpiry,
-    },
-  };
-
-  await saveMobileConfig(updatedState);
+  const updatedState = await patchMobileConfig((latest) => ({
+    ...latest,
+    googleAuth: { ...latest.googleAuth, accessToken: data.access_token, expiryDate: nextExpiry },
+  }));
   return { token: data.access_token, updatedState };
 }
 
-/**
- * Liên kết 1-chạm: Nhận refreshToken vĩnh viễn + cấu hình Telegram từ máy tính PC.
- * Sau khi nhận 1 lần, điện thoại có thể dùng 4G/5G độc lập trọn đời.
- */
+/** Liên kết 1-chạm: Nhận refreshToken vĩnh viễn + cấu hình Telegram + danh sách vùng từ máy tính PC. */
 export async function syncAuthFromDesktopBridge(
   bridgeUrlInput: string,
   _currentState: MobileAppState,
@@ -274,7 +244,6 @@ export async function syncAuthFromDesktopBridge(
 
   const payload = (await res.json()) as {
     lanAuthSecret?: string | null;
-    lanEndpoints?: string[];
     googleAuth: {
       clientId: string | null;
       clientSecret: string | null;
@@ -285,11 +254,7 @@ export async function syncAuthFromDesktopBridge(
       driveRootFolderId: string | null;
       listFileDriveId: string | null;
     };
-    telegramBot: {
-      enabled: boolean;
-      botToken: string;
-      chatId: string;
-    };
+    telegramBot: { enabled: boolean; botToken: string; chatId: string };
     zones?: LocalZoneBinding[];
   };
 
@@ -300,35 +265,23 @@ export async function syncAuthFromDesktopBridge(
   }
 
   return patchMobileConfig((latest) => {
-    const localZonesMap = new Map<string, LocalZoneBinding>();
-    for (const z of latest.zones ?? []) {
-      localZonesMap.set(z.zoneId, z);
-    }
-    for (const rz of payload.zones ?? []) {
-      const existing = localZonesMap.get(rz.zoneId);
-      if (existing) {
-        localZonesMap.set(rz.zoneId, {
-          ...existing,
-          zoneName: rz.zoneName || existing.zoneName,
-          description: rz.description ?? existing.description,
-          driveFolderId: rz.driveFolderId || existing.driveFolderId,
-          memberDevices: rz.memberDevices ?? existing.memberDevices,
-        });
-      } else {
-        localZonesMap.set(rz.zoneId, {
-          zoneId: rz.zoneId,
-          zoneName: rz.zoneName,
-          description: rz.description,
-          joined: false,
-          localFolderPath: null,
-          driveFolderId: rz.driveFolderId,
-          listFileDriveId: rz.listFileDriveId,
-          lastSyncedRevision: 0,
-          lastSyncedAt: null,
-          memberDevices: rz.memberDevices ?? [],
-        });
-      }
-    }
+    const remoteMeta = (payload.zones ?? []).map((rz) => ({
+      zoneId: rz.zoneId,
+      zoneName: rz.zoneName,
+      description: rz.description,
+      driveFolderId: rz.driveFolderId ?? '',
+      listFileDriveId: rz.listFileDriveId,
+      createdAt: '',
+      createdBy: '',
+      memberDevices: rz.memberDevices ?? [],
+      deleteVotes: rz.deleteVotes,
+    }));
+    const mergedZones = mergeRemoteZonesIntoLocal({
+      localZones: latest.zones ?? [],
+      remoteZones: remoteMeta,
+      hasRemoteRegistry: false,
+      activeZoneId: latest.activeZoneId,
+    }).zones;
 
     const nextBotToken = payload.telegramBot.botToken || latest.telegramBot.botToken;
     const nextChatId = payload.telegramBot.chatId || latest.telegramBot.chatId;
@@ -337,7 +290,7 @@ export async function syncAuthFromDesktopBridge(
       ...latest,
       desktopBridgeUrl: baseUrl,
       lanAuthSecret: payload.lanAuthSecret ?? latest.lanAuthSecret ?? null,
-      zones: [...localZonesMap.values()],
+      zones: mergedZones,
       googleAuth: {
         clientId: payload.googleAuth.clientId || latest.googleAuth.clientId,
         clientSecret: payload.googleAuth.clientSecret || latest.googleAuth.clientSecret,
@@ -358,9 +311,7 @@ export async function syncAuthFromDesktopBridge(
   });
 }
 
-/**
- * Tạo đường dẫn đăng nhập Google độc lập (dùng khi điện thoại đang chạy 4G/5G không chung mạng với PC)
- */
+/** Tạo đường dẫn đăng nhập Google độc lập (dùng khi điện thoại chạy 4G/5G không chung mạng với PC). */
 export function buildStandaloneGoogleAuthUrl(state: MobileAppState): string {
   const params = new URLSearchParams({
     client_id: state.googleAuth.clientId || DEFAULT_CLIENT_ID,
@@ -373,9 +324,7 @@ export function buildStandaloneGoogleAuthUrl(state: MobileAppState): string {
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }
 
-/**
- * Đổi mã xác thực (hoặc URL callback chứa ?code=...) lấy refreshToken vĩnh viễn trực tiếp trên 4G/5G
- */
+/** Đổi mã xác thực (hoặc URL callback chứa ?code=...) lấy refreshToken vĩnh viễn trực tiếp trên 4G/5G. */
 export async function exchangeStandaloneGoogleCode(
   rawCodeOrUrl: string,
   currentState: MobileAppState,
@@ -384,15 +333,10 @@ export async function exchangeStandaloneGoogleCode(
   if (!code) {
     throw new Error('Vui lòng dán đường dẫn callback hoặc mã code xác thực.');
   }
+  const match = code.includes('code=') ? code.match(/[?&]code=([^&#]+)/) : null;
+  if (match?.[1]) code = decodeURIComponent(match[1]);
 
-  if (code.includes('code=')) {
-    const match = code.match(/[?&]code=([^&#]+)/);
-    if (match?.[1]) {
-      code = decodeURIComponent(match[1]);
-    }
-  }
-
-  const body = new URLSearchParams({
+  const tokenData = await requestGoogleOAuthToken({
     code,
     client_id: currentState.googleAuth.clientId || DEFAULT_CLIENT_ID,
     client_secret: currentState.googleAuth.clientSecret || DEFAULT_CLIENT_SECRET,
@@ -400,46 +344,26 @@ export async function exchangeStandaloneGoogleCode(
     grant_type: 'authorization_code',
   });
 
-  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  });
-
-  if (!tokenRes.ok) {
-    throw new Error(`Lỗi đổi mã xác thực Google: ${await tokenRes.text()}`);
-  }
-
-  const tokenData = (await tokenRes.json()) as {
-    access_token: string;
-    refresh_token?: string;
-    expires_in: number;
-  };
-
   let email: string | null = null;
   try {
     const userRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
     });
     if (userRes.ok) {
-      const profile = (await userRes.json()) as { email?: string };
-      email = profile.email ?? null;
+      email = ((await userRes.json()) as { email?: string }).email ?? null;
     }
   } catch {
     // Ignore profile fetch error
   }
 
-  const updated: MobileAppState = {
-    ...currentState,
+  return patchMobileConfig((latest) => ({
+    ...latest,
     googleAuth: {
-      ...currentState.googleAuth,
+      ...latest.googleAuth,
       email,
       accessToken: tokenData.access_token,
-      refreshToken: tokenData.refresh_token ?? currentState.googleAuth.refreshToken,
+      refreshToken: tokenData.refresh_token ?? latest.googleAuth.refreshToken,
       expiryDate: Date.now() + (tokenData.expires_in - 60) * 1000,
     },
-  };
-
-  await saveMobileConfig(updated);
-  return updated;
+  }));
 }

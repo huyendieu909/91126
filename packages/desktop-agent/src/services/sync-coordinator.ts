@@ -24,7 +24,12 @@ import {
   diffListFiles,
   evaluateMassDeleteGuard,
   formatDiskBytes,
+  formatLowDiskTelegramAlert,
   isDiskSpaceError,
+  orderLanPeersForFile,
+  planEphemeralRelayCleanup,
+  reconcileLocalDeviceAcks,
+  runWithConcurrency,
   slugifyZoneId,
   type ActiveTransferTransport,
   type ExistingDataStrategy,
@@ -375,18 +380,13 @@ export class SyncCoordinator extends EventEmitter {
 
     if (!hadLowDiskBefore && this.telegramService) {
       const cfg = await this.configService.loadConfig();
-      const previewFiles = mergedBlocked.slice(0, 3).join(', ');
-      const extraCount = mergedBlocked.length > 3 ? ` (+${mergedBlocked.length - 3} file khác)` : '';
-      const alertText = [
-        `💾 [FolderSync Cảnh Báo Đầy Bộ Nhớ]`,
-        `💻 Thiết bị: ${cfg.deviceName}`,
-        `🌐 Vùng đồng bộ: ${params.zoneName}`,
-        `📉 Còn trống: ${formatDiskBytes(params.availableBytes)} · Cần tối thiểu: ${formatDiskBytes(maxRequired)}`,
-        mergedBlocked.length > 0 ? `⏸️ Đang hoãn tải: ${previewFiles}${extraCount}` : '',
-        `ℹ️ Chỉ tạm dừng tải về trên ${cfg.deviceName}; các máy khác vẫn đồng bộ bình thường. Lưu ý Google Drive sẽ tạm giữ bản trung chuyển cho tới khi giải phóng bộ nhớ hoặc rời vùng.`,
-      ]
-        .filter(Boolean)
-        .join('\n');
+      const alertText = formatLowDiskTelegramAlert({
+        deviceName: cfg.deviceName,
+        zoneName: params.zoneName,
+        availableBytes: params.availableBytes,
+        requiredBytes: maxRequired,
+        blockedPaths: mergedBlocked,
+      });
       await this.telegramService.sendSystemAlert(alertText);
     }
 
@@ -1143,21 +1143,12 @@ export class SyncCoordinator extends EventEmitter {
   }
 
   /** Chạy tập tác vụ bất đồng bộ với worker pool giới hạn `concurrency` để tránh quá tải I/O và Drive API. */
-  private async runWithConcurrency<T>(
+  private runWithConcurrency<T>(
     items: T[],
     concurrency: number,
-    worker: (item: T, index: number) => Promise<void>,
+    worker: (item: T) => Promise<void>,
   ): Promise<void> {
-    if (items.length === 0) return;
-    const limit = Math.max(1, Math.min(concurrency, items.length));
-    let nextIndex = 0;
-    const runners = Array.from({ length: limit }, async () => {
-      while (nextIndex < items.length) {
-        const idx = nextIndex++;
-        await worker(items[idx], idx);
-      }
-    });
-    await Promise.all(runners);
+    return runWithConcurrency(items, Math.max(1, concurrency), worker);
   }
 
   private async handleFolderSwitched(evt: FolderChangedEvent): Promise<void> {
@@ -2576,34 +2567,11 @@ export class SyncCoordinator extends EventEmitter {
 
     // Ghi nhận ACK (`syncedDevices`) cho các entry đã khớp hash cục bộ hoặc đã xóa xong trên máy này,
     // làm cơ sở cho bước 4G (Ephemeral Relay Auto-Purge & Tombstone GC) biết khi nào mọi thiết bị đã nhận đủ.
-    let syncedDevicesAckChanged = false;
-    const finalEntriesMap = new Map<string, FileIndexEntry>();
-    for (const entry of remoteDoc.entries) {
-      const localMatch = localActiveMap.get(entry.relativePath);
-      if (entry.status === 'ACTIVE' && localMatch && localMatch.sha256 === entry.sha256) {
-        const prevSynced = entry.syncedDevices ?? [entry.updatedBy];
-        const mergedSynced = Array.from(new Set([...prevSynced, deviceName]));
-        if (!entry.syncedDevices || mergedSynced.length !== prevSynced.length) {
-          syncedDevicesAckChanged = true;
-        }
-        finalEntriesMap.set(entry.relativePath, {
-          ...entry,
-          syncedDevices: mergedSynced,
-        });
-      } else if (entry.status === 'DELETED' && !localMatch) {
-        const prevDelSynced = entry.syncedDevices ?? [entry.updatedBy];
-        const mergedDelSynced = Array.from(new Set([...prevDelSynced, deviceName]));
-        if (!entry.syncedDevices || mergedDelSynced.length !== prevDelSynced.length) {
-          syncedDevicesAckChanged = true;
-        }
-        finalEntriesMap.set(entry.relativePath, {
-          ...entry,
-          syncedDevices: mergedDelSynced,
-        });
-      } else {
-        finalEntriesMap.set(entry.relativePath, entry);
-      }
-    }
+    const { finalEntriesMap, syncedDevicesAckChanged } = reconcileLocalDeviceAcks(
+      remoteDoc.entries,
+      localActiveMap,
+      deviceName,
+    );
 
     const uploadedPaths: string[] = [];
     const downloadedPaths: string[] = [];
@@ -2924,14 +2892,7 @@ export class SyncCoordinator extends EventEmitter {
 
       // Thử tải trực tiếp từ máy cùng mạng LAN nếu chế độ không phải CLOUD_ONLY
       if (preferredMode !== 'CLOUD_ONLY' && lanAuthSecret && zoneLanPeers.length > 0) {
-        const syncedSet = new Set(remoteEntry.syncedDevices ?? [remoteEntry.updatedBy]);
-        const orderedPeers = [...zoneLanPeers].sort((a, b) => {
-          const scoreA =
-            a.deviceName === remoteEntry.updatedBy ? 2 : syncedSet.has(a.deviceName) ? 1 : 0;
-          const scoreB =
-            b.deviceName === remoteEntry.updatedBy ? 2 : syncedSet.has(b.deviceName) ? 1 : 0;
-          return scoreB - scoreA || a.latencyMs - b.latencyMs;
-        });
+        const orderedPeers = orderLanPeersForFile(zoneLanPeers, remoteEntry);
 
         for (const peer of orderedPeers) {
           const lanDlMsg = `⚡ Đang tải qua mạng LAN từ ${peer.deviceName}...`;
@@ -3550,47 +3511,28 @@ export class SyncCoordinator extends EventEmitter {
 
     // 4G. Ephemeral Relay Auto-Purge & DELETED Tombstone Cleanup once all knownDevices (>= 2) have synced!
     // Chỉ dọn khi vùng có >= 2 thiết bị đã biết để tránh trường hợp thiết bị đầu tiên tự xóa bản tạm trên Drive trước khi máy thứ hai kịp tham gia.
-    if (latestKnownDevices.length >= 2) {
-      for (const entry of [...finalEntriesMap.values()]) {
-        const syncedList = entry.syncedDevices ?? [entry.updatedBy];
-        const allKnownSynced = latestKnownDevices.every((dev) => syncedList.includes(dev));
-
-        if (!allKnownSynced) {
-          continue;
-        }
-
-        if (entry.status === 'DELETED') {
-          finalEntriesMap.delete(entry.relativePath);
-          relayPurgedCount += 1;
-          this.appendLog(
-            'INFO',
-            'TOMBSTONE_PURGED',
-            `🧹 Đã xóa hẳn dòng DELETED của "${entry.relativePath}" khỏi list-file.md (tất cả ${latestKnownDevices.length} thiết bị đã xóa xong).`,
-          );
-          continue;
-        }
-
-        if (
-          entry.status === 'ACTIVE' &&
-          entry.driveFileId &&
-          entry.driveFileId !== '-' &&
-          !entry.requestUpload
-        ) {
-          await this.cloudProvider.deleteRemoteFile(entry.driveFileId);
-          finalEntriesMap.set(entry.relativePath, {
-            ...entry,
-            driveFileId: '-',
-            syncedDevices: syncedList,
-            requestUpload: false,
-          });
-          relayPurgedCount += 1;
-          this.appendLog(
-            'INFO',
-            'RELAY_PURGED',
-            `🧹 Trạm trung chuyển: Đã tự hủy bản tạm "${entry.relativePath}" trên Google Drive (tất cả ${latestKnownDevices.length} thiết bị đã nhận đủ).`,
-          );
-        }
+    const cleanupPlan = planEphemeralRelayCleanup(finalEntriesMap.values(), latestKnownDevices);
+    for (const delPath of cleanupPlan.purgedTombstonePaths) {
+      finalEntriesMap.delete(delPath);
+      relayPurgedCount += 1;
+      this.appendLog(
+        'INFO',
+        'TOMBSTONE_PURGED',
+        `🧹 Đã xóa hẳn dòng DELETED của "${delPath}" khỏi list-file.md (tất cả ${latestKnownDevices.length} thiết bị đã xóa xong).`,
+      );
+    }
+    for (const blob of cleanupPlan.relayBlobsToDelete) {
+      await this.cloudProvider.deleteRemoteFile(blob.driveFileId);
+      const updated = cleanupPlan.updatedEntries.find((e) => e.relativePath === blob.relativePath);
+      if (updated) {
+        finalEntriesMap.set(blob.relativePath, updated);
       }
+      relayPurgedCount += 1;
+      this.appendLog(
+        'INFO',
+        'RELAY_PURGED',
+        `🧹 Trạm trung chuyển: Đã tự hủy bản tạm "${blob.relativePath}" trên Google Drive (tất cả ${latestKnownDevices.length} thiết bị đã nhận đủ).`,
+      );
     }
 
     tracker.emitFinalizing('Đang hoàn tất và cập nhật list-file.md...');

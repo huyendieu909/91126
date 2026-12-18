@@ -1,0 +1,11 @@
+# Phase 7: Tối Ưu Mã Nguồn & Cải Tiến Giai Đoạn Mới
+
+## 1. Tối Ưu & Cắt Giảm Mã Nguồn `mobile-app` (`Task 7.1`)
+
+- **Kết quả cắt giảm**: Tổng số dòng `.ts`/`.tsx` của `@foldersync/mobile-app` giảm từ **8,614 → 7,462 dòng** (`App.tsx`: `4,126 → 1,505`, `android-sync-engine.ts`: `2,847 → 1,349`, `platform-fs.ts`: `1,196 → 826`, `mobile-config.ts`: `445 → 369`), giữ nguyên 100% tính năng và luồng UI/UX.
+- **Dọn dead code & dependencies**: Gỡ `expo-auth-session`, `expo-image-picker` khỏi [`package.json`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/package.json); xóa các hàm/fallback/style thừa (`scanNativeSafRecursive`, `scanPlatformDirectory`, `recreatePlatformDirectory`, `inferExtensionFromMime`, `memberRemoveMiniBtn`).
+- **Gom giao thức dùng chung vào [`@foldersync/shared`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/src/sync-protocol.ts)**: Tái sử dụng `runWithConcurrency`, `reconcileLocalDeviceAcks`, `planEphemeralRelayCleanup`, `orderLanPeersForFile`, `mergeRemoteZonesIntoLocal`, `formatLowDiskTelegramAlert` cho cả [`sync-coordinator.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/services/sync-coordinator.ts) và [`android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts), kèm unit test tại [`sync-protocol.test.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/shared/test/sync-protocol.test.ts).
+- **Tách module gọn sạch trong `mobile-app`**:
+  - [`mobile-drive-api.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/mobile-drive-api.ts): Client Google Drive REST/Multipart & Telegram.
+  - [`mobile-zones-service.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/mobile-zones-service.ts): Quản lý vùng, đổi thư mục, dò LAN, xử lý Safety Alert.
+  - [`styles.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/styles.ts) & [`src/components/`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/components): Tách `UiPrimitives.tsx`, `ZonesModal.tsx`, `SettingsModal.tsx`, `FileModals.tsx` khỏi [`App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx), đảm bảo tuân thủ React Rules of Hooks.
