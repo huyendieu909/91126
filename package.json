@@ -8,6 +8,9 @@
     "dev": "pnpm --filter @foldersync/desktop-agent dev",
     "dev:node2": "pnpm --filter @foldersync/desktop-agent dev:node2",
     "mobile": "pnpm --filter @foldersync/mobile-app exec expo start --lan",
+    "mobile:export:android": "pnpm --filter @foldersync/mobile-app run export:android",
+    "service:install:linux": "bash scripts/install-linux-systemd.sh",
+    "service:uninstall:linux": "bash scripts/uninstall-linux-systemd.sh",
     "start": "pnpm --filter @foldersync/desktop-agent start",
     "test": "pnpm -r test"
   },
