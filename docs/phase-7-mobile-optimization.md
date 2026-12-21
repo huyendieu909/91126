@@ -53,3 +53,17 @@
 - **Luồng PKCE 1-chạm ([`mobile-config.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/mobile-config.ts), [`SettingsModal.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/components/SettingsModal.tsx))**:
   - Tạo `code_verifier` + `code_challenge` (`S256`) qua `expo-crypto`, mở `WebBrowser.openAuthSessionAsync(..., 'com.foldersync.app:/oauth2redirect')` để người dùng bấm **Cho phép** là tự quay lại app và đổi `refresh_token`, bỏ hoàn toàn bước copy/paste link thủ công.
   - Cập nhật `getValidMobileAccessToken` chỉ gửi `client_secret` khi dùng client từ PC Bridge, tự động bỏ qua `client_secret` với Android Native Client.
+
+- **Task 7.6 — Menu Popup Ngữ Cảnh & Material Vector Icons (`@expo/vector-icons`)**:
+  - Nút Cài đặt trên Header (`SettingsMenuButton` trong `SettingsModal.tsx`): đổi sang biểu tượng 2 vòng tròn rỗng xếp dọc tối giản, kèm chấm đỏ góc trên phải khi chưa kết nối Google Drive hoặc đang có cảnh báo an toàn.
+  - Menu Popup ngữ cảnh (`SettingsContextMenu`): thả xuống từ góc trên phải, chia Cài đặt thành 5 mục riêng biệt (`Tài khoản & PC`, `Truyền tải LAN & Cloud`, `Đồng bộ ngầm`, `Thông báo Telegram`, `Thiết bị & Chung`), bấm vào mục nào mở thẳng đúng section đó trong `SettingsModal`.
+  - Chuẩn hóa toàn bộ icon trên `App.tsx`, `UiPrimitives.tsx`, `SettingsModal.tsx`, `ZonesModal.tsx`, `FileModals.tsx` từ emoji hệ thống sang `MaterialIcons` (`@expo/vector-icons`) và nạp sẵn `MaterialIcons.font` qua `expo-font` khi khởi động.
+
+- **Task 7.7 — Vá Race Condition Tạo Thư Mục SAF & Lệch Revision Telegram Đa Vùng**:
+  - Bổ sung `createKeyedSingleFlight` và `createKeyedMutex` vào `@foldersync/shared` (`sync-protocol.ts`) + unit test kiểm chứng.
+  - Áp dụng single-flight theo `(parentDirUri, dirName.normalize('NFC'))` cho `ensureNativeSafSubdirectory` và mutex theo đường dẫn cho `writePlatformFile` trong `packages/mobile-app/src/storage/platform-fs.ts` để chặn tình trạng tải song song nhiều file vào thư mục con mới sinh ra thư mục nhân bản (`dir (1)`, `dir (2)`).
+  - Tách hàng đợi gom thông báo trong `TelegramService` (`packages/desktop-agent/src/services/telegram-service.ts`) theo từng vùng (`pendingByZone`) và xóa sạch trạng thái sau mỗi lần `flushNotification()` để revision cao của vùng khác (như `default-zone` `Rev #71`) không bị ghim sang thông báo của vùng mới (`sync2`).
+
+- **Task 7.8 — Tự Động Nâng Phiên Bản Khi Build APK/AAB & Hiển Thị Phiên Bản Trong App**:
+  - Thêm `scripts/bump-mobile-version.mjs` (hỗ trợ `patch`/`minor`/`major` và `--dry-run`) đồng bộ tăng `expo.version`, `expo.android.versionCode` trong `app.json` và `version` trong `packages/mobile-app/package.json`.
+  - Gắn tự động vào script `build:apk` và `build:aab` (kèm lệnh `version:bump`), bổ sung hiển thị `Phiên bản: v{version} (build {versionCode})` trong mục **Thiết bị & Cài đặt chung** (`SettingsModal.tsx`), và ghi thành quy tắc cố định trong `AGENTS.md`.

@@ -4,6 +4,7 @@
 1. Always address the user as "ck" and refer to yourself as "vk".
 2. Always explain the issue first, and only make any changes after receiving explicit approval (Exception: if ck's prompt contains "llrs" — "làm luôn review sau" — execute the changes immediately without waiting for approval).
 3. Luôn cập nhật docs và code song song.  
+4. Mỗi lần build APK/AAB cho `mobile-app` phải nâng `expo.version` và `expo.android.versionCode` (đã gắn tự động qua `scripts/bump-mobile-version.mjs` trong `build:apk` và `build:aab`).
 
 ## Repo overview
 - pnpm monorepo (`pnpm-workspace.yaml`), Node/TS (ESM). Main packages:
