@@ -40,6 +40,7 @@ import {
   resolveAndroidZoneSafetyAlert,
   runAndroidSyncNow,
 } from './src/services/android-sync-engine';
+import { syncBackgroundTaskRegistration } from './src/services/mobile-background-sync';
 import {
   loadMobileConfig,
   MobileAppState,
@@ -114,7 +115,46 @@ type ExplorerItem =
   | { type: 'DIR'; name: string; fullPath: string; count: number }
   | { type: 'FILE'; entry: FileIndexEntry };
 
-export default function App() {
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { errorMessage: string | null }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { errorMessage: null };
+  }
+
+  static getDerivedStateFromError(error: unknown) {
+    return {
+      errorMessage: error instanceof Error ? error.message : String(error || 'Lỗi không xác định'),
+    };
+  }
+
+  render() {
+    if (this.state.errorMessage) {
+      return (
+        <View style={[styles.centered, { padding: 24 }]}>
+          <StatusBar style="light" />
+          <Text style={[styles.title, { fontSize: 18, marginBottom: 8 }]}>
+            ⚠️ Ứng dụng gặp lỗi khởi chạy
+          </Text>
+          <Text style={[styles.subtitle, { textAlign: 'center', marginBottom: 16 }]}>
+            {this.state.errorMessage}
+          </Text>
+          <TouchableOpacity
+            style={styles.primaryBtn}
+            onPress={() => this.setState({ errorMessage: null })}
+          >
+            <Text style={styles.primaryBtnText}>🔄 Thử tải lại</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function AppContent() {
   const [state, setState] = useState<MobileAppState | null>(null);
   const [doc, setDoc] = useState<ListFileDocument | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -162,6 +202,7 @@ export default function App() {
   const mainListRef = useRef<FlatList<ExplorerItem>>(null);
   const explorerTopYRef = useRef(220);
   const searchInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+  const bgSyncInitRef = useRef(false);
 
   const scrollToTop = useCallback(() => {
     mainListRef.current?.scrollToOffset({ offset: 0, animated: true });
@@ -389,6 +430,15 @@ export default function App() {
     void reloadLocalState();
     void probeLanStatusSilently();
   }, [reloadLocalState, probeLanStatusSilently]);
+
+  useEffect(() => {
+    if (!state || bgSyncInitRef.current) return;
+    bgSyncInitRef.current = true;
+    void syncBackgroundTaskRegistration(
+      state.backgroundSync.enabled,
+      state.backgroundSync.intervalMinutes,
+    ).catch(() => undefined);
+  }, [state]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
@@ -1675,5 +1725,13 @@ export default function App() {
         onPick={(kind) => void handlePickUploadFiles(kind)}
       />
     </View>
+  );
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <AppContent />
+    </AppErrorBoundary>
   );
 }

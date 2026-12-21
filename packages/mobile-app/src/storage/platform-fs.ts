@@ -76,7 +76,7 @@ export class FileNotLocalYetError extends Error {
 }
 
 export function getDefaultDesktopBridgeUrl(): string {
-  return 'http://10.10.10.66:8384';
+  return '';
 }
 
 export function getDefaultMobileDeviceName(): string {

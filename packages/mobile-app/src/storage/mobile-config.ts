@@ -3,6 +3,10 @@
  * lưu trạng thái vùng đồng bộ, baseline hash, xác thực Google OAuth2 (qua PC Bridge hoặc độc lập 4G/5G),
  * và cấu hình Telegram Bot.
  */
+import * as Crypto from 'expo-crypto';
+import * as WebBrowser from 'expo-web-browser';
+import { Linking } from 'react-native';
+import appConfigJson from '../../app.json';
 import {
   DEFAULT_ZONE_ID,
   DEFAULT_ZONE_NAME,
@@ -16,8 +20,47 @@ import {
   getDefaultDesktopBridgeUrl,
   getDefaultMobileDeviceName,
   readRawMobileConfigJson,
+  uint8ArrayToBase64,
   writeRawMobileConfigJson,
 } from './platform-fs';
+
+try {
+  WebBrowser.maybeCompleteAuthSession();
+} catch {
+  // Bỏ qua trong môi trường test/headless không hỗ trợ WebBrowser
+}
+
+export const ANDROID_OAUTH_REDIRECT_URI = 'com.foldersync.app:/oauth2redirect';
+
+function getConfiguredAndroidGoogleClientId(): string {
+  const extra = (appConfigJson as { expo?: { extra?: { googleAndroidClientId?: string } } })?.expo
+    ?.extra;
+  const fromExtra = extra?.googleAndroidClientId?.trim() ?? '';
+  const fromEnv = (process.env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID ?? '').trim();
+  return fromExtra || fromEnv;
+}
+
+function toBase64Url(base64: string): string {
+  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function createPkcePair(): Promise<{ verifier: string; challenge: string }> {
+  const verifier = toBase64Url(uint8ArrayToBase64(Crypto.getRandomBytes(32)));
+  const digestB64 = await Crypto.digestStringAsync(
+    Crypto.CryptoDigestAlgorithm.SHA256,
+    verifier,
+    { encoding: Crypto.CryptoEncoding.BASE64 },
+  );
+  return { verifier, challenge: toBase64Url(digestB64) };
+}
+
+export interface MobileBackgroundSyncConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  lastRunAt: string | null;
+  lastStatus: 'IDLE' | 'SUCCESS' | 'SKIPPED' | 'ERROR';
+  lastMessage?: string | null;
+}
 
 /** Trạng thái cấu hình & đồng bộ lưu cục bộ của FolderSync Mobile. */
 export interface MobileAppState {
@@ -55,11 +98,11 @@ export interface MobileAppState {
     botToken: string;
     chatId: string;
   };
+  backgroundSync: MobileBackgroundSyncConfig;
 }
 
 const DEFAULT_CLIENT_ID = process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID ?? '';
 const DEFAULT_CLIENT_SECRET = process.env.EXPO_PUBLIC_GOOGLE_CLIENT_SECRET ?? '';
-const DEFAULT_REDIRECT_URI = 'http://localhost:8384/api/auth/google/callback';
 
 function createDefaultState(): MobileAppState {
   return {
@@ -89,6 +132,13 @@ function createDefaultState(): MobileAppState {
       listFileDriveId: null,
     },
     telegramBot: { enabled: false, botToken: '', chatId: '' },
+    backgroundSync: {
+      enabled: false,
+      intervalMinutes: 15,
+      lastRunAt: null,
+      lastStatus: 'IDLE',
+      lastMessage: null,
+    },
   };
 }
 
@@ -125,6 +175,14 @@ export async function loadMobileConfig(): Promise<MobileAppState> {
         clientSecret: parsed.googleAuth?.clientSecret || defaults.googleAuth.clientSecret,
       },
       telegramBot: { ...defaults.telegramBot, ...(parsed.telegramBot ?? {}) },
+      backgroundSync: {
+        ...defaults.backgroundSync,
+        ...(parsed.backgroundSync ?? {}),
+        intervalMinutes: Math.max(
+          15,
+          Number(parsed.backgroundSync?.intervalMinutes ?? defaults.backgroundSync.intervalMinutes) || 15,
+        ),
+      },
     };
     if (
       merged.telegramBot.botToken &&
@@ -209,12 +267,23 @@ export async function getValidMobileAccessToken(
     throw new Error('Chưa đăng nhập tài khoản Google trên điện thoại.');
   }
 
-  const data = await requestGoogleOAuthToken({
-    client_id: clientId || DEFAULT_CLIENT_ID,
-    client_secret: clientSecret || DEFAULT_CLIENT_SECRET,
+  const configuredAndroidId = getConfiguredAndroidGoogleClientId();
+  const effectiveClientId = clientId || configuredAndroidId || DEFAULT_CLIENT_ID;
+  const effectiveClientSecret =
+    effectiveClientId && effectiveClientId === configuredAndroidId
+      ? ''
+      : clientSecret || DEFAULT_CLIENT_SECRET;
+
+  const tokenParams: Record<string, string> = {
+    client_id: effectiveClientId,
     refresh_token: refreshToken,
     grant_type: 'refresh_token',
-  });
+  };
+  if (effectiveClientSecret) {
+    tokenParams.client_secret = effectiveClientSecret;
+  }
+
+  const data = await requestGoogleOAuthToken(tokenParams);
   const nextExpiry = Date.now() + (data.expires_in - 60) * 1000;
   const updatedState = await patchMobileConfig((latest) => ({
     ...latest,
@@ -229,7 +298,11 @@ export async function syncAuthFromDesktopBridge(
   _currentState: MobileAppState,
   pairCode?: string,
 ): Promise<MobileAppState> {
-  const baseUrl = (bridgeUrlInput.trim() || 'http://10.10.10.66:8384').replace(/\/+$/, '');
+  const trimmedBridgeUrl = bridgeUrlInput.trim();
+  if (!trimmedBridgeUrl) {
+    throw new Error('Vui lòng nhập địa chỉ IP của PC (ví dụ: http://192.168.1.x:8384).');
+  }
+  const baseUrl = trimmedBridgeUrl.replace(/\/+$/, '');
   const cleanCode = pairCode?.trim() || '';
   const url = cleanCode
     ? `${baseUrl}/api/auth/mobile-bridge?code=${encodeURIComponent(cleanCode)}`
@@ -311,36 +384,84 @@ export async function syncAuthFromDesktopBridge(
   });
 }
 
-/** Tạo đường dẫn đăng nhập Google độc lập (dùng khi điện thoại chạy 4G/5G không chung mạng với PC). */
-export function buildStandaloneGoogleAuthUrl(state: MobileAppState): string {
+/** Đăng nhập Google 1-chạm chuẩn Android Native (Chrome Custom Tabs + PKCE, không cần Client Secret). */
+export async function signInWithGoogleOneTap(
+  _currentState: MobileAppState,
+): Promise<MobileAppState | null> {
+  const androidClientId = getConfiguredAndroidGoogleClientId();
+  if (!androidClientId) {
+    throw new Error(
+      'Chưa cấu hình Google Android Client ID trong app.json (extra.googleAndroidClientId). Hãy tạo Android OAuth Client ID trên Google Cloud Console hoặc dùng nhận khóa từ PC.',
+    );
+  }
+
+  const { verifier, challenge } = await createPkcePair();
   const params = new URLSearchParams({
-    client_id: state.googleAuth.clientId || DEFAULT_CLIENT_ID,
-    redirect_uri: DEFAULT_REDIRECT_URI,
+    client_id: androidClientId,
+    redirect_uri: ANDROID_OAUTH_REDIRECT_URI,
     response_type: 'code',
     scope: 'openid email profile https://www.googleapis.com/auth/drive.file',
     access_type: 'offline',
     prompt: 'consent',
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
   });
-  return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
-}
+  const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 
-/** Đổi mã xác thực (hoặc URL callback chứa ?code=...) lấy refreshToken vĩnh viễn trực tiếp trên 4G/5G. */
-export async function exchangeStandaloneGoogleCode(
-  rawCodeOrUrl: string,
-  currentState: MobileAppState,
-): Promise<MobileAppState> {
-  let code = rawCodeOrUrl.trim();
-  if (!code) {
-    throw new Error('Vui lòng dán đường dẫn callback hoặc mã code xác thực.');
+  let capturedRedirectUrl: string | null = null;
+  let resolveLateRedirect: ((url: string) => void) | null = null;
+  const linkingSub = Linking.addEventListener('url', ({ url }) => {
+    if (url.startsWith(ANDROID_OAUTH_REDIRECT_URI)) {
+      capturedRedirectUrl = url;
+      resolveLateRedirect?.(url);
+    }
+  });
+
+  let callbackUrl: string | null = null;
+  try {
+    const result = await WebBrowser.openAuthSessionAsync(authUrl, ANDROID_OAUTH_REDIRECT_URI);
+    if (result.type === 'success' && result.url) {
+      callbackUrl = result.url;
+    } else if (capturedRedirectUrl) {
+      callbackUrl = capturedRedirectUrl;
+    } else if (result.type === 'dismiss') {
+      // Trên một số ROM Android, AppState 'active' có thể kích hoạt trước Linking 'url' vài chục ms
+      callbackUrl = await new Promise<string | null>((resolve) => {
+        const timer = setTimeout(() => {
+          resolveLateRedirect = null;
+          resolve(capturedRedirectUrl);
+        }, 600);
+        resolveLateRedirect = (url) => {
+          clearTimeout(timer);
+          resolveLateRedirect = null;
+          resolve(url);
+        };
+      });
+    }
+  } finally {
+    linkingSub.remove();
   }
-  const match = code.includes('code=') ? code.match(/[?&]code=([^&#]+)/) : null;
-  if (match?.[1]) code = decodeURIComponent(match[1]);
+
+  if (!callbackUrl) {
+    return null;
+  }
+
+  const errMatch = callbackUrl.match(/[?&]error=([^&#]+)/);
+  if (errMatch?.[1]) {
+    throw new Error(`Google từ chối đăng nhập: ${decodeURIComponent(errMatch[1])}`);
+  }
+
+  const codeMatch = callbackUrl.match(/[?&]code=([^&#]+)/);
+  const code = codeMatch?.[1] ? decodeURIComponent(codeMatch[1]) : '';
+  if (!code) {
+    throw new Error('Google không trả về mã xác thực.');
+  }
 
   const tokenData = await requestGoogleOAuthToken({
     code,
-    client_id: currentState.googleAuth.clientId || DEFAULT_CLIENT_ID,
-    client_secret: currentState.googleAuth.clientSecret || DEFAULT_CLIENT_SECRET,
-    redirect_uri: DEFAULT_REDIRECT_URI,
+    client_id: androidClientId,
+    code_verifier: verifier,
+    redirect_uri: ANDROID_OAUTH_REDIRECT_URI,
     grant_type: 'authorization_code',
   });
 
@@ -356,14 +477,22 @@ export async function exchangeStandaloneGoogleCode(
     // Ignore profile fetch error
   }
 
-  return patchMobileConfig((latest) => ({
-    ...latest,
-    googleAuth: {
-      ...latest.googleAuth,
-      email,
-      accessToken: tokenData.access_token,
-      refreshToken: tokenData.refresh_token ?? latest.googleAuth.refreshToken,
-      expiryDate: Date.now() + (tokenData.expires_in - 60) * 1000,
-    },
-  }));
+  return patchMobileConfig((latest) => {
+    const emailChanged = Boolean(latest.googleAuth.email && email && latest.googleAuth.email !== email);
+    return {
+      ...latest,
+      googleAuth: {
+        ...latest.googleAuth,
+        clientId: androidClientId,
+        clientSecret: '',
+        email,
+        accessToken: tokenData.access_token,
+        refreshToken:
+          tokenData.refresh_token || (emailChanged ? null : latest.googleAuth.refreshToken),
+        expiryDate: Date.now() + (tokenData.expires_in - 60) * 1000,
+        driveRootFolderId: emailChanged ? null : latest.googleAuth.driveRootFolderId,
+        listFileDriveId: emailChanged ? null : latest.googleAuth.listFileDriveId,
+      },
+    };
+  });
 }

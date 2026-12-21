@@ -1,13 +1,13 @@
 import React, { useState } from 'react';
-import { Linking, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { TransferModePreference } from '@foldersync/shared';
 import {
-  buildStandaloneGoogleAuthUrl,
-  exchangeStandaloneGoogleCode,
   MobileAppState,
   patchMobileConfig,
+  signInWithGoogleOneTap,
   syncAuthFromDesktopBridge,
 } from '../storage/mobile-config';
+import { syncBackgroundTaskRegistration } from '../services/mobile-background-sync';
 import { styles } from '../styles';
 import { AppModalSheet } from './UiPrimitives';
 
@@ -33,8 +33,6 @@ export function SettingsModal({
   onStatusMessage,
 }: SettingsModalProps) {
   const [pairCodeInput, setPairCodeInput] = useState('');
-  const [standaloneCodeInput, setStandaloneCodeInput] = useState('');
-  const [showStandaloneBox, setShowStandaloneBox] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
 
   const handleSyncAuthFromPc = async () => {
@@ -58,24 +56,21 @@ export function SettingsModal({
     }
   };
 
-  const handleOpenStandaloneBrowserAuth = async () => {
-    setShowStandaloneBox(true);
-    await Linking.openURL(buildStandaloneGoogleAuthUrl(state));
-  };
-
-  const handleExchangeStandaloneCode = async () => {
+  const handleGoogleOneTapLogin = async () => {
     setAuthLoading(true);
     try {
-      const updated = await exchangeStandaloneGoogleCode(standaloneCodeInput, state);
+      const updated = await signInWithGoogleOneTap(state);
+      if (!updated) {
+        onStatusMessage('ℹ️ Đã hủy đăng nhập Google.');
+        return;
+      }
       onStateChange(updated);
-      setStandaloneCodeInput('');
-      setShowStandaloneBox(false);
       onStatusMessage(
-        `✅ Đăng nhập Google độc lập thành công (${updated.googleAuth.email || 'Đã kết nối'})!`,
+        `✅ Đăng nhập Google thành công (${updated.googleAuth.email || 'Đã kết nối'})!`,
       );
       onClose();
     } catch (err) {
-      onStatusMessage(`❌ ${err instanceof Error ? err.message : 'Lỗi xác thực mã Google'}`);
+      onStatusMessage(`❌ ${err instanceof Error ? err.message : 'Lỗi đăng nhập Google'}`);
     } finally {
       setAuthLoading(false);
     }
@@ -98,7 +93,28 @@ export function SettingsModal({
         onChangeText={(val) => onStateChange({ ...state, deviceName: val })}
       />
 
-      <Text style={styles.label}>Địa chỉ PC (LAN ghép đôi 1 lần)</Text>
+      <Text style={[styles.label, { marginTop: 14 }]}>Tài khoản Google Drive</Text>
+      {isGoogleConnected ? (
+        <View style={styles.connectedBanner}>
+          <Text style={styles.connectedText}>
+            ✅ Đã kết nối: {state.googleAuth.email || 'Google Drive OK'}
+          </Text>
+        </View>
+      ) : null}
+
+      <TouchableOpacity
+        style={[styles.googleBtn, { marginTop: 8 }]}
+        disabled={authLoading}
+        onPress={() => void handleGoogleOneTapLogin()}
+      >
+        <Text style={styles.googleBtnText}>
+          {authLoading ? 'Đang đăng nhập Google...' : '🌐 Đăng nhập bằng Google'}
+        </Text>
+      </TouchableOpacity>
+
+      <Text style={[styles.label, { marginTop: 14 }]}>
+        Ghép đôi 1 lần từ PC (tùy chọn để nhận nhanh Telegram & khóa LAN)
+      </Text>
       <TextInput
         style={styles.input}
         value={state.desktopBridgeUrl}
@@ -127,42 +143,6 @@ export function SettingsModal({
           {authLoading ? 'Đang lấy khóa từ PC...' : '🔗 Nhận khóa Google & Telegram từ PC'}
         </Text>
       </TouchableOpacity>
-
-      <Text style={[styles.label, { marginTop: 14 }]}>Tài khoản Google Drive</Text>
-      {isGoogleConnected ? (
-        <View style={styles.connectedBanner}>
-          <Text style={styles.connectedText}>
-            ✅ Đã kết nối: {state.googleAuth.email || 'Google Drive OK'}
-          </Text>
-        </View>
-      ) : null}
-
-      <TouchableOpacity
-        style={[styles.googleBtn, { marginTop: 8 }]}
-        onPress={() => void handleOpenStandaloneBrowserAuth()}
-      >
-        <Text style={styles.googleBtnText}>🌐 Đăng nhập Google độc lập (không cần PC)</Text>
-      </TouchableOpacity>
-
-      {showStandaloneBox ? (
-        <View style={{ marginTop: 8 }}>
-          <TextInput
-            style={styles.input}
-            value={standaloneCodeInput}
-            onChangeText={setStandaloneCodeInput}
-            placeholder="Dán mã code hoặc URL từ trình duyệt..."
-            placeholderTextColor="#64748b"
-            autoCapitalize="none"
-          />
-          <TouchableOpacity
-            style={[styles.primaryBtn, { marginTop: 8 }]}
-            disabled={authLoading || !standaloneCodeInput.trim()}
-            onPress={() => void handleExchangeStandaloneCode()}
-          >
-            <Text style={styles.primaryBtnText}>Xác nhận mã Google</Text>
-          </TouchableOpacity>
-        </View>
-      ) : null}
 
       <Text style={[styles.label, { marginTop: 14 }]}>⚡ Truyền tải LAN P2P & Relay Cloud</Text>
       <View style={styles.transferBox}>
@@ -278,6 +258,69 @@ export function SettingsModal({
         />
       </View>
 
+      <Text style={[styles.label, { marginTop: 14 }]}>⏱️ Đồng bộ ngầm định kỳ (khi đóng app)</Text>
+      <View style={styles.transferBox}>
+        <View style={[styles.switchRow, { marginVertical: 0 }]}>
+          <Text style={styles.modeTitle}>Tự đồng bộ khi đóng app</Text>
+          <Switch
+            value={state.backgroundSync.enabled}
+            onValueChange={async (val) => {
+              const updated = await patchMobileConfig((latest) => ({
+                ...latest,
+                backgroundSync: { ...latest.backgroundSync, enabled: val },
+              }));
+              onStateChange(updated);
+              const res = await syncBackgroundTaskRegistration(
+                val,
+                updated.backgroundSync.intervalMinutes,
+              );
+              onStatusMessage(res.supported || !val ? `⏱️ ${res.message}` : `⚠️ ${res.message}`);
+            }}
+          />
+        </View>
+
+        {state.backgroundSync.enabled ? (
+          <View style={styles.rowGap}>
+            {[15, 30, 60].map((minutes) => {
+              const active = state.backgroundSync.intervalMinutes === minutes;
+              return (
+                <TouchableOpacity
+                  key={minutes}
+                  style={[styles.transferModeChip, active && styles.transferModeChipActive]}
+                  onPress={async () => {
+                    const updated = await patchMobileConfig((latest) => ({
+                      ...latest,
+                      backgroundSync: { ...latest.backgroundSync, intervalMinutes: minutes },
+                    }));
+                    onStateChange(updated);
+                    const res = await syncBackgroundTaskRegistration(true, minutes);
+                    onStatusMessage(
+                      res.supported ? `⏱️ ${res.message}` : `⚠️ ${res.message}`,
+                    );
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.transferModeChipText,
+                      active && styles.transferModeChipTextActive,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {minutes} phút
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        ) : null}
+
+        <Text style={[styles.fileMeta, { marginTop: 6 }]}>
+          {state.backgroundSync.lastRunAt
+            ? `Lần chạy gần nhất: ${state.backgroundSync.lastStatus} · ${state.backgroundSync.lastMessage || ''}`
+            : 'Android chạy tối thiểu mỗi 15 phút và hoạt động đầy đủ trên bản APK cài đặt.'}
+        </Text>
+      </View>
+
       <View style={styles.rowGap}>
         <TouchableOpacity style={[styles.secondaryBtn, { flex: 1 }]} onPress={onClose}>
           <Text style={styles.secondaryBtnText}>Đóng</Text>
@@ -291,6 +334,7 @@ export function SettingsModal({
               desktopBridgeUrl: state.desktopBridgeUrl,
               transferMode: state.transferMode,
               telegramBot: state.telegramBot,
+              backgroundSync: state.backgroundSync,
             }));
             onStateChange(saved);
             onClose();

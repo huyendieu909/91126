@@ -414,11 +414,18 @@ export function resolveAndroidZoneSafetyAlert(
   return resolveSafetyAlertCore(zoneId, action, runAndroidSyncNow, onProgress);
 }
 
+let syncInFlight = false;
+
+/** Kiểm tra hiện có chu kỳ đồng bộ Android nào đang chạy hay không. */
+export function isAndroidSyncRunning(): boolean {
+  return syncInFlight;
+}
+
 /** Chạy 1 chu kỳ đồng bộ 2 chiều đầy đủ trên Android cho vùng đang chọn. */
 export async function runAndroidSyncNow(
   reason = 'MANUAL',
   onProgress?: (progress: SyncProgress | null) => void,
-  options?: { bypassMassDeleteGuard?: boolean },
+  options?: { bypassMassDeleteGuard?: boolean; targetZoneId?: string },
 ): Promise<{
   zoneId: string;
   summary: SyncRunSummary;
@@ -428,17 +435,26 @@ export async function runAndroidSyncNow(
   transferStatus?: TransferRuntimeStatus;
 }> {
   const report = (progress: SyncProgress | null) => onProgress?.(progress);
+  syncInFlight = true;
 
   try {
     report(makeProgress('PREPARING', 0, 0, null, 'Đang chuẩn bị đồng bộ...'));
     const initialState = await loadMobileConfig();
-    if (!initialState.syncDirectoryUri) {
+    const requestedZoneId = options?.targetZoneId;
+    const requestedZone = requestedZoneId
+      ? (initialState.zones ?? []).find((z) => z.zoneId === requestedZoneId && z.joined)
+      : null;
+    if (requestedZoneId && (!requestedZone || !requestedZone.localFolderPath)) {
+      throw new Error(`Vùng "${requestedZoneId}" chưa sẵn sàng thư mục cục bộ để đồng bộ.`);
+    }
+
+    const syncDirectoryUri = requestedZone?.localFolderPath ?? initialState.syncDirectoryUri;
+    if (!syncDirectoryUri) {
       throw new Error('Chưa chọn thư mục đồng bộ trên điện thoại.');
     }
 
-    const syncDirectoryUri = initialState.syncDirectoryUri;
-    const activeZoneId = initialState.activeZoneId || DEFAULT_ZONE_ID;
-    const initialZoneObj = (initialState.zones ?? []).find((z) => z.zoneId === activeZoneId);
+    const activeZoneId = requestedZone?.zoneId ?? (initialState.activeZoneId || DEFAULT_ZONE_ID);
+    const initialZoneObj = requestedZone ?? (initialState.zones ?? []).find((z) => z.zoneId === activeZoneId);
     const hadLowDiskBefore = initialState.safetyAlerts?.[activeZoneId]?.kind === 'LOW_DISK_SPACE';
     const initialBaseline =
       initialState.zoneBaselines?.[activeZoneId] ?? initialState.baselineHashes ?? {};
@@ -1343,7 +1359,8 @@ export async function runAndroidSyncNow(
       pausedAlert: lowDiskAlert,
       transferStatus: finalTransferStatus,
     };
-  } finally {
-    report(null);
-  }
+    } finally {
+      syncInFlight = false;
+      report(null);
+    }
 }

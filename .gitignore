@@ -6,6 +6,13 @@ node_modules/
 dist/
 build/
 *.tsbuildinfo
+packages/mobile-app/android/
+packages/mobile-app/ios/
+packages/mobile-app/dist/
+*.jks
+*.keystore
+*.apk
+*.aab
 
 # Environment & Secrets
 .env
