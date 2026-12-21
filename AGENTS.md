@@ -19,6 +19,8 @@
 - Run desktop agent (serves API + built Web UI): `pnpm start` (or `pnpm --filter @foldersync/desktop-agent start` after build). Dev: `pnpm dev`.
 - Second local PC node for multi-device testing: `pnpm dev:node2` (default port 8385, separate config at `~/.foldersync/desktop-agent-node2/config.json`, sync dir `/tmp/foldersync-pc-node2` unless env overridden).
 - Real Android dev client (Expo Go SDK 58): `pnpm mobile`.
+- Export Android production bundle check: `pnpm mobile:export:android` (or `pnpm --filter @foldersync/mobile-app run build:apk` with EAS CLI for standalone `.apk`).
+- Linux background service (`systemd --user`): `pnpm service:install:linux` / `pnpm service:uninstall:linux` (Windows: `scripts/install-windows-startup.ps1`). See `docs/production-deployment.md`.
 - Tests (all): `pnpm test` (`pnpm -r test`; `web-ui`/`mobile-app` scripts are placeholders that echo, so real tests are in `shared` and `desktop-agent`).
 - Focused tests: `pnpm --filter @foldersync/shared test`, `pnpm --filter @foldersync/desktop-agent test`, or run a single file with Vitest from package dir, e.g. `pnpm --filter @foldersync/desktop-agent exec vitest run test/sync-coordinator.test.ts`.
 

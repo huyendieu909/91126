@@ -32,3 +32,24 @@
   - Đặt nút tròn `🔄` (hiển thị `⏳` khi đang đồng bộ nền) ngay phía trên nút `↑` trong cụm FAB góc dưới bên phải khi cuộn qua Card Vùng, giữ Header gọn với 1 nút `⚙️` duy nhất để không chạm vào nhãn `⚡ LAN`.
 - **Thanh công cụ Card TỆP dính nổi (`stickyExplorerBar`)**:
   - Khi cuộn vượt qua đầu Card TỆP, hiển thị thanh nổi gọn dạng overlay (không làm nhảy layout `FlatList`) gồm ô chạm mở nhanh tìm kiếm (cuộn tới thanh tìm kiếm và tự `focus` qua `inputRef` của [`UiPrimitives.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/components/UiPrimitives.tsx)), `+ File` và `📤 Tải lên`.
+
+---
+
+## 4. Chuẩn Bị Build Production & Đồng Bộ Ngầm Android (`Task 7.4`)
+
+- **Cấu hình đóng gói APK ([`app.json`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/app.json), [`eas.json`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/eas.json), [`metro.config.js`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/metro.config.js), `assets/*.png`)**:
+  - Tạo bộ icon/adaptive-icon/splash 1024×1024, dùng plugin `expo-splash-screen` chuẩn Expo SDK 58 (nền tối `#020617`) và `expo-system-ui`, bật `usesCleartextTraffic: true` qua `expo-build-properties` để LAN HTTP hoạt động trên Android 9+ release APK, tắt R8 (`enableMinifyInReleaseBuilds: false` kèm `extraProguardRules` giữ `ExpoModulesPackageList`) để không bị xóa reflection list của Expo Modules, cấu hình Metro chuẩn `expo/metro-config` và bỏ IP dev hardcode `10.10.10.66`.
+- **Đồng bộ ngầm định kỳ bật/tắt trên Mobile ([`mobile-background-sync.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/mobile-background-sync.ts), [`SettingsModal.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/components/SettingsModal.tsx))**:
+  - Nạp an toàn `expo-background-task` + `expo-task-manager` trong `try/catch` để không bao giờ gây văng app khi khởi động, bọc [`App.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/App.tsx) bằng `AppErrorBoundary`, đăng ký tác vụ nền `FOLDERSYNC_BACKGROUND_SYNC_TASK` ngay tại [`index.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/index.ts), hỗ trợ `targetZoneId` & khóa `isAndroidSyncRunning()` trong [`android-sync-engine.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/services/android-sync-engine.ts), và thêm công tắc bật/tắt + chọn chu kỳ `15 / 30 / 60 phút` trong Cài đặt.
+- **Vận hành PC đa nền tảng ([`index.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/desktop-agent/src/index.ts), `scripts/`, [`production-deployment.md`](file:///home/quyhx/Downloads/tmp/91126/docs/production-deployment.md))**:
+  - Vá nhận diện `isMainModule` chuẩn Windows bằng `pathToFileURL`, bổ sung graceful shutdown (`SIGINT`/`SIGTERM`), và thêm script autostart cho Linux (`systemd --user`) & Windows (Scheduled Task).
+
+---
+
+## 5. Đăng Nhập Google 1-Chạm Chuẩn Android Native PKCE (`Task 7.5`)
+
+- **Cấu hình deep-link & Chrome Custom Tabs ([`app.json`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/app.json), `expo-web-browser`)**:
+  - Khai báo `"scheme": "com.foldersync.app"` và `extra.googleAndroidClientId` (public Android OAuth Client ID, không cần `client_secret`).
+- **Luồng PKCE 1-chạm ([`mobile-config.ts`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/storage/mobile-config.ts), [`SettingsModal.tsx`](file:///home/quyhx/Downloads/tmp/91126/packages/mobile-app/src/components/SettingsModal.tsx))**:
+  - Tạo `code_verifier` + `code_challenge` (`S256`) qua `expo-crypto`, mở `WebBrowser.openAuthSessionAsync(..., 'com.foldersync.app:/oauth2redirect')` để người dùng bấm **Cho phép** là tự quay lại app và đổi `refresh_token`, bỏ hoàn toàn bước copy/paste link thủ công.
+  - Cập nhật `getValidMobileAccessToken` chỉ gửi `client_secret` khi dùng client từ PC Bridge, tự động bỏ qua `client_secret` với Android Native Client.
