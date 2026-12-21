@@ -265,3 +265,44 @@ export function formatLowDiskTelegramAlert(params: {
     .filter(Boolean)
     .join('\n');
 }
+
+/** Hợp nhất các tác vụ bất đồng bộ đang chạy song song cho cùng một khóa (tự giải phóng sau khi xong). */
+export function createKeyedSingleFlight<T>() {
+  const inFlight = new Map<string, Promise<T>>();
+  return (key: string, task: () => Promise<T>): Promise<T> => {
+    const existing = inFlight.get(key);
+    if (existing) return existing;
+    const promise = Promise.resolve()
+      .then(task)
+      .finally(() => {
+        if (inFlight.get(key) === promise) {
+          inFlight.delete(key);
+        }
+      });
+    inFlight.set(key, promise);
+    return promise;
+  };
+}
+
+/** Tuần tự hóa các tác vụ bất đồng bộ chia sẻ cùng một khóa; các khóa khác nhau vẫn chạy song song. */
+export function createKeyedMutex() {
+  const tails = new Map<string, Promise<void>>();
+  return async <T>(key: string, task: () => Promise<T>): Promise<T> => {
+    const prev = tails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate);
+    tails.set(key, tail);
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (tails.get(key) === tail) {
+        tails.delete(key);
+      }
+    }
+  };
+}

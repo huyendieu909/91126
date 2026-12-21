@@ -49,6 +49,17 @@ export interface TelegramServiceOptions {
   fetchImpl?: typeof fetch;
 }
 
+interface PendingZoneBatch {
+  zoneName: string;
+  uploaded: Set<string>;
+  deleted: Set<string>;
+  conflicts: Set<string>;
+  downloaded: Set<string>;
+  deletedLocally: Set<string>;
+  latestRevision: number;
+  latestDeviceName: string;
+}
+
 /**
  * Dịch vụ quản lý kết nối Telegram Bot:
  * gom và gửi thông báo đồng bộ, lắng nghe tín hiệu từ thiết bị khác và xử lý lệnh từ người dùng.
@@ -60,14 +71,7 @@ export class TelegramService extends EventEmitter {
   private activePairCode: string | null = null;
   private readonly recentChats = new Map<string, TelegramChatCandidate>();
 
-  private pendingUploaded = new Set<string>();
-  private pendingDeleted = new Set<string>();
-  private pendingConflicts = new Set<string>();
-  private pendingDownloaded = new Set<string>();
-  private pendingDeletedLocally = new Set<string>();
-  private pendingZones = new Set<string>();
-  private latestRevision = 0;
-  private latestDeviceName = '';
+  private readonly pendingByZone = new Map<string, PendingZoneBatch>();
 
   private readonly batchWindowMs: number;
   private readonly pollIntervalMs: number;
@@ -109,17 +113,31 @@ export class TelegramService extends EventEmitter {
    * Giúp gộp nhiều đợt sync liên tiếp thành một tin nhắn duy nhất thay vì gửi dồn dập lên Telegram.
    */
   public queueSyncNotification(item: TelegramSyncBatchItem): void {
-    for (const p of item.uploadedPaths) this.pendingUploaded.add(p);
-    for (const p of item.deletedPaths) this.pendingDeleted.add(p);
-    for (const p of item.conflictPaths) this.pendingConflicts.add(p);
-    for (const p of item.downloadedPaths ?? []) this.pendingDownloaded.add(p);
-    for (const p of item.deletedLocallyPaths ?? []) this.pendingDeletedLocally.add(p);
-    if (item.zoneName?.trim()) {
-      this.pendingZones.add(item.zoneName.trim());
+    const zoneKey = item.zoneName?.trim() ?? '';
+    let batch = this.pendingByZone.get(zoneKey);
+    if (!batch) {
+      batch = {
+        zoneName: zoneKey,
+        uploaded: new Set<string>(),
+        deleted: new Set<string>(),
+        conflicts: new Set<string>(),
+        downloaded: new Set<string>(),
+        deletedLocally: new Set<string>(),
+        latestRevision: 0,
+        latestDeviceName: '',
+      };
+      this.pendingByZone.set(zoneKey, batch);
     }
-    if (item.revision >= this.latestRevision || !this.latestDeviceName) {
-      this.latestRevision = item.revision;
-      this.latestDeviceName = item.deviceName;
+
+    for (const p of item.uploadedPaths) batch.uploaded.add(p);
+    for (const p of item.deletedPaths) batch.deleted.add(p);
+    for (const p of item.conflictPaths) batch.conflicts.add(p);
+    for (const p of item.downloadedPaths ?? []) batch.downloaded.add(p);
+    for (const p of item.deletedLocallyPaths ?? []) batch.deletedLocally.add(p);
+
+    if (item.revision >= batch.latestRevision || !batch.latestDeviceName) {
+      batch.latestRevision = item.revision;
+      batch.latestDeviceName = item.deviceName;
     }
 
     // Reset timer mỗi lần có item mới để đợi hết chuỗi thay đổi liên tiếp rồi mới xả một lần.
@@ -134,31 +152,15 @@ export class TelegramService extends EventEmitter {
   }
 
   /**
-   * Xả toàn bộ hàng đợi thông báo đã gom và gửi thành 1 tin nhắn lên Telegram.
+   * Xả toàn bộ hàng đợi thông báo đã gom và gửi thành từng tin nhắn theo từng vùng lên Telegram.
    * Phân biệt rõ thông báo đẩy thay đổi (`🔄`) với thông báo chỉ tải về (`📥`) để tránh vòng lặp kích hoạt chéo.
    */
   public async flushNotification(): Promise<boolean> {
-    // Snapshot và xóa sạch hàng đợi ngay trước khi await I/O để không làm mất thay đổi mới phát sinh trong lúc gửi.
-    const uploaded = [...this.pendingUploaded];
-    const deleted = [...this.pendingDeleted];
-    const conflicts = [...this.pendingConflicts];
-    const downloaded = [...this.pendingDownloaded];
-    const deletedLocally = [...this.pendingDeletedLocally];
-    const zones = [...this.pendingZones];
-    const rev = this.latestRevision;
-    const device = this.latestDeviceName;
-
-    this.pendingUploaded.clear();
-    this.pendingDeleted.clear();
-    this.pendingConflicts.clear();
-    this.pendingDownloaded.clear();
-    this.pendingDeletedLocally.clear();
-    this.pendingZones.clear();
-
-    const hasOutbound = uploaded.length > 0 || deleted.length > 0 || conflicts.length > 0;
-    const hasInbound = downloaded.length > 0 || deletedLocally.length > 0;
-
-    if (!hasOutbound && !hasInbound) {
+    // Snapshot và xóa sạch hàng đợi ngay trước khi await I/O để không làm mất thay đổi mới phát sinh trong lúc gửi
+    // và đảm bảo revision của vùng cũ không bị ghim sang các đợt sync sau.
+    const batches = [...this.pendingByZone.values()];
+    this.pendingByZone.clear();
+    if (batches.length === 0) {
       return false;
     }
 
@@ -175,56 +177,70 @@ export class TelegramService extends EventEmitter {
       return `${items.length} file (${head}${suffix})`;
     };
 
-    // Chống vòng lặp ping-pong: chỉ gắn header `🔄 [FolderSync Rev #... | By: ...]` khi thiết bị thực sự đẩy thay đổi mới lên Cloud.
-    // Nếu chỉ tải về/dọn file từ xa (`hasInbound`), dùng header `📥` để các thiết bị khác không hiểu nhầm là có revision mới cần sync lại.
-    const lines: string[] = [
-      hasOutbound
-        ? `🔄 [FolderSync Rev #${rev} | By: ${device}]`
-        : `📥 [FolderSync Synced #${rev} | On: ${device}]`,
-    ];
+    let sentAny = false;
+    for (const batch of batches) {
+      const uploaded = [...batch.uploaded];
+      const deleted = [...batch.deleted];
+      const conflicts = [...batch.conflicts];
+      const downloaded = [...batch.downloaded];
+      const deletedLocally = [...batch.deletedLocally];
+      const rev = batch.latestRevision;
+      const device = batch.latestDeviceName;
 
-    if (zones.length > 0) {
-      lines.push(`🌐 Vùng đồng bộ: ${zones.join(', ')}`);
-    }
-    if (uploaded.length > 0) {
-      lines.push(`✅ Đã đẩy lên: ${formatPreview(uploaded)}`);
-    }
-    if (downloaded.length > 0) {
-      lines.push(`📥 Đã tải về máy: ${formatPreview(downloaded)}`);
-    }
-    if (deleted.length > 0) {
-      lines.push(`🗑️ Đã xóa: ${formatPreview(deleted)}`);
-    }
-    if (deletedLocally.length > 0) {
-      lines.push(`🧹 Đã dọn file bị xóa từ xa: ${formatPreview(deletedLocally)}`);
-    }
-    if (conflicts.length > 0) {
-      lines.push(`⚠️ Xung đột (đã tách bản sao an toàn): ${formatPreview(conflicts)}`);
-    }
-    if (hasOutbound) {
-      lines.push(`📱 Các thiết bị khác có thể kiểm tra list-file.md để đồng bộ ngay!`);
+      const hasOutbound = uploaded.length > 0 || deleted.length > 0 || conflicts.length > 0;
+      const hasInbound = downloaded.length > 0 || deletedLocally.length > 0;
+      if (!hasOutbound && !hasInbound) {
+        continue;
+      }
+
+      // Chống vòng lặp ping-pong: chỉ gắn header `🔄 [FolderSync Rev #... | By: ...]` khi thiết bị thực sự đẩy thay đổi mới lên Cloud.
+      // Nếu chỉ tải về/dọn file từ xa (`hasInbound`), dùng header `📥` để các thiết bị khác không hiểu nhầm là có revision mới cần sync lại.
+      const lines: string[] = [
+        hasOutbound
+          ? `🔄 [FolderSync Rev #${rev} | By: ${device}]`
+          : `📥 [FolderSync Synced #${rev} | On: ${device}]`,
+      ];
+
+      if (batch.zoneName) {
+        lines.push(`🌐 Vùng đồng bộ: ${batch.zoneName}`);
+      }
+      if (uploaded.length > 0) {
+        lines.push(`✅ Đã đẩy lên: ${formatPreview(uploaded)}`);
+      }
+      if (downloaded.length > 0) {
+        lines.push(`📥 Đã tải về máy: ${formatPreview(downloaded)}`);
+      }
+      if (deleted.length > 0) {
+        lines.push(`🗑️ Đã xóa: ${formatPreview(deleted)}`);
+      }
+      if (deletedLocally.length > 0) {
+        lines.push(`🧹 Đã dọn file bị xóa từ xa: ${formatPreview(deletedLocally)}`);
+      }
+      if (conflicts.length > 0) {
+        lines.push(`⚠️ Xung đột (đã tách bản sao an toàn): ${formatPreview(conflicts)}`);
+      }
+      if (hasOutbound) {
+        lines.push(`📱 Các thiết bị khác có thể kiểm tra list-file.md để đồng bộ ngay!`);
+      }
+
+      try {
+        await this.sendRawMessage(token, cfg.telegramBot.chatId, lines.join('\n'));
+        this.emit('notificationSent', {
+          chatId: cfg.telegramBot.chatId,
+          revision: rev,
+          isOutboundPush: hasOutbound,
+        } satisfies TelegramNotificationSentEvent);
+        sentAny = true;
+      } catch (err) {
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        this.emit('notificationError', {
+          chatId: cfg.telegramBot.chatId,
+          error: errorMsg,
+        } satisfies TelegramNotificationErrorEvent);
+      }
     }
 
-    try {
-      await this.sendRawMessage(
-        token,
-        cfg.telegramBot.chatId,
-        lines.join('\n'),
-      );
-      this.emit('notificationSent', {
-        chatId: cfg.telegramBot.chatId,
-        revision: rev,
-        isOutboundPush: hasOutbound,
-      } satisfies TelegramNotificationSentEvent);
-      return true;
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      this.emit('notificationError', {
-        chatId: cfg.telegramBot.chatId,
-        error: errorMsg,
-      } satisfies TelegramNotificationErrorEvent);
-      return false;
-    }
+    return sentAny;
   }
 
   /** Gửi ngay một cảnh báo hệ thống (ví dụ khi đầy bộ nhớ cục bộ), bỏ qua nếu Telegram chưa cấu hình/tắt. */

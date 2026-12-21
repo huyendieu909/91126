@@ -10,6 +10,8 @@ import * as IntentLauncher from 'expo-intent-launcher';
 import * as DocumentPicker from 'expo-document-picker';
 import {
   LIST_FILE_NAME,
+  createKeyedMutex,
+  createKeyedSingleFlight,
   resolveUniqueUploadPath,
   shouldIgnoreSyncEntryName,
   type LanPeerInfo,
@@ -245,19 +247,25 @@ export async function copyDirectoryFilesFlat(fromDirUri: string, toDirUri: strin
   return copiedCount;
 }
 
+const ensureSubdirSingleFlight = createKeyedSingleFlight<string>();
+const writeFileMutex = createKeyedMutex();
+
 async function ensureNativeSafSubdirectory(parentDirUri: string, dirName: string): Promise<string> {
-  const children = await StorageAccessFramework.readDirectoryAsync(parentDirUri);
-  for (const childUri of children) {
-    if (extractFileNameFromSafUri(childUri) === dirName) {
-      try {
-        await StorageAccessFramework.readDirectoryAsync(childUri);
-        return childUri;
-      } catch {
-        // Trùng tên với file thường
+  const normalizedDirName = dirName.normalize('NFC');
+  return ensureSubdirSingleFlight(`${parentDirUri}::${normalizedDirName}`, async () => {
+    const children = await StorageAccessFramework.readDirectoryAsync(parentDirUri);
+    for (const childUri of children) {
+      if (extractFileNameFromSafUri(childUri).normalize('NFC') === normalizedDirName) {
+        try {
+          await StorageAccessFramework.readDirectoryAsync(childUri);
+          return childUri;
+        } catch {
+          // Trùng tên với file thường
+        }
       }
     }
-  }
-  return StorageAccessFramework.makeDirectoryAsync(parentDirUri, dirName);
+    return StorageAccessFramework.makeDirectoryAsync(parentDirUri, dirName);
+  });
 }
 
 async function resolveOrCreateParentUri(
@@ -385,37 +393,42 @@ export async function writePlatformFile(
   const normalizedRelPath = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
   const encoding = isBase64 ? FileSystem.EncodingType.Base64 : FileSystem.EncodingType.UTF8;
 
-  let existingUri = uriMap.get(normalizedRelPath);
-  let resolvedParent: { parentUri: string; safKey: string } | null = null;
-  if (!existingUri) {
-    try {
-      resolvedParent = await resolveOrCreateParentUri(directoryUri, normalizedRelPath);
-      const children = await StorageAccessFramework.readDirectoryAsync(resolvedParent.parentUri);
-      const hit = children.find((c) => extractFileNameFromSafUri(c) === resolvedParent!.safKey);
-      if (hit) {
-        existingUri = hit;
-        uriMap.set(normalizedRelPath, hit);
+  return writeFileMutex(`${directoryUri}::${normalizedRelPath.normalize('NFC')}`, async () => {
+    let existingUri = uriMap.get(normalizedRelPath);
+    let resolvedParent: { parentUri: string; safKey: string } | null = null;
+    if (!existingUri) {
+      try {
+        resolvedParent = await resolveOrCreateParentUri(directoryUri, normalizedRelPath);
+        const normalizedSafKey = resolvedParent.safKey.normalize('NFC');
+        const children = await StorageAccessFramework.readDirectoryAsync(resolvedParent.parentUri);
+        const hit = children.find(
+          (c) => extractFileNameFromSafUri(c).normalize('NFC') === normalizedSafKey,
+        );
+        if (hit) {
+          existingUri = hit;
+          uriMap.set(normalizedRelPath, hit);
+        }
+      } catch {
+        // Fallback tạo mới bên dưới
       }
-    } catch {
-      // Fallback tạo mới bên dưới
     }
-  }
 
-  if (existingUri) {
-    await FileSystem.writeAsStringAsync(existingUri, content, { encoding });
-    return existingUri;
-  }
+    if (existingUri) {
+      await FileSystem.writeAsStringAsync(existingUri, content, { encoding });
+      return existingUri;
+    }
 
-  const { parentUri, safKey } =
-    resolvedParent ?? (await resolveOrCreateParentUri(directoryUri, normalizedRelPath));
-  const fileUri = await StorageAccessFramework.createFileAsync(
-    parentUri,
-    safKey,
-    'application/octet-stream',
-  );
-  uriMap.set(normalizedRelPath, fileUri);
-  await FileSystem.writeAsStringAsync(fileUri, content, { encoding });
-  return fileUri;
+    const { parentUri, safKey } =
+      resolvedParent ?? (await resolveOrCreateParentUri(directoryUri, normalizedRelPath));
+    const fileUri = await StorageAccessFramework.createFileAsync(
+      parentUri,
+      safKey,
+      'application/octet-stream',
+    );
+    uriMap.set(normalizedRelPath, fileUri);
+    await FileSystem.writeAsStringAsync(fileUri, content, { encoding });
+    return fileUri;
+  });
 }
 
 /** Tìm SAF URI thực tế của một `relativePath` nếu chưa có trong `uriMap` (trả `null` nếu file chưa tồn tại). */

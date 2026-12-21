@@ -6,6 +6,8 @@ import {
   planEphemeralRelayCleanup,
   reconcileLocalDeviceAcks,
   runWithConcurrency,
+  createKeyedMutex,
+  createKeyedSingleFlight,
 } from '../src/sync-protocol.js';
 import type { FileIndexEntry, LocalZoneBinding, ReachableLanPeer } from '../src/types.js';
 
@@ -190,5 +192,61 @@ describe('sync-protocol shared helpers', () => {
     expect(msg).toContain('50 MB');
     expect(msg).toContain('150 MB');
     expect(msg).toContain('(+1 file khác)');
+  });
+
+  it('createKeyedSingleFlight deduplicates concurrent subdirectory creations and allows fresh calls afterwards', async () => {
+    const singleFlight = createKeyedSingleFlight<string>();
+    const existingDirs = new Map<string, string>();
+    let makeDirCalls = 0;
+
+    const ensureDir = (parentUri: string, dirName: string) =>
+      singleFlight(`${parentUri}::${dirName}`, async () => {
+        const cached = existingDirs.get(dirName);
+        if (cached) return cached;
+        await new Promise((r) => setTimeout(r, 15));
+        makeDirCalls += 1;
+        const createdUri = `content://tree/primary:sync2/${dirName}`;
+        existingDirs.set(dirName, createdUri);
+        return createdUri;
+      });
+
+    const files = ['1.jpg', '2.jpg', '3.jpg', '4.jpg', '5.jpg', '6.jpg'];
+    const resolvedUris: string[] = [];
+    await runWithConcurrency(files, 4, async () => {
+      resolvedUris.push(await ensureDir('content://tree/primary:sync2', 'めめ'));
+    });
+
+    expect(makeDirCalls).toBe(1);
+    expect(new Set(resolvedUris).size).toBe(1);
+
+    // Sau khi hoàn tất, single-flight tự dọn cache (nếu thư mục bị xóa ngoài luồng vẫn tạo lại được)
+    existingDirs.clear();
+    await ensureDir('content://tree/primary:sync2', 'めめ');
+    expect(makeDirCalls).toBe(2);
+  });
+
+  it('createKeyedMutex serializes same-key tasks while allowing different keys in parallel', async () => {
+    const mutex = createKeyedMutex();
+    const events: string[] = [];
+
+    const sameKeyTask1 = mutex('fileA', async () => {
+      events.push('A1-start');
+      await new Promise((r) => setTimeout(r, 25));
+      events.push('A1-end');
+    });
+    const sameKeyTask2 = mutex('fileA', async () => {
+      events.push('A2-start');
+      await new Promise((r) => setTimeout(r, 5));
+      events.push('A2-end');
+    });
+    const diffKeyTask = mutex('fileB', async () => {
+      events.push('B-start');
+      await new Promise((r) => setTimeout(r, 5));
+      events.push('B-end');
+    });
+
+    await Promise.all([sameKeyTask1, sameKeyTask2, diffKeyTask]);
+    expect(events.indexOf('A1-end')).toBeLessThan(events.indexOf('A2-start'));
+    expect(events.indexOf('B-end')).toBeLessThan(events.indexOf('A1-end'));
   });
 });
