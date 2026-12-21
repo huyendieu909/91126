@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { MaterialIcons } from '@expo/vector-icons';
 import { computeZoneDeleteQuorum, DEFAULT_ZONE_ID } from '@foldersync/shared';
 import { MobileAppState } from '../storage/mobile-config';
 import { formatDisplayFolderPath } from '../storage/platform-fs';
@@ -10,7 +11,7 @@ import {
   voteDeleteAndroidZone,
 } from '../services/android-sync-engine';
 import { styles } from '../styles';
-import { AppModalSheet, ConfirmInlineBox, SearchInputBar } from './UiPrimitives';
+import { AppModalSheet, ConfirmInlineBox, IconLabel, SearchInputBar } from './UiPrimitives';
 
 interface ZonesModalProps {
   visible: boolean;
@@ -224,7 +225,7 @@ export function ZonesModal({
 
   const managingHeaderLeft = managingZoneObj ? (
     <TouchableOpacity
-      style={{ flex: 1, paddingRight: 8 }}
+      style={[styles.inlineRowStart, { flex: 1, paddingRight: 8 }]}
       onPress={() => {
         setManagingMembersZoneId(null);
         setConfirmRemoveMembers(null);
@@ -233,8 +234,9 @@ export function ZonesModal({
         setConfirmZoneAction(null);
       }}
     >
-      <Text style={[styles.modalTitle, { marginBottom: 0 }]} numberOfLines={1}>
-        ← {managingZoneObj.zoneName}
+      <MaterialIcons name="arrow-back" size={20} color="#cbd5e1" />
+      <Text style={[styles.modalTitle, { marginBottom: 0, flex: 1 }]} numberOfLines={1}>
+        {managingZoneObj.zoneName}
       </Text>
     </TouchableOpacity>
   ) : undefined;
@@ -254,7 +256,9 @@ export function ZonesModal({
       visible={visible}
       onClose={closeAndReset}
       scrollable
-      title={managingZoneObj ? undefined : '🌐 Quản lý Vùng đồng bộ'}
+      title={managingZoneObj ? undefined : 'Quản lý Vùng đồng bộ'}
+      titleIcon={managingZoneObj ? undefined : 'public'}
+      titleIconColor="#60a5fa"
       headerLeft={managingHeaderLeft}
     >
       {managingZoneObj ? (
@@ -299,10 +303,13 @@ export function ZonesModal({
                 setEditingZoneName(true);
               }}
             >
-              <Text style={styles.fileName} numberOfLines={1}>
-                ✏️ {managingZoneObj.zoneName}
-              </Text>
-              <Text style={styles.fileMeta}>
+              <View style={styles.inlineRowStart}>
+                <MaterialIcons name="edit" size={16} color="#818cf8" />
+                <Text style={[styles.fileName, { flex: 1 }]} numberOfLines={1}>
+                  {managingZoneObj.zoneName}
+                </Text>
+              </View>
+              <Text style={[styles.fileMeta, { marginTop: 4 }]}>
                 Chạm để đổi tên vùng · ID: {managingZoneObj.zoneId}
               </Text>
             </TouchableOpacity>
@@ -314,7 +321,7 @@ export function ZonesModal({
           <SearchInputBar
             value={memberSearchQuery}
             onChangeText={setMemberSearchQuery}
-            placeholder="🔍 Tìm tên thiết bị thành viên..."
+            placeholder="Tìm tên thiết bị thành viên..."
           />
 
           {removableFilteredMembers.length > 0 ? (
@@ -329,11 +336,17 @@ export function ZonesModal({
                   )
                 }
               >
-                <Text style={styles.zoneFilterChipText}>
-                  {allFilteredMembersSelected
-                    ? '☑ Bỏ chọn tất cả'
-                    : `☐ Chọn tất cả (${removableFilteredMembers.length})`}
-                </Text>
+                <IconLabel
+                  icon={allFilteredMembersSelected ? 'check-box' : 'check-box-outline-blank'}
+                  iconSize={14}
+                  iconColor="#94a3b8"
+                  text={
+                    allFilteredMembersSelected
+                      ? 'Bỏ chọn tất cả'
+                      : `Chọn tất cả (${removableFilteredMembers.length})`
+                  }
+                  textStyle={styles.zoneFilterChipText}
+                />
               </TouchableOpacity>
 
               {selectedMembersToRemove.length > 0 ? (
@@ -352,7 +365,9 @@ export function ZonesModal({
 
           {confirmRemoveMembers && confirmRemoveMembers.length > 0 ? (
             <ConfirmInlineBox
-              title={`⚠️ Xác nhận gỡ ${confirmRemoveMembers.length} thiết bị`}
+              icon="warning-amber"
+              iconColor="#fbbf24"
+              title={`Xác nhận gỡ ${confirmRemoveMembers.length} thiết bị`}
               body={`Các thiết bị (${confirmRemoveMembers.join(', ')}) sẽ bị xóa khỏi danh sách thành viên. Mọi file tạm relay hoặc dòng DELETED mà nhóm này chưa kịp nhận sẽ được tự hủy.`}
               confirmLabel={removingMembers ? 'Đang gỡ...' : 'Xác nhận gỡ'}
               busy={removingMembers}
@@ -386,9 +401,17 @@ export function ZonesModal({
                   style={[styles.memberRowCard, isSelected && styles.memberRowSelected]}
                 >
                   <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                    <Text style={{ fontSize: 16 }}>
-                      {isSelf ? '📱' : isSelected ? '☑️' : '⬜'}
-                    </Text>
+                    <MaterialIcons
+                      name={
+                        isSelf
+                          ? 'smartphone'
+                          : isSelected
+                            ? 'check-box'
+                            : 'check-box-outline-blank'
+                      }
+                      size={20}
+                      color={isSelf ? '#818cf8' : isSelected ? '#fb7185' : '#64748b'}
+                    />
                     <View style={{ flex: 1 }}>
                       <Text style={styles.fileName} numberOfLines={1}>
                         {device}
@@ -425,12 +448,14 @@ export function ZonesModal({
 
               {confirmZoneAction === 'VOTE_DELETE' ? (
                 <ConfirmInlineBox
+                  icon={hasMyDeleteVote ? 'undo' : 'how-to-vote'}
+                  iconColor={hasMyDeleteVote ? '#fbbf24' : '#fb7185'}
                   title={
                     hasMyDeleteVote
-                      ? '↩️ Rút lại phiếu đồng ý xóa vùng?'
+                      ? 'Rút lại phiếu đồng ý xóa vùng?'
                       : deleteQuorum.voteCount + 1 >= deleteQuorum.requiredVotes
-                        ? '🗑️ Phiếu của bạn sẽ kích hoạt xóa vùng ngay!'
-                        : '🗳️ Xác nhận gửi phiếu đồng ý xóa vùng?'
+                        ? 'Phiếu của bạn sẽ kích hoạt xóa vùng ngay!'
+                        : 'Xác nhận gửi phiếu đồng ý xóa vùng?'
                   }
                   body={
                     hasMyDeleteVote
@@ -455,7 +480,9 @@ export function ZonesModal({
 
               {confirmZoneAction === 'LEAVE' ? (
                 <ConfirmInlineBox
-                  title="👋 Rời khỏi vùng này?"
+                  icon="logout"
+                  iconColor="#fb923c"
+                  title="Rời khỏi vùng này?"
                   body={`Máy ${state.deviceName} sẽ rời khỏi "${managingZoneObj.zoneName}". Toàn bộ file hiện có trong thư mục trên máy vẫn giữ nguyên.`}
                   confirmLabel={zoneActionBusy ? 'Đang rời...' : 'Xác nhận rời'}
                   confirmTone="warn"
@@ -472,7 +499,13 @@ export function ZonesModal({
                     disabled={zoneActionBusy}
                     onPress={() => setConfirmZoneAction('LEAVE')}
                   >
-                    <Text style={styles.primaryBtnText}>👋 Rời vùng</Text>
+                    <IconLabel
+                      icon="logout"
+                      iconSize={15}
+                      iconColor="#ffffff"
+                      text="Rời vùng"
+                      textStyle={styles.primaryBtnText}
+                    />
                   </TouchableOpacity>
                 ) : null}
                 {managingZoneObj.joined ? (
@@ -484,9 +517,13 @@ export function ZonesModal({
                     disabled={zoneActionBusy}
                     onPress={() => setConfirmZoneAction('VOTE_DELETE')}
                   >
-                    <Text style={styles.primaryBtnText}>
-                      {hasMyDeleteVote ? '↩️ Rút phiếu xóa' : '🗳️ Bỏ phiếu xóa vùng'}
-                    </Text>
+                    <IconLabel
+                      icon={hasMyDeleteVote ? 'undo' : 'how-to-vote'}
+                      iconSize={15}
+                      iconColor="#ffffff"
+                      text={hasMyDeleteVote ? 'Rút phiếu xóa' : 'Bỏ phiếu xóa'}
+                      textStyle={styles.primaryBtnText}
+                    />
                   </TouchableOpacity>
                 ) : (
                   <TouchableOpacity
@@ -502,7 +539,13 @@ export function ZonesModal({
                       });
                     }}
                   >
-                    <Text style={styles.primaryBtnText}>🤝 Tham gia</Text>
+                    <IconLabel
+                      icon="group-add"
+                      iconSize={16}
+                      iconColor="#ffffff"
+                      text="Tham gia"
+                      textStyle={styles.primaryBtnText}
+                    />
                   </TouchableOpacity>
                 )}
               </View>
@@ -518,7 +561,7 @@ export function ZonesModal({
           <SearchInputBar
             value={zoneSearchQuery}
             onChangeText={setZoneSearchQuery}
-            placeholder="🔍 Tìm theo tên vùng, ID hoặc tên thiết bị..."
+            placeholder="Tìm theo tên vùng, ID hoặc tên thiết bị..."
           />
 
           <View style={styles.zoneFilterRow}>
@@ -569,21 +612,36 @@ export function ZonesModal({
                   style={[styles.modeOption, isCurrent && styles.modeOptionSelected]}
                 >
                   <View style={styles.memberSummaryRow}>
-                    <Text style={[styles.modeTitle, { flex: 1 }]} numberOfLines={1}>
-                      {isCurrent ? '✨ ' : zone.joined ? '📁 ' : '🌐 '}
-                      {zone.zoneName}
-                    </Text>
+                    <View style={[styles.inlineRowStart, { flex: 1 }]}>
+                      <MaterialIcons
+                        name={isCurrent ? 'folder-special' : zone.joined ? 'folder' : 'public'}
+                        size={16}
+                        color={isCurrent ? '#818cf8' : zone.joined ? '#f59e0b' : '#60a5fa'}
+                      />
+                      <Text style={[styles.modeTitle, { flex: 1 }]} numberOfLines={1}>
+                        {zone.zoneName}
+                      </Text>
+                    </View>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                       {voteCount > 0 ? (
-                        <Text style={styles.zoneVoteBadgeText}>
-                          🗑️ {voteCount}/{quorum.requiredVotes}
-                        </Text>
+                        <View style={[styles.inlineRowStart, { gap: 3 }]}>
+                          <MaterialIcons name="delete-outline" size={12} color="#fbbf24" />
+                          <Text style={styles.zoneVoteBadgeText}>
+                            {voteCount}/{quorum.requiredVotes}
+                          </Text>
+                        </View>
                       ) : null}
                       <TouchableOpacity
                         style={styles.miniChipBtn}
                         onPress={() => openManageZoneScreen(zone)}
                       >
-                        <Text style={styles.miniChipText}>⚙️ {memberCount} máy</Text>
+                        <IconLabel
+                          icon="tune"
+                          iconSize={12}
+                          iconColor="#e2e8f0"
+                          text={`${memberCount} máy`}
+                          textStyle={styles.miniChipText}
+                        />
                       </TouchableOpacity>
                     </View>
                   </View>
@@ -621,7 +679,13 @@ export function ZonesModal({
                           });
                         }}
                       >
-                        <Text style={styles.primaryBtnText}>📂 Chọn thư mục & Tham gia</Text>
+                        <IconLabel
+                          icon="folder-open"
+                          iconSize={15}
+                          iconColor="#ffffff"
+                          text="Chọn thư mục & Tham gia"
+                          textStyle={styles.primaryBtnText}
+                        />
                       </TouchableOpacity>
                     )}
                   </View>
@@ -643,7 +707,13 @@ export function ZonesModal({
               style={[styles.secondaryBtn, { flex: 1 }]}
               onPress={() => void onRefreshZones()}
             >
-              <Text style={styles.secondaryBtnText}>🔄 Làm mới</Text>
+              <IconLabel
+                icon="refresh"
+                iconSize={15}
+                iconColor="#e2e8f0"
+                text="Làm mới"
+                textStyle={styles.secondaryBtnText}
+              />
             </TouchableOpacity>
             <TouchableOpacity
               style={[styles.primaryBtn, { flex: 1 }]}
@@ -655,7 +725,13 @@ export function ZonesModal({
                 await onPickAndJoinZone({ zoneName: name });
               }}
             >
-              <Text style={styles.primaryBtnText}>+ Tạo & Chọn thư mục</Text>
+              <IconLabel
+                icon="add"
+                iconSize={16}
+                iconColor="#ffffff"
+                text="Tạo & Chọn thư mục"
+                textStyle={styles.primaryBtnText}
+              />
             </TouchableOpacity>
           </View>
         </View>

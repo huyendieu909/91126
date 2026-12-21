@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Image, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { MaterialIcons } from '@expo/vector-icons';
 import { FileIndexEntry, formatDiskBytes, SwitchFolderMode } from '@foldersync/shared';
 import { MessengerUploadKind } from '../storage/platform-fs';
 import { styles } from '../styles';
-import { AppModalSheet, ConfirmInlineBox } from './UiPrimitives';
+import { AppModalSheet, ConfirmInlineBox, IconLabel, MaterialIconName } from './UiPrimitives';
 
 export interface PreviewFileState {
   entry: FileIndexEntry;
@@ -24,7 +25,13 @@ export function SwitchFolderModal({
   const [switchMode, setSwitchMode] = useState<SwitchFolderMode>('POINT_ONLY');
 
   return (
-    <AppModalSheet visible={visible} onClose={onClose} title="Đổi thư mục đồng bộ">
+    <AppModalSheet
+      visible={visible}
+      onClose={onClose}
+      title="Đổi thư mục đồng bộ"
+      titleIcon="drive-file-move"
+      titleIconColor="#f59e0b"
+    >
       <TouchableOpacity
         style={[styles.modeOption, switchMode === 'POINT_ONLY' && styles.modeOptionSelected]}
         onPress={() => setSwitchMode('POINT_ONLY')}
@@ -45,7 +52,13 @@ export function SwitchFolderModal({
           style={[styles.primaryBtn, { flex: 1 }]}
           onPress={() => onConfirm(switchMode)}
         >
-          <Text style={styles.primaryBtnText}>Chọn thư mục</Text>
+          <IconLabel
+            icon="folder-open"
+            iconSize={15}
+            iconColor="#ffffff"
+            text="Chọn thư mục"
+            textStyle={styles.primaryBtnText}
+          />
         </TouchableOpacity>
       </View>
     </AppModalSheet>
@@ -77,6 +90,8 @@ export function FilePreviewModal({
       onClose={onClose}
       scrollable
       title={previewFile?.entry.relativePath ?? ''}
+      titleIcon={previewFile?.kind === 'IMAGE' ? 'image' : 'description'}
+      titleIconColor={previewFile?.kind === 'IMAGE' ? '#34d399' : '#60a5fa'}
     >
       {previewFile ? (
         <>
@@ -113,7 +128,13 @@ export function FilePreviewModal({
               style={[styles.secondaryBtn, { flex: 1 }]}
               onPress={() => onOpenExternal(previewFile.entry)}
             >
-              <Text style={styles.secondaryBtnText}>📲 Mở app ngoài</Text>
+              <IconLabel
+                icon="open-in-new"
+                iconSize={15}
+                iconColor="#e2e8f0"
+                text="Mở app ngoài"
+                textStyle={styles.secondaryBtnText}
+              />
             </TouchableOpacity>
             {previewFile.kind === 'TEXT' ? (
               <TouchableOpacity
@@ -121,9 +142,13 @@ export function FilePreviewModal({
                 disabled={saving}
                 onPress={onSaveText}
               >
-                <Text style={styles.primaryBtnText}>
-                  {saving ? 'Đang lưu...' : '💾 Lưu & Đồng bộ'}
-                </Text>
+                <IconLabel
+                  icon="save"
+                  iconSize={15}
+                  iconColor="#ffffff"
+                  text={saving ? 'Đang lưu...' : 'Lưu & Đồng bộ'}
+                  textStyle={styles.primaryBtnText}
+                />
               </TouchableOpacity>
             ) : (
               <TouchableOpacity style={[styles.primaryBtn, { flex: 1 }]} onPress={onClose}>
@@ -165,6 +190,8 @@ export function FileActionModal({
       visible={actionFile !== null}
       onClose={onClose}
       title={actionFile?.relativePath ?? ''}
+      titleIcon="insert-drive-file"
+      titleIconColor="#94a3b8"
     >
       {actionFile ? (
         <>
@@ -180,7 +207,13 @@ export function FileActionModal({
                 onOpenFile(actionFile);
               }}
             >
-              <Text style={styles.secondaryBtnText}>👁️ Xem / Sửa</Text>
+              <IconLabel
+                icon="visibility"
+                iconSize={15}
+                iconColor="#e2e8f0"
+                text="Xem / Sửa"
+                textStyle={styles.secondaryBtnText}
+              />
             </TouchableOpacity>
             <TouchableOpacity
               style={[styles.secondaryBtn, { flex: 1 }]}
@@ -189,7 +222,13 @@ export function FileActionModal({
                 onOpenExternal(actionFile);
               }}
             >
-              <Text style={styles.secondaryBtnText}>📲 Mở app ngoài</Text>
+              <IconLabel
+                icon="open-in-new"
+                iconSize={15}
+                iconColor="#e2e8f0"
+                text="Mở app ngoài"
+                textStyle={styles.secondaryBtnText}
+              />
             </TouchableOpacity>
           </View>
 
@@ -206,7 +245,13 @@ export function FileActionModal({
             style={[styles.primaryBtn, { marginTop: 8 }]}
             onPress={() => onRename(actionFile, renameInput)}
           >
-            <Text style={styles.primaryBtnText}>✏️ Lưu tên mới & Đồng bộ</Text>
+            <IconLabel
+              icon="drive-file-rename-outline"
+              iconSize={15}
+              iconColor="#ffffff"
+              text="Lưu tên mới & Đồng bộ"
+              textStyle={styles.primaryBtnText}
+            />
           </TouchableOpacity>
 
           <View style={{ marginTop: 14 }}>
@@ -215,10 +260,18 @@ export function FileActionModal({
                 style={styles.dangerOutlineBtn}
                 onPress={() => setConfirmDeleteFile(true)}
               >
-                <Text style={styles.dangerBtnText}>🗑️ Xóa file này</Text>
+                <IconLabel
+                  icon="delete-outline"
+                  iconSize={15}
+                  iconColor="#fda4af"
+                  text="Xóa file này"
+                  textStyle={styles.dangerBtnText}
+                />
               </TouchableOpacity>
             ) : (
               <ConfirmInlineBox
+                icon="delete-forever"
+                iconColor="#fb7185"
                 title="Xác nhận xóa file"
                 body={`Xóa "${actionFile.relativePath}" khỏi điện thoại và đồng bộ xóa lên Cloud?`}
                 confirmLabel="Xóa ngay"
@@ -256,7 +309,9 @@ export function CreateFileModal({
       visible={visible}
       onClose={handleClose}
       scrollable
-      title="📝 Tạo file mới trong vùng đồng bộ"
+      title="Tạo file mới trong vùng đồng bộ"
+      titleIcon="note-add"
+      titleIconColor="#818cf8"
     >
       <Text style={styles.label}>Tên file (có thể kèm thư mục, vd: notes/todo.txt)</Text>
       <TextInput
@@ -292,7 +347,13 @@ export function CreateFileModal({
             }
           }}
         >
-          <Text style={styles.primaryBtnText}>✅ Tạo & Đồng bộ</Text>
+          <IconLabel
+            icon="check"
+            iconSize={16}
+            iconColor="#ffffff"
+            text="Tạo & Đồng bộ"
+            textStyle={styles.primaryBtnText}
+          />
         </TouchableOpacity>
       </View>
     </AppModalSheet>
@@ -302,35 +363,40 @@ export function CreateFileModal({
 const UPLOAD_TILES: ReadonlyArray<{
   kind: MessengerUploadKind;
   tileStyle: object;
-  icon: string;
+  icon: MaterialIconName;
+  iconColor: string;
   title: string;
   sub: string;
 }> = [
   {
     kind: 'IMAGE',
     tileStyle: styles.uploadTileImage,
-    icon: '🖼️',
+    icon: 'photo-library',
+    iconColor: '#34d399',
     title: 'Ảnh',
     sub: 'JPG, PNG, WEBP...',
   },
   {
     kind: 'VIDEO',
     tileStyle: styles.uploadTileVideo,
-    icon: '🎬',
+    icon: 'videocam',
+    iconColor: '#818cf8',
     title: 'Video',
     sub: 'MP4, MOV, MKV...',
   },
   {
     kind: 'MEDIA',
     tileStyle: styles.uploadTileMedia,
-    icon: '🗂️',
+    icon: 'perm-media',
+    iconColor: '#f472b6',
     title: 'Ảnh & Video',
     sub: 'Chọn nhiều loại media',
   },
   {
     kind: 'DOCUMENT',
     tileStyle: styles.uploadTileDoc,
-    icon: '📄',
+    icon: 'description',
+    iconColor: '#fbbf24',
     title: 'Tệp / Tài liệu',
     sub: 'PDF, DOC, ZIP, APK...',
   },
@@ -352,7 +418,9 @@ export function UploadPickerModal({
       visible={visible}
       onClose={onClose}
       variant="sheet"
-      title={`📤 Thêm tệp vào "${activeZoneTitle}"`}
+      title={`Thêm tệp vào "${activeZoneTitle}"`}
+      titleIcon="file-upload"
+      titleIconColor="#818cf8"
     >
       <Text style={[styles.fileMeta, { marginBottom: 14 }]}>
         Chọn loại nội dung cần chép từ điện thoại vào thư mục đồng bộ (chọn được nhiều file cùng lúc)
@@ -364,7 +432,9 @@ export function UploadPickerModal({
             style={[styles.uploadTile, tile.tileStyle]}
             onPress={() => onPick(tile.kind)}
           >
-            <Text style={styles.uploadTileIcon}>{tile.icon}</Text>
+            <View style={styles.uploadTileIconWrap}>
+              <MaterialIcons name={tile.icon} size={28} color={tile.iconColor} />
+            </View>
             <Text style={styles.uploadTileTitle}>{tile.title}</Text>
             <Text style={styles.uploadTileSub}>{tile.sub}</Text>
           </TouchableOpacity>
@@ -377,7 +447,9 @@ export function UploadPickerModal({
             style={[styles.uploadTile, tile.tileStyle]}
             onPress={() => onPick(tile.kind)}
           >
-            <Text style={styles.uploadTileIcon}>{tile.icon}</Text>
+            <View style={styles.uploadTileIconWrap}>
+              <MaterialIcons name={tile.icon} size={28} color={tile.iconColor} />
+            </View>
             <Text style={styles.uploadTileTitle}>{tile.title}</Text>
             <Text style={styles.uploadTileSub}>{tile.sub}</Text>
           </TouchableOpacity>

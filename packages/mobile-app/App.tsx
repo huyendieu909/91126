@@ -18,6 +18,8 @@ import {
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import * as Font from 'expo-font';
+import { MaterialIcons } from '@expo/vector-icons';
 import {
   buildZoneSafetyAlertMessage,
   DEFAULT_ZONE_ID,
@@ -62,9 +64,14 @@ import {
   writePlatformFile,
 } from './src/storage/platform-fs';
 import { styles } from './src/styles';
-import { ConfirmInlineBox, SearchInputBar } from './src/components/UiPrimitives';
+import { ConfirmInlineBox, IconLabel, MaterialIconName, SearchInputBar } from './src/components/UiPrimitives';
 import { ZonesModal } from './src/components/ZonesModal';
-import { SettingsModal } from './src/components/SettingsModal';
+import {
+  SettingsContextMenu,
+  SettingsMenuButton,
+  SettingsModal,
+  SettingsSectionId,
+} from './src/components/SettingsModal';
 import {
   CreateFileModal,
   FileActionModal,
@@ -74,15 +81,57 @@ import {
   UploadPickerModal,
 } from './src/components/FileModals';
 
-function getFileEmoji(relativePath: string): string {
+function getFileIconSpec(relativePath: string): {
+  name: MaterialIconName;
+  color: string;
+  bg: string;
+} {
   const ext = relativePath.split('.').pop()?.toLowerCase() ?? '';
-  if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'svg', 'bmp'].includes(ext)) return '🖼️';
-  if (['mp4', 'mkv', 'mov', 'avi', 'webm', 'm4v'].includes(ext)) return '🎬';
-  if (['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac'].includes(ext)) return '🎵';
-  if (['md', 'txt', 'pdf', 'doc', 'docx', 'rtf'].includes(ext)) return '📄';
-  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return '🗜️';
-  if (['ts', 'tsx', 'js', 'jsx', 'json', 'py', 'html', 'css'].includes(ext)) return '💻';
-  return '📎';
+  if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'svg', 'bmp'].includes(ext)) {
+    return { name: 'image', color: '#34d399', bg: 'rgba(16,185,129,0.14)' };
+  }
+  if (['mp4', 'mkv', 'mov', 'avi', 'webm', 'm4v'].includes(ext)) {
+    return { name: 'movie', color: '#a78bfa', bg: 'rgba(139,92,246,0.16)' };
+  }
+  if (['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac'].includes(ext)) {
+    return { name: 'audiotrack', color: '#f472b6', bg: 'rgba(236,72,153,0.14)' };
+  }
+  if (['md', 'txt', 'pdf', 'doc', 'docx', 'rtf'].includes(ext)) {
+    return { name: 'description', color: '#60a5fa', bg: 'rgba(59,130,246,0.15)' };
+  }
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) {
+    return { name: 'folder-zip', color: '#fbbf24', bg: 'rgba(245,158,11,0.15)' };
+  }
+  if (['ts', 'tsx', 'js', 'jsx', 'json', 'py', 'html', 'css'].includes(ext)) {
+    return { name: 'code', color: '#38bdf8', bg: 'rgba(56,189,248,0.15)' };
+  }
+  return { name: 'insert-drive-file', color: '#cbd5e1', bg: '#1e293b' };
+}
+
+function parseStatusBanner(message: string): {
+  icon: MaterialIconName;
+  color: string;
+  text: string;
+} {
+  const prefixMap: Array<[string, MaterialIconName, string]> = [
+    ['✅', 'check-circle', '#34d399'],
+    ['❌', 'error', '#fb7185'],
+    ['⚠️', 'warning-amber', '#fbbf24'],
+    ['⏳', 'hourglass-top', '#818cf8'],
+    ['ℹ️', 'info-outline', '#60a5fa'],
+    ['🗑️', 'delete-outline', '#fb7185'],
+    ['👋', 'logout', '#fbbf24'],
+    ['⏱️', 'schedule', '#a78bfa'],
+    ['🗳️', 'how-to-vote', '#818cf8'],
+    ['↩️', 'undo', '#fbbf24'],
+  ];
+  const trimmed = message.trim();
+  for (const [prefix, icon, color] of prefixMap) {
+    if (trimmed.startsWith(prefix)) {
+      return { icon, color, text: trimmed.slice(prefix.length).trim() };
+    }
+  }
+  return { icon: 'info-outline', color: '#818cf8', text: trimmed };
 }
 
 function isImageFilePath(relativePath: string): boolean {
@@ -135,9 +184,10 @@ class AppErrorBoundary extends React.Component<
       return (
         <View style={[styles.centered, { padding: 24 }]}>
           <StatusBar style="light" />
-          <Text style={[styles.title, { fontSize: 18, marginBottom: 8 }]}>
-            ⚠️ Ứng dụng gặp lỗi khởi chạy
-          </Text>
+          <View style={[styles.inlineRow, { marginBottom: 8 }]}>
+            <MaterialIcons name="error-outline" size={22} color="#fbbf24" />
+            <Text style={[styles.title, { fontSize: 18 }]}>Ứng dụng gặp lỗi khởi chạy</Text>
+          </View>
           <Text style={[styles.subtitle, { textAlign: 'center', marginBottom: 16 }]}>
             {this.state.errorMessage}
           </Text>
@@ -145,7 +195,13 @@ class AppErrorBoundary extends React.Component<
             style={styles.primaryBtn}
             onPress={() => this.setState({ errorMessage: null })}
           >
-            <Text style={styles.primaryBtnText}>🔄 Thử tải lại</Text>
+            <IconLabel
+              icon="refresh"
+              iconSize={16}
+              iconColor="#ffffff"
+              text="Thử tải lại"
+              textStyle={styles.primaryBtnText}
+            />
           </TouchableOpacity>
         </View>
       );
@@ -168,7 +224,10 @@ function AppContent() {
   const [showStickyExplorerBar, setShowStickyExplorerBar] = useState(false);
 
   const [switchModalVisible, setSwitchModalVisible] = useState(false);
-  const [settingsModalVisible, setSettingsModalVisible] = useState(false);
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
+  const [activeSettingsSection, setActiveSettingsSection] = useState<SettingsSectionId | null>(
+    null,
+  );
   const [zonesModalVisible, setZonesModalVisible] = useState(false);
   const [createFileModalVisible, setCreateFileModalVisible] = useState(false);
   const [uploadPickerVisible, setUploadPickerVisible] = useState(false);
@@ -427,6 +486,7 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
+    void Font.loadAsync(MaterialIcons.font).catch(() => undefined);
     void reloadLocalState();
     void probeLanStatusSilently();
   }, [reloadLocalState, probeLanStatusSilently]);
@@ -480,7 +540,8 @@ function AppContent() {
       const hasOpenModal =
         zonesModalVisible ||
         switchModalVisible ||
-        settingsModalVisible ||
+        settingsMenuOpen ||
+        activeSettingsSection !== null ||
         previewFile !== null ||
         actionFile !== null ||
         createFileModalVisible ||
@@ -497,7 +558,8 @@ function AppContent() {
   }, [
     zonesModalVisible,
     switchModalVisible,
-    settingsModalVisible,
+    settingsMenuOpen,
+    activeSettingsSection,
     previewFile,
     actionFile,
     createFileModalVisible,
@@ -940,32 +1002,52 @@ function AppContent() {
                 handlePickInitialFolder();
               }}
             >
-              <Text style={styles.primaryBtnText}>📁 Chọn thư mục đồng bộ trên máy</Text>
+              <IconLabel
+                icon="folder-open"
+                iconSize={16}
+                iconColor="#ffffff"
+                text="Chọn thư mục đồng bộ trên máy"
+                textStyle={styles.primaryBtnText}
+              />
             </TouchableOpacity>
-            {statusMessage ? (
-              <View style={[styles.statusBanner, styles.statusBannerInfo]}>
-                <TouchableOpacity
-                  style={{ flex: 1 }}
-                  activeOpacity={0.8}
-                  onPress={() => setStatusExpanded((prev) => !prev)}
-                >
-                  <Text style={styles.statusText} numberOfLines={statusExpanded ? undefined : 3}>
-                    {statusMessage}
-                  </Text>
-                  {!statusExpanded &&
-                  (statusMessage.length > 110 || statusMessage.includes('\n')) ? (
-                    <Text style={styles.statusExpandHint}>Chạm để xem đầy đủ</Text>
-                  ) : null}
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.statusCloseBtn}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  onPress={() => setStatusMessage('')}
-                >
-                  <Text style={styles.statusCloseText}>✕</Text>
-                </TouchableOpacity>
-              </View>
-            ) : null}
+            {statusMessage
+              ? (() => {
+                  const parsed = parseStatusBanner(statusMessage);
+                  return (
+                    <View style={[styles.statusBanner, styles.statusBannerInfo]}>
+                      <MaterialIcons
+                        name={parsed.icon}
+                        size={16}
+                        color={parsed.color}
+                        style={{ marginTop: 1 }}
+                      />
+                      <TouchableOpacity
+                        style={{ flex: 1 }}
+                        activeOpacity={0.8}
+                        onPress={() => setStatusExpanded((prev) => !prev)}
+                      >
+                        <Text
+                          style={styles.statusText}
+                          numberOfLines={statusExpanded ? undefined : 3}
+                        >
+                          {parsed.text}
+                        </Text>
+                        {!statusExpanded &&
+                        (parsed.text.length > 110 || parsed.text.includes('\n')) ? (
+                          <Text style={styles.statusExpandHint}>Chạm để xem đầy đủ</Text>
+                        ) : null}
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.statusCloseBtn}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                        onPress={() => setStatusMessage('')}
+                      >
+                        <MaterialIcons name="close" size={16} color="#94a3b8" />
+                      </TouchableOpacity>
+                    </View>
+                  );
+                })()
+              : null}
           </View>
         </ScrollView>
       </View>
@@ -1061,17 +1143,27 @@ function AppContent() {
           <Text style={styles.sectionLabel}>VÙNG: {activeZoneTitle.toUpperCase()}</Text>
           <Text style={styles.fileCountPill}>{activeEntries.length} file</Text>
         </View>
-        <Text style={styles.folderUri} numberOfLines={2}>
-          📁 {formatDisplayFolderPath(state.syncDirectoryUri)}
-        </Text>
+        <View style={[styles.inlineRowStart, { marginBottom: 9 }]}>
+          <MaterialIcons name="folder" size={16} color="#f59e0b" />
+          <Text style={[styles.folderUri, { flex: 1, marginBottom: 0 }]} numberOfLines={2}>
+            {formatDisplayFolderPath(state.syncDirectoryUri)}
+          </Text>
+        </View>
 
         <TouchableOpacity
           style={styles.fullWidthPrimaryBtn}
           onPress={() => void handleSyncNow('MANUAL')}
         >
-          <Text style={styles.primaryBtnText}>
-            {syncing ? '⏳ Đang đồng bộ nền...' : '🔄 Đồng bộ ngay'}
-          </Text>
+          <View style={styles.inlineRow}>
+            {syncing ? (
+              <ActivityIndicator size="small" color="#ffffff" />
+            ) : (
+              <MaterialIcons name="sync" size={16} color="#ffffff" />
+            )}
+            <Text style={styles.primaryBtnText}>
+              {syncing ? 'Đang đồng bộ nền...' : 'Đồng bộ ngay'}
+            </Text>
+          </View>
         </TouchableOpacity>
 
         <View style={styles.rowGap}>
@@ -1082,17 +1174,25 @@ function AppContent() {
               void refreshZonesFromCloudSilently();
             }}
           >
-            <Text style={styles.secondaryBtnText} numberOfLines={1}>
-              🌐 Quản lý vùng
-            </Text>
+            <IconLabel
+              icon="public"
+              iconSize={15}
+              iconColor="#60a5fa"
+              text="Quản lý vùng"
+              textStyle={styles.secondaryBtnText}
+            />
           </TouchableOpacity>
           <TouchableOpacity
             style={[styles.secondaryBtn, { flex: 1 }]}
             onPress={() => setSwitchModalVisible(true)}
           >
-            <Text style={styles.secondaryBtnText} numberOfLines={1}>
-              📂 Đổi thư mục
-            </Text>
+            <IconLabel
+              icon="drive-file-move"
+              iconSize={15}
+              iconColor="#f59e0b"
+              text="Đổi thư mục"
+              textStyle={styles.secondaryBtnText}
+            />
           </TouchableOpacity>
         </View>
 
@@ -1105,14 +1205,28 @@ function AppContent() {
                   : 'Đang đồng bộ nền'}
               </Text>
               {syncProgress?.transport ? (
-                <Text
+                <View
                   style={[
+                    styles.inlineRowStart,
                     styles.progressTransportTag,
                     syncProgress.transport === 'LAN' && styles.progressTransportTagLan,
                   ]}
                 >
-                  {syncProgress.transport === 'LAN' ? '⚡ LAN' : '☁️ Drive'}
-                </Text>
+                  <MaterialIcons
+                    name={syncProgress.transport === 'LAN' ? 'bolt' : 'cloud-queue'}
+                    size={11}
+                    color={syncProgress.transport === 'LAN' ? '#6ee7b7' : '#7dd3fc'}
+                  />
+                  <Text
+                    style={{
+                      color: syncProgress.transport === 'LAN' ? '#6ee7b7' : '#7dd3fc',
+                      fontSize: 10,
+                      fontWeight: '700',
+                    }}
+                  >
+                    {syncProgress.transport === 'LAN' ? 'LAN' : 'Drive'}
+                  </Text>
+                </View>
               ) : null}
             </View>
             {showDualBars ? (
@@ -1209,48 +1323,81 @@ function AppContent() {
         {!isGoogleConnected ? (
           <TouchableOpacity
             style={[styles.secondaryBtn, { marginTop: 8 }]}
-            onPress={() => setSettingsModalVisible(true)}
+            onPress={() => setActiveSettingsSection('ACCOUNT')}
           >
-            <Text style={styles.secondaryBtnText}>🔗 Kết nối Google Drive để đồng bộ qua 4G/Wi-Fi</Text>
+            <IconLabel
+              icon="link"
+              iconSize={15}
+              iconColor="#60a5fa"
+              text="Kết nối Google Drive để đồng bộ qua 4G/Wi-Fi"
+              textStyle={styles.secondaryBtnText}
+            />
           </TouchableOpacity>
         ) : null}
 
-        {statusMessage ? (
-          <View style={[styles.statusBanner, bannerToneStyle]}>
-            <TouchableOpacity
-              style={{ flex: 1 }}
-              activeOpacity={0.8}
-              onPress={() => setStatusExpanded((prev) => !prev)}
-            >
-              <Text style={styles.statusText} numberOfLines={statusExpanded ? undefined : 3}>
-                {statusMessage}
-              </Text>
-              {!statusExpanded &&
-              (statusMessage.length > 110 || statusMessage.includes('\n')) ? (
-                <Text style={styles.statusExpandHint}>Chạm để xem đầy đủ</Text>
-              ) : null}
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.statusCloseBtn}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              onPress={() => setStatusMessage('')}
-            >
-              <Text style={styles.statusCloseText}>✕</Text>
-            </TouchableOpacity>
-          </View>
-        ) : null}
+        {statusMessage
+          ? (() => {
+              const parsed = parseStatusBanner(statusMessage);
+              return (
+                <View style={[styles.statusBanner, bannerToneStyle]}>
+                  <MaterialIcons
+                    name={parsed.icon}
+                    size={16}
+                    color={parsed.color}
+                    style={{ marginTop: 1 }}
+                  />
+                  <TouchableOpacity
+                    style={{ flex: 1 }}
+                    activeOpacity={0.8}
+                    onPress={() => setStatusExpanded((prev) => !prev)}
+                  >
+                    <Text
+                      style={styles.statusText}
+                      numberOfLines={statusExpanded ? undefined : 3}
+                    >
+                      {parsed.text}
+                    </Text>
+                    {!statusExpanded &&
+                    (parsed.text.length > 110 || parsed.text.includes('\n')) ? (
+                      <Text style={styles.statusExpandHint}>Chạm để xem đầy đủ</Text>
+                    ) : null}
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.statusCloseBtn}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    onPress={() => setStatusMessage('')}
+                  >
+                    <MaterialIcons name="close" size={16} color="#94a3b8" />
+                  </TouchableOpacity>
+                </View>
+              );
+            })()
+          : null}
       </View>
 
       {/* Safety Alert Guard Card */}
       {activeSafetyAlert ? (
         <View style={styles.safetyAlertCard}>
-          <Text style={styles.safetyAlertTitle}>
-            {activeSafetyAlert.kind === 'MISSING_LOCAL_FOLDER'
-              ? '⚠️ Thư mục đồng bộ không tồn tại'
-              : activeSafetyAlert.kind === 'LOW_DISK_SPACE'
-                ? '💾 Bộ nhớ điện thoại gần đầy'
-                : '🛡️ Tạm dừng đồng bộ xóa hàng loạt'}
-          </Text>
+          <View style={[styles.inlineRowStart, { marginBottom: 4 }]}>
+            <MaterialIcons
+              name={
+                activeSafetyAlert.kind === 'MISSING_LOCAL_FOLDER'
+                  ? 'folder-off'
+                  : activeSafetyAlert.kind === 'LOW_DISK_SPACE'
+                    ? 'sd-storage'
+                    : 'shield'
+              }
+              size={16}
+              color="#fde68a"
+            />
+            <Text style={[styles.safetyAlertTitle, { marginBottom: 0, flex: 1 }]}>
+              {activeSafetyAlert.kind === 'MISSING_LOCAL_FOLDER'
+                ? 'Thư mục đồng bộ không tồn tại'
+                : activeSafetyAlert.kind === 'LOW_DISK_SPACE'
+                  ? 'Bộ nhớ điện thoại gần đầy'
+                  : 'Tạm dừng đồng bộ xóa hàng loạt'}
+            </Text>
+          </View>
           <Text style={styles.safetyAlertBody}>{activeSafetyAlert.message}</Text>
 
           {activeSafetyAlert.sampleMissingPaths && activeSafetyAlert.sampleMissingPaths.length > 0 ? (
@@ -1288,9 +1435,13 @@ function AppContent() {
                 disabled={resolvingSafetyAction}
                 onPress={() => void handleResolveSafetyAlert(activeSafetyAlert, 'RECREATE_AND_RESTORE')}
               >
-                <Text style={[styles.primaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
-                  {resolvingSafetyAction ? 'Đang xử lý...' : '📂 Chọn thư mục & Khôi phục'}
-                </Text>
+                <IconLabel
+                  icon="folder-open"
+                  iconSize={13}
+                  iconColor="#ffffff"
+                  text={resolvingSafetyAction ? 'Đang xử lý...' : 'Chọn thư mục & Khôi phục'}
+                  textStyle={[styles.primaryBtnText, { fontSize: 11 }]}
+                />
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.dangerOutlineBtn, { paddingVertical: 8, paddingHorizontal: 10 }]}
@@ -1309,9 +1460,13 @@ function AppContent() {
                 disabled={resolvingSafetyAction}
                 onPress={() => void handleResolveSafetyAlert(activeSafetyAlert, 'RETRY_AFTER_FREE_SPACE')}
               >
-                <Text style={[styles.primaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
-                  {resolvingSafetyAction ? 'Đang kiểm tra...' : '🔄 Thử lại'}
-                </Text>
+                <IconLabel
+                  icon="refresh"
+                  iconSize={13}
+                  iconColor="#ffffff"
+                  text={resolvingSafetyAction ? 'Đang kiểm tra...' : 'Thử lại'}
+                  textStyle={[styles.primaryBtnText, { fontSize: 11 }]}
+                />
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.secondaryBtn, { paddingVertical: 8, paddingHorizontal: 10 }]}
@@ -1341,18 +1496,26 @@ function AppContent() {
                   void handleResolveSafetyAlert(activeSafetyAlert, 'RESTORE_MISSING_KEEP_NEW')
                 }
               >
-                <Text style={[styles.primaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
-                  🔀 Khôi phục file cũ & Giữ file mới
-                </Text>
+                <IconLabel
+                  icon="restore"
+                  iconSize={13}
+                  iconColor="#ffffff"
+                  text="Khôi phục cũ & Giữ mới"
+                  textStyle={[styles.primaryBtnText, { fontSize: 11 }]}
+                />
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.dangerSolidBtn, { paddingVertical: 8, paddingHorizontal: 10 }]}
                 disabled={resolvingSafetyAction}
                 onPress={() => setConfirmSafetyAction('CONFIRM_REPLACE_DELETE')}
               >
-                <Text style={[styles.primaryBtnText, { fontSize: 11 }]} numberOfLines={1}>
-                  🗑️ Xóa thay thế
-                </Text>
+                <IconLabel
+                  icon="delete-forever"
+                  iconSize={13}
+                  iconColor="#ffffff"
+                  text="Xóa thay thế"
+                  textStyle={[styles.primaryBtnText, { fontSize: 11 }]}
+                />
               </TouchableOpacity>
             </View>
           )}
@@ -1378,24 +1541,38 @@ function AppContent() {
                 setCurrentSubDir('');
               }}
             >
-              <Text style={styles.miniChipText}>
-                {browseMode === 'FOLDER' ? '📋 Tất cả' : '📁 Thư mục'}
-              </Text>
+              <IconLabel
+                icon={browseMode === 'FOLDER' ? 'view-list' : 'folder-open'}
+                iconSize={13}
+                iconColor="#e2e8f0"
+                text={browseMode === 'FOLDER' ? 'Tất cả' : 'Thư mục'}
+                textStyle={styles.miniChipText}
+              />
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.miniChipBtn}
               onPress={() => setCreateFileModalVisible(true)}
             >
-              <Text style={styles.miniChipText}>+ Tạo file</Text>
+              <IconLabel
+                icon="note-add"
+                iconSize={13}
+                iconColor="#e2e8f0"
+                text="Tạo file"
+                textStyle={styles.miniChipText}
+              />
             </TouchableOpacity>
             <TouchableOpacity
               style={[styles.miniChipBtn, styles.miniChipPrimary]}
               disabled={uploadingLocal}
               onPress={() => setUploadPickerVisible(true)}
             >
-              <Text style={styles.miniChipPrimaryText}>
-                {uploadingLocal ? '⏳ Đang thêm...' : '📤 Tải lên'}
-              </Text>
+              <IconLabel
+                icon={uploadingLocal ? 'hourglass-top' : 'file-upload'}
+                iconSize={13}
+                iconColor="#c7d2fe"
+                text={uploadingLocal ? 'Đang thêm...' : 'Tải lên'}
+                textStyle={styles.miniChipPrimaryText}
+              />
             </TouchableOpacity>
           </View>
         </View>
@@ -1403,14 +1580,20 @@ function AppContent() {
         {browseMode === 'FOLDER' && !searchQuery.trim() && currentSubDir ? (
           <View style={styles.breadcrumbBar}>
             <TouchableOpacity style={styles.breadcrumbChip} onPress={() => setCurrentSubDir('')}>
-              <Text style={styles.breadcrumbText}>🏠 Gốc</Text>
+              <IconLabel
+                icon="home"
+                iconSize={12}
+                iconColor="#cbd5e1"
+                text="Gốc"
+                textStyle={styles.breadcrumbText}
+              />
             </TouchableOpacity>
             {currentSubDir.split('/').map((seg, idx, arr) => {
               const targetPath = arr.slice(0, idx + 1).join('/');
               const isLast = idx === arr.length - 1;
               return (
                 <React.Fragment key={targetPath}>
-                  <Text style={styles.breadcrumbSep}>/</Text>
+                  <MaterialIcons name="chevron-right" size={14} color="#64748b" />
                   <TouchableOpacity
                     style={[styles.breadcrumbChip, isLast && styles.breadcrumbChipActive]}
                     onPress={() => setCurrentSubDir(targetPath)}
@@ -1428,7 +1611,7 @@ function AppContent() {
             inputRef={searchInputRef}
             value={searchQuery}
             onChangeText={setSearchQuery}
-            placeholder="🔍 Tìm nhanh tên file..."
+            placeholder="Tìm nhanh tên file..."
           />
         ) : null}
       </View>
@@ -1451,35 +1634,46 @@ function AppContent() {
             <View
               style={[
                 styles.statusBadge,
+                styles.inlineRowStart,
+                { gap: 4 },
                 isGoogleConnected ? styles.statusBadgeOk : styles.statusBadgeWarn,
               ]}
             >
+              <MaterialIcons
+                name={isGoogleConnected ? 'cloud-done' : 'cloud-off'}
+                size={11}
+                color={isGoogleConnected ? '#34d399' : '#fbbf24'}
+              />
               <Text style={isGoogleConnected ? styles.statusBadgeTextOk : styles.statusBadgeTextWarn}>
-                {isGoogleConnected ? '● Cloud OK' : '○ Chưa kết nối'}
+                {isGoogleConnected ? 'Cloud OK' : 'Chưa kết nối'}
               </Text>
             </View>
             {showLanBadge ? (
               <TouchableOpacity
-                style={[styles.transportChip, styles.transportChipLan]}
-                onPress={() => setSettingsModalVisible(true)}
+                style={[styles.transportChip, styles.transportChipLan, styles.inlineRowStart, { gap: 3 }]}
+                onPress={() => setActiveSettingsSection('TRANSFER')}
               >
-                <Text style={[styles.transportChipText, styles.transportChipTextLan]}>⚡ LAN</Text>
+                <MaterialIcons name="bolt" size={11} color="#6ee7b7" />
+                <Text style={[styles.transportChipText, styles.transportChipTextLan]}>LAN</Text>
               </TouchableOpacity>
             ) : null}
           </View>
-          <TouchableOpacity activeOpacity={0.7} onPress={scrollToTop}>
-            <Text style={styles.headerSub} numberOfLines={1}>
-              📱 {state.deviceName} · Rev #{state.lastSyncedRevision}
+          <TouchableOpacity
+            activeOpacity={0.7}
+            style={[styles.inlineRowStart, { marginTop: 3, gap: 4 }]}
+            onPress={scrollToTop}
+          >
+            <MaterialIcons name="smartphone" size={12} color="#94a3b8" />
+            <Text style={[styles.headerSub, { marginTop: 0, flex: 1 }]} numberOfLines={1}>
+              {state.deviceName} · Rev #{state.lastSyncedRevision}
               {state.googleAuth.email ? ` · ${state.googleAuth.email}` : ''}
             </Text>
           </TouchableOpacity>
         </View>
-        <TouchableOpacity
-          style={styles.headerIconBtn}
-          onPress={() => setSettingsModalVisible(true)}
-        >
-          <Text style={styles.secondaryBtnText}>⚙️</Text>
-        </TouchableOpacity>
+        <SettingsMenuButton
+          showBadgeDot={!isGoogleConnected || Boolean(activeSafetyAlert)}
+          onPress={() => setSettingsMenuOpen(true)}
+        />
       </View>
 
       {/* Quick 1-Tap Horizontal Zone Pills */}
@@ -1504,10 +1698,13 @@ function AppContent() {
                   }
                 }}
               >
-                <Text style={[styles.zonePillText, isSelected && styles.zonePillTextActive]}>
-                  {hasAlert ? '⚠️ ' : isSelected ? '✨ ' : '📁 '}
-                  {z.zoneName}
-                </Text>
+                <IconLabel
+                  icon={hasAlert ? 'warning-amber' : isSelected ? 'folder-special' : 'folder'}
+                  iconSize={13}
+                  iconColor={hasAlert ? '#fbbf24' : isSelected ? '#a5b4fc' : '#94a3b8'}
+                  text={z.zoneName}
+                  textStyle={[styles.zonePillText, isSelected && styles.zonePillTextActive]}
+                />
               </TouchableOpacity>
             );
           })}
@@ -1518,7 +1715,13 @@ function AppContent() {
               void refreshZonesFromCloudSilently();
             }}
           >
-            <Text style={styles.zonePillAddText}>🌐 + Vùng</Text>
+            <IconLabel
+              icon="add-circle-outline"
+              iconSize={14}
+              iconColor="#c7d2fe"
+              text="Vùng"
+              textStyle={styles.zonePillAddText}
+            />
           </TouchableOpacity>
         </ScrollView>
       </View>
@@ -1564,7 +1767,7 @@ function AppContent() {
                   onPress={() => setCurrentSubDir(item.fullPath)}
                 >
                   <View style={[styles.fileIconBadge, styles.dirIconBadge]}>
-                    <Text style={styles.fileIconText}>📁</Text>
+                    <MaterialIcons name="folder" size={20} color="#f59e0b" />
                   </View>
                   <View style={{ flex: 1, marginRight: 8 }}>
                     <Text style={styles.fileName} numberOfLines={1}>
@@ -1572,7 +1775,7 @@ function AppContent() {
                     </Text>
                     <Text style={styles.fileMeta}>{item.count} tệp bên trong</Text>
                   </View>
-                  <Text style={styles.dirChevron}>›</Text>
+                  <MaterialIcons name="chevron-right" size={20} color="#94a3b8" />
                 </TouchableOpacity>
               </View>
             );
@@ -1583,6 +1786,8 @@ function AppContent() {
             browseMode === 'FOLDER' && currentSubDir && !searchQuery.trim()
               ? entry.relativePath.slice(currentSubDir.length + 1)
               : entry.relativePath;
+          const fileIcon = getFileIconSpec(entry.relativePath);
+          const isPendingLocal = !localAvailablePaths.has(entry.relativePath);
 
           return (
             <View style={styles.explorerItemWrap}>
@@ -1591,23 +1796,30 @@ function AppContent() {
                 onPress={() => void handleOpenFile(entry)}
                 onLongPress={() => setActionFile(entry)}
               >
-                <View style={styles.fileIconBadge}>
-                  <Text style={styles.fileIconText}>{getFileEmoji(entry.relativePath)}</Text>
+                <View style={[styles.fileIconBadge, { backgroundColor: fileIcon.bg }]}>
+                  <MaterialIcons name={fileIcon.name} size={19} color={fileIcon.color} />
                 </View>
                 <View style={{ flex: 1, marginRight: 8 }}>
                   <Text style={styles.fileName} numberOfLines={2}>
                     {displayName}
                   </Text>
-                  <Text style={styles.fileMeta} numberOfLines={1}>
-                    {formatDiskBytes(entry.size)} · Bởi {entry.updatedBy}
-                    {!localAvailablePaths.has(entry.relativePath) ? ' · ☁️ Chờ tải' : ''}
-                  </Text>
+                  <View style={[styles.inlineRowStart, { marginTop: 2, gap: 4 }]}>
+                    <Text style={[styles.fileMeta, { marginTop: 0 }]} numberOfLines={1}>
+                      {formatDiskBytes(entry.size)} · Bởi {entry.updatedBy}
+                    </Text>
+                    {isPendingLocal ? (
+                      <>
+                        <MaterialIcons name="cloud-queue" size={11} color="#94a3b8" />
+                        <Text style={[styles.fileMeta, { marginTop: 0 }]}>Chờ tải</Text>
+                      </>
+                    ) : null}
+                  </View>
                 </View>
                 <TouchableOpacity
                   style={styles.fileMoreBtn}
                   onPress={() => setActionFile(entry)}
                 >
-                  <Text style={styles.fileMoreText}>⋮</Text>
+                  <MaterialIcons name="more-vert" size={20} color="#94a3b8" />
                 </TouchableOpacity>
               </TouchableOpacity>
             </View>
@@ -1618,30 +1830,41 @@ function AppContent() {
         {showStickyExplorerBar ? (
           <View style={styles.stickyExplorerBar}>
             <TouchableOpacity
-              style={styles.stickySearchPill}
+              style={[styles.stickySearchPill, styles.inlineRowStart, { gap: 6 }]}
               activeOpacity={0.8}
               onPress={handleStickySearchPress}
             >
-              <Text style={styles.stickySearchText} numberOfLines={1}>
+              <MaterialIcons name="search" size={14} color="#94a3b8" />
+              <Text style={[styles.stickySearchText, { flex: 1 }]} numberOfLines={1}>
                 {searchQuery.trim()
-                  ? `🔍 ${searchQuery.trim()}`
-                  : `🔍 Tìm trong ${filteredEntries.length} tệp...`}
+                  ? searchQuery.trim()
+                  : `Tìm trong ${filteredEntries.length} tệp...`}
               </Text>
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.miniChipBtn}
               onPress={() => setCreateFileModalVisible(true)}
             >
-              <Text style={styles.miniChipText}>+ File</Text>
+              <IconLabel
+                icon="note-add"
+                iconSize={13}
+                iconColor="#e2e8f0"
+                text="File"
+                textStyle={styles.miniChipText}
+              />
             </TouchableOpacity>
             <TouchableOpacity
               style={[styles.miniChipBtn, styles.miniChipPrimary]}
               disabled={uploadingLocal}
               onPress={() => setUploadPickerVisible(true)}
             >
-              <Text style={styles.miniChipPrimaryText}>
-                {uploadingLocal ? '⏳' : '📤 Tải lên'}
-              </Text>
+              <IconLabel
+                icon={uploadingLocal ? 'hourglass-top' : 'file-upload'}
+                iconSize={13}
+                iconColor="#c7d2fe"
+                text={uploadingLocal ? '...' : 'Tải lên'}
+                textStyle={styles.miniChipPrimaryText}
+              />
             </TouchableOpacity>
           </View>
         ) : null}
@@ -1653,20 +1876,33 @@ function AppContent() {
               activeOpacity={0.85}
               onPress={() => void handleSyncNow('MANUAL')}
             >
-              <Text style={styles.syncFabText}>{syncing ? '⏳' : '🔄'}</Text>
+              {syncing ? (
+                <ActivityIndicator size="small" color="#ffffff" />
+              ) : (
+                <MaterialIcons name="sync" size={20} color="#f8fafc" />
+              )}
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.scrollTopFab}
               activeOpacity={0.85}
               onPress={scrollToTop}
             >
-              <Text style={styles.scrollTopFabText}>↑</Text>
+              <MaterialIcons name="arrow-upward" size={22} color="#ffffff" />
             </TouchableOpacity>
           </View>
         ) : null}
       </View>
 
-      {/* Modals */}
+      {/* Modals & Context Menu */}
+      <SettingsContextMenu
+        visible={settingsMenuOpen}
+        onClose={() => setSettingsMenuOpen(false)}
+        onSelectSection={(sec) => setActiveSettingsSection(sec)}
+        isGoogleConnected={isGoogleConnected}
+        hasLanPeers={lanPeersOnline.length > 0}
+        backgroundSyncEnabled={state.backgroundSync.enabled}
+        telegramEnabled={state.telegramBot.enabled}
+      />
       <ZonesModal
         visible={zonesModalVisible}
         onClose={() => setZonesModalVisible(false)}
@@ -1686,8 +1922,8 @@ function AppContent() {
         onConfirm={handleConfirmSwitchFolder}
       />
       <SettingsModal
-        visible={settingsModalVisible}
-        onClose={() => setSettingsModalVisible(false)}
+        section={activeSettingsSection}
+        onClose={() => setActiveSettingsSection(null)}
         state={state}
         isGoogleConnected={isGoogleConnected}
         probingLan={probingLan}
