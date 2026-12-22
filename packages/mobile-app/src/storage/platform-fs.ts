@@ -85,14 +85,21 @@ export function getDefaultMobileDeviceName(): string {
   return 'Android-Phone';
 }
 
-/** Chuyển SAF `content://.../tree/...` URI thành nhãn thư mục thân thiện để hiển thị trên UI. */
+/** Chuyển SAF `content://.../tree/...` hoặc `/document/...` URI thành nhãn thư mục thân thiện để hiển thị trên UI. */
 export function formatDisplayFolderPath(uri: string): string {
   try {
     const decoded = decodeURIComponent(uri);
+    const docMarker = '/document/';
     const treeMarker = '/tree/';
-    const idx = decoded.lastIndexOf(treeMarker);
-    if (idx >= 0) {
-      const tail = decoded.slice(idx + treeMarker.length);
+    const docIdx = decoded.lastIndexOf(docMarker);
+    const treeIdx = decoded.lastIndexOf(treeMarker);
+    const tail =
+      docIdx >= 0
+        ? decoded.slice(docIdx + docMarker.length)
+        : treeIdx >= 0
+          ? decoded.slice(treeIdx + treeMarker.length)
+          : '';
+    if (tail) {
       const colonIdx = tail.indexOf(':');
       if (colonIdx >= 0) {
         const root = tail.slice(0, colonIdx);
@@ -266,6 +273,25 @@ async function ensureNativeSafSubdirectory(parentDirUri: string, dirName: string
     }
     return StorageAccessFramework.makeDirectoryAsync(parentDirUri, dirName);
   });
+}
+
+/** Tạo hoặc lấy thư mục con SAF trực tiếp dưới `parentDirUri` (dùng khi tách thư mục con riêng). */
+export function createNativeSafSubdirectory(parentDirUri: string, dirName: string): Promise<string> {
+  return ensureNativeSafSubdirectory(parentDirUri, dirName);
+}
+
+/** Kiểm tra nhanh số lượng tệp sẵn có (bỏ qua `list-file.md` và file tạm) trong thư mục SAF vừa chọn. */
+export async function inspectSafDirectoryExistingFiles(
+  directoryUri: string,
+): Promise<{ existingCount: number; samplePaths: string[] }> {
+  const fast = await scanPlatformDirectoryFast(directoryUri, {
+    requireExisting: true,
+    includeStat: false,
+  });
+  return {
+    existingCount: fast.fileMetaList.length,
+    samplePaths: fast.fileMetaList.slice(0, 5).map((f) => f.relPath),
+  };
 }
 
 async function resolveOrCreateParentUri(

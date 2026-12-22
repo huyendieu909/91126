@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Image, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { MaterialIcons } from '@expo/vector-icons';
 import { FileIndexEntry, formatDiskBytes, SwitchFolderMode } from '@foldersync/shared';
-import { MessengerUploadKind } from '../storage/platform-fs';
+import { formatDisplayFolderPath, MessengerUploadKind } from '../storage/platform-fs';
 import { styles } from '../styles';
 import { AppModalSheet, ConfirmInlineBox, IconLabel, MaterialIconName } from './UiPrimitives';
 
@@ -132,7 +132,7 @@ export function FilePreviewModal({
                 icon="open-in-new"
                 iconSize={15}
                 iconColor="#e2e8f0"
-                text="Mở app ngoài"
+                text="App ngoài"
                 textStyle={styles.secondaryBtnText}
               />
             </TouchableOpacity>
@@ -146,7 +146,7 @@ export function FilePreviewModal({
                   icon="save"
                   iconSize={15}
                   iconColor="#ffffff"
-                  text={saving ? 'Đang lưu...' : 'Lưu & Đồng bộ'}
+                  text={saving ? 'Đang lưu...' : 'Lưu file'}
                   textStyle={styles.primaryBtnText}
                 />
               </TouchableOpacity>
@@ -226,7 +226,7 @@ export function FileActionModal({
                 icon="open-in-new"
                 iconSize={15}
                 iconColor="#e2e8f0"
-                text="Mở app ngoài"
+                text="App ngoài"
                 textStyle={styles.secondaryBtnText}
               />
             </TouchableOpacity>
@@ -249,7 +249,7 @@ export function FileActionModal({
               icon="drive-file-rename-outline"
               iconSize={15}
               iconColor="#ffffff"
-              text="Lưu tên mới & Đồng bộ"
+              text="Lưu tên mới"
               textStyle={styles.primaryBtnText}
             />
           </TouchableOpacity>
@@ -351,7 +351,7 @@ export function CreateFileModal({
             icon="check"
             iconSize={16}
             iconColor="#ffffff"
-            text="Tạo & Đồng bộ"
+            text="Tạo file"
             textStyle={styles.primaryBtnText}
           />
         </TouchableOpacity>
@@ -401,6 +401,113 @@ const UPLOAD_TILES: ReadonlyArray<{
     sub: 'PDF, DOC, ZIP, APK...',
   },
 ];
+
+export interface ExistingFolderPromptState {
+  folderUri: string;
+  existingCount: number;
+  samplePaths: string[];
+  targetZoneName: string;
+  suggestedSubfolderName: string;
+}
+
+export function ExistingFolderDataModal({
+  prompt,
+  busy,
+  onClose,
+  onChooseSubfolder,
+  onChooseMerge,
+  onChooseAnother,
+}: {
+  prompt: ExistingFolderPromptState | null;
+  busy?: boolean;
+  onClose: () => void;
+  onChooseSubfolder: () => void;
+  onChooseMerge: () => void;
+  onChooseAnother: () => void;
+}) {
+  return (
+    <AppModalSheet
+      visible={prompt !== null}
+      onClose={onClose}
+      scrollable
+      title="Thư mục đang có sẵn dữ liệu"
+      titleIcon="warning-amber"
+      titleIconColor="#fbbf24"
+    >
+      {prompt ? (
+        <>
+          <Text style={[styles.fileMeta, { marginBottom: 8 }]}>
+            Thư mục <Text style={{ color: '#f8fafc', fontWeight: '700' }}>{formatDisplayFolderPath(prompt.folderUri)}</Text> đang chứa{' '}
+            <Text style={{ color: '#fbbf24', fontWeight: '700' }}>{prompt.existingCount} tệp</Text> sẵn có. Hãy chọn cách xử lý cho vùng "{prompt.targetZoneName}":
+          </Text>
+
+          {prompt.samplePaths.length > 0 ? (
+            <View style={[styles.transferBox, { marginBottom: 12 }]}>
+              {prompt.samplePaths.map((p) => (
+                <Text key={p} style={styles.fileMeta} numberOfLines={1}>
+                  • {p}
+                </Text>
+              ))}
+              {prompt.existingCount > prompt.samplePaths.length ? (
+                <Text style={[styles.fileMeta, { color: '#64748b', marginTop: 2 }]}>
+                  ...và {prompt.existingCount - prompt.samplePaths.length} tệp khác
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+
+          <TouchableOpacity
+            style={styles.fullWidthPrimaryBtn}
+            disabled={busy}
+            onPress={onChooseSubfolder}
+          >
+            <IconLabel
+              icon="create-new-folder"
+              iconSize={16}
+              iconColor="#ffffff"
+              text={`Tạo thư mục "${prompt.suggestedSubfolderName}"`}
+              textStyle={styles.primaryBtnText}
+            />
+          </TouchableOpacity>
+          <Text style={[styles.fileMeta, { marginTop: 4, marginBottom: 10 }]}>
+            Khuyên dùng · Giữ nguyên dữ liệu cũ ở ngoài, đồng bộ sạch bên trong thư mục con mới.
+          </Text>
+
+          <TouchableOpacity
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={onChooseMerge}
+          >
+            <IconLabel
+              icon="merge-type"
+              iconSize={16}
+              iconColor="#e2e8f0"
+              text={`Gộp ${prompt.existingCount} tệp sẵn có`}
+              textStyle={styles.secondaryBtnText}
+            />
+          </TouchableOpacity>
+          <Text style={[styles.fileMeta, { marginTop: 4, marginBottom: 12 }]}>
+            Đẩy tệp sẵn có lên vùng sync và tải tệp từ Cloud về cùng thư mục (trùng tên khác nội dung tự tách .conflict).
+          </Text>
+
+          <TouchableOpacity
+            style={styles.secondaryBtn}
+            disabled={busy}
+            onPress={onChooseAnother}
+          >
+            <IconLabel
+              icon="folder-open"
+              iconSize={16}
+              iconColor="#cbd5e1"
+              text="Chọn thư mục khác"
+              textStyle={styles.secondaryBtnText}
+            />
+          </TouchableOpacity>
+        </>
+      ) : null}
+    </AppModalSheet>
+  );
+}
 
 export function UploadPickerModal({
   visible,

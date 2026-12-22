@@ -521,7 +521,7 @@ export function ZonesModal({
                       icon={hasMyDeleteVote ? 'undo' : 'how-to-vote'}
                       iconSize={15}
                       iconColor="#ffffff"
-                      text={hasMyDeleteVote ? 'Rút phiếu xóa' : 'Bỏ phiếu xóa'}
+                      text={hasMyDeleteVote ? 'Rút phiếu' : 'Xóa vùng'}
                       textStyle={styles.primaryBtnText}
                     />
                   </TouchableOpacity>
@@ -664,7 +664,7 @@ export function ZonesModal({
                         }}
                       >
                         <Text style={isCurrent ? styles.secondaryBtnText : styles.primaryBtnText}>
-                          {isCurrent ? 'Đang hoạt động' : 'Chuyển sang vùng này'}
+                          {isCurrent ? 'Đang hoạt động' : 'Mở vùng này'}
                         </Text>
                       </TouchableOpacity>
                     ) : (
@@ -683,7 +683,7 @@ export function ZonesModal({
                           icon="folder-open"
                           iconSize={15}
                           iconColor="#ffffff"
-                          text="Chọn thư mục & Tham gia"
+                          text="Tham gia vùng"
                           textStyle={styles.primaryBtnText}
                         />
                       </TouchableOpacity>
@@ -729,7 +729,7 @@ export function ZonesModal({
                 icon="add"
                 iconSize={16}
                 iconColor="#ffffff"
-                text="Tạo & Chọn thư mục"
+                text="Tạo vùng"
                 textStyle={styles.primaryBtnText}
               />
             </TouchableOpacity>

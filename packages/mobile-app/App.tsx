@@ -34,13 +34,16 @@ import {
 } from '@foldersync/shared';
 import {
   activateAndroidZone,
+  buildSuggestedSubfolderName,
   discoverAndroidZones,
   joinOrCreateAndroidZone,
   pickAndSwitchAndroidSyncFolder,
+  pickSafFolderWithInspection,
   probeAndroidLanPeers,
   readAndroidLocalListFast,
   resolveAndroidZoneSafetyAlert,
   runAndroidSyncNow,
+  type MobileExistingFolderStrategy,
 } from './src/services/android-sync-engine';
 import { syncBackgroundTaskRegistration } from './src/services/mobile-background-sync';
 import {
@@ -74,12 +77,27 @@ import {
 } from './src/components/SettingsModal';
 import {
   CreateFileModal,
+  ExistingFolderDataModal,
+  ExistingFolderPromptState,
   FileActionModal,
   FilePreviewModal,
   PreviewFileState,
   SwitchFolderModal,
   UploadPickerModal,
 } from './src/components/FileModals';
+import { OnboardingFlow } from './src/components/OnboardingFlow';
+
+type PendingFolderDecision =
+  | {
+      kind: 'JOIN_ZONE';
+      params: { zoneId?: string; zoneName: string; description?: string };
+      prompt: ExistingFolderPromptState;
+    }
+  | {
+      kind: 'SWITCH_FOLDER';
+      mode: SwitchFolderMode;
+      prompt: ExistingFolderPromptState;
+    };
 
 function getFileIconSpec(relativePath: string): {
   name: MaterialIconName;
@@ -247,6 +265,12 @@ function AppContent() {
   const [previewSaving, setPreviewSaving] = useState(false);
   const [actionFile, setActionFile] = useState<FileIndexEntry | null>(null);
   const [uploadingLocal, setUploadingLocal] = useState(false);
+  const [discoveringOnboardingZones, setDiscoveringOnboardingZones] = useState(false);
+  const [pendingFolderDecision, setPendingFolderDecision] =
+    useState<PendingFolderDecision | null>(null);
+  const [resolvingFolderDecision, setResolvingFolderDecision] = useState(false);
+
+  const onboardingZonesFetchedRef = useRef(false);
 
   const uriMapRef = useRef<Map<string, string>>(new Map());
   const zoneViewCacheRef = useRef<
@@ -536,12 +560,39 @@ function AppContent() {
   }, [handleSyncNow, probeLanStatusSilently]);
 
   useEffect(() => {
+    if (!state) return;
+    const connected = Boolean(state.googleAuth.accessToken || state.googleAuth.refreshToken);
+    const hasZoneFolder = Boolean(
+      state.syncDirectoryUri &&
+        (state.zones ?? []).some((z) => z.joined && Boolean(z.localFolderPath)),
+    );
+    if (!connected || hasZoneFolder) {
+      onboardingZonesFetchedRef.current = false;
+      return;
+    }
+    if (onboardingZonesFetchedRef.current) return;
+    onboardingZonesFetchedRef.current = true;
+    setDiscoveringOnboardingZones(true);
+    void discoverAndroidZones()
+      .then((updated) => {
+        setState((prev) => (prev ? { ...prev, zones: updated.zones } : updated));
+      })
+      .catch(() => {
+        // Giữ nguyên danh sách cục bộ nếu đang offline tạm thời
+      })
+      .finally(() => {
+        setDiscoveringOnboardingZones(false);
+      });
+  }, [state]);
+
+  useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       const hasOpenModal =
         zonesModalVisible ||
         switchModalVisible ||
         settingsMenuOpen ||
         activeSettingsSection !== null ||
+        pendingFolderDecision !== null ||
         previewFile !== null ||
         actionFile !== null ||
         createFileModalVisible ||
@@ -560,6 +611,7 @@ function AppContent() {
     switchModalVisible,
     settingsMenuOpen,
     activeSettingsSection,
+    pendingFolderDecision,
     previewFile,
     actionFile,
     createFileModalVisible,
@@ -679,28 +731,75 @@ function AppContent() {
     }
   };
 
-  const handlePickInitialFolder = () =>
-    void runSafFolderAction(async () => {
-      const picked = await pickAndSwitchAndroidSyncFolder('POINT_ONLY');
-      if (picked) {
-        setState(picked.state);
-        await reloadLocalState(picked.state);
-      }
-    }, '❌ Lỗi chọn thư mục');
+  const finalizeSwitchFolder = async (
+    mode: SwitchFolderMode,
+    preselectedFolderUri: string,
+    strategy: MobileExistingFolderStrategy,
+  ) => {
+    const picked = await pickAndSwitchAndroidSyncFolder(mode, {
+      preselectedFolderUri,
+      existingDataStrategy: strategy,
+    });
+    if (picked) {
+      setState(picked.state);
+      setStatusMessage(
+        mode === 'COPY_EXISTING'
+          ? `✅ Đã đổi thư mục và copy ${picked.copiedCount} file sang nơi mới.`
+          : '✅ Đã chuyển sang thư mục đồng bộ mới.',
+      );
+      await reloadLocalState(picked.state);
+    }
+  };
+
+  const finalizeJoinZone = async (
+    params: { zoneId?: string; zoneName: string; description?: string },
+    preselectedFolderUri: string,
+    strategy: MobileExistingFolderStrategy,
+  ) => {
+    const updated = await joinOrCreateAndroidZone({
+      ...params,
+      preselectedFolderUri,
+      existingDataStrategy: strategy,
+    });
+    if (updated) {
+      stateRef.current = updated;
+      setState(updated);
+      setCurrentSubDir('');
+      await reloadLocalState(updated);
+      triggerSyncIfConnected(
+        params.zoneId ? 'ZONE_JOINED' : 'ZONE_CREATED',
+        `✅ Đã tham gia vùng "${params.zoneName}".`,
+        `✅ Đã tham gia vùng "${params.zoneName}", đang đồng bộ...`,
+      );
+    }
+  };
 
   const handleConfirmSwitchFolder = (mode: SwitchFolderMode) => {
     setSwitchModalVisible(false);
     void runSafFolderAction(async () => {
-      const picked = await pickAndSwitchAndroidSyncFolder(mode);
-      if (picked) {
-        setState(picked.state);
-        setStatusMessage(
-          mode === 'COPY_EXISTING'
-            ? `✅ Đã đổi thư mục và copy ${picked.copiedCount} file sang nơi mới.`
-            : '✅ Đã chuyển sang thư mục đồng bộ mới.',
-        );
-        await reloadLocalState(picked.state);
+      const activeZId = stateRef.current?.activeZoneId || DEFAULT_ZONE_ID;
+      const activeZName =
+        (stateRef.current?.zones ?? []).find((z) => z.zoneId === activeZId)?.zoneName ?? activeZId;
+      const picked = await pickSafFolderWithInspection({
+        excludeZoneId: activeZId,
+        suggestedLabel: activeZName,
+      });
+      if (!picked) return;
+      if (picked.existingCount > 0) {
+        setPendingFolderDecision({
+          kind: 'SWITCH_FOLDER',
+          mode,
+          prompt: {
+            folderUri: picked.folderUri,
+            existingCount: picked.existingCount,
+            samplePaths: picked.samplePaths,
+            targetZoneName: activeZName,
+            suggestedSubfolderName: buildSuggestedSubfolderName(activeZName),
+          },
+        });
+        return;
       }
+      await finalizeSwitchFolder(mode, picked.folderUri, 'MERGE_ALL');
     }, '❌ Lỗi đổi thư mục');
   };
 
@@ -710,18 +809,72 @@ function AppContent() {
     description?: string;
   }) =>
     runSafFolderAction(async () => {
-      const updated = await joinOrCreateAndroidZone(params);
-      if (updated) {
-        setState(updated);
-        setCurrentSubDir('');
-        await reloadLocalState(updated);
-        triggerSyncIfConnected(
-          params.zoneId ? 'ZONE_JOINED' : 'ZONE_CREATED',
-          `✅ Đã tham gia vùng "${params.zoneName}".`,
-          `✅ Đã tham gia vùng "${params.zoneName}", đang đồng bộ...`,
-        );
+      const picked = await pickSafFolderWithInspection({
+        excludeZoneId: params.zoneId,
+        suggestedLabel: params.zoneName,
+      });
+      if (!picked) return;
+      if (picked.existingCount > 0) {
+        setPendingFolderDecision({
+          kind: 'JOIN_ZONE',
+          params,
+          prompt: {
+            folderUri: picked.folderUri,
+            existingCount: picked.existingCount,
+            samplePaths: picked.samplePaths,
+            targetZoneName: params.zoneName,
+            suggestedSubfolderName: buildSuggestedSubfolderName(params.zoneName),
+          },
+        });
+        return;
       }
+      await finalizeJoinZone(params, picked.folderUri, 'MERGE_ALL');
     }, '❌ Lỗi tham gia vùng');
+
+  const handleResolveExistingFolderDecision = async (strategy: MobileExistingFolderStrategy) => {
+    const decision = pendingFolderDecision;
+    if (!decision) return;
+    setResolvingFolderDecision(true);
+    try {
+      await runSafFolderAction(async () => {
+        if (decision.kind === 'JOIN_ZONE') {
+          await finalizeJoinZone(decision.params, decision.prompt.folderUri, strategy);
+        } else {
+          await finalizeSwitchFolder(decision.mode, decision.prompt.folderUri, strategy);
+        }
+        setPendingFolderDecision(null);
+      }, decision.kind === 'JOIN_ZONE' ? '❌ Lỗi tham gia vùng' : '❌ Lỗi đổi thư mục');
+    } finally {
+      setResolvingFolderDecision(false);
+    }
+  };
+
+  const handleChooseAnotherFolder = () => {
+    const decision = pendingFolderDecision;
+    setPendingFolderDecision(null);
+    if (!decision) return;
+    if (decision.kind === 'JOIN_ZONE') {
+      void handlePickAndJoinZone(decision.params);
+    } else {
+      handleConfirmSwitchFolder(decision.mode);
+    }
+  };
+
+  const refreshZonesFromCloud = async () => {
+    const cur = stateRef.current;
+    if (!cur?.googleAuth.accessToken && !cur?.googleAuth.refreshToken) return;
+    setDiscoveringOnboardingZones(true);
+    try {
+      const updated = await discoverAndroidZones();
+      setState((prev) => (prev ? { ...prev, zones: updated.zones } : updated));
+    } catch (err) {
+      setStatusMessage(
+        `⚠️ Không tải được danh sách vùng: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setDiscoveringOnboardingZones(false);
+    }
+  };
 
   const refreshZonesFromCloudSilently = async () => {
     const cur = stateRef.current;
@@ -735,7 +888,8 @@ function AppContent() {
   };
 
   const triggerSyncIfConnected = (reason: string, fallbackMsg: string, connectedMsg: string) => {
-    const hasCloudAuth = Boolean(state?.googleAuth.accessToken || state?.googleAuth.refreshToken);
+    const cur = stateRef.current ?? state;
+    const hasCloudAuth = Boolean(cur?.googleAuth.accessToken || cur?.googleAuth.refreshToken);
     setStatusMessage(hasCloudAuth ? connectedMsg : fallbackMsg);
     if (hasCloudAuth) void handleSyncNow(reason);
   };
@@ -969,88 +1123,45 @@ function AppContent() {
     );
   }
 
-  if (!state.syncDirectoryUri) {
+  const isGoogleConnected = Boolean(
+    state.googleAuth.accessToken || state.googleAuth.refreshToken,
+  );
+  const hasJoinedZoneFolder = Boolean(
+    state.syncDirectoryUri &&
+      (state.zones ?? []).some((z) => z.joined && Boolean(z.localFolderPath)),
+  );
+
+  if (!isGoogleConnected || !hasJoinedZoneFolder) {
     return (
-      <View style={styles.container}>
-        <StatusBar style="light" />
-        <ScrollView
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.mainListContent}
-          keyboardShouldPersistTaps="handled"
-        >
-          <View style={styles.onboardingCard}>
-            <Text style={styles.badge}>FolderSync Mobile</Text>
-            <Text style={styles.title}>Đồng bộ 2 chiều qua Cloud</Text>
-            <Text style={styles.subtitle}>
-              Chọn một thư mục trên điện thoại để đồng bộ. Mọi thay đổi được cập nhật qua Google
-              Drive bất kể bạn dùng Wi-Fi hay 4G/5G.
-            </Text>
-
-            <Text style={styles.label}>Tên thiết bị hiển thị</Text>
-            <TextInput
-              style={styles.input}
-              value={state.deviceName}
-              onChangeText={(val) => setState({ ...state, deviceName: val })}
-              placeholder="Android-Phone"
-              placeholderTextColor="#64748b"
-            />
-
-            <TouchableOpacity
-              style={[styles.primaryBtn, { marginTop: 14 }]}
-              onPress={async () => {
-                await saveMobileConfig(state);
-                handlePickInitialFolder();
-              }}
-            >
-              <IconLabel
-                icon="folder-open"
-                iconSize={16}
-                iconColor="#ffffff"
-                text="Chọn thư mục đồng bộ trên máy"
-                textStyle={styles.primaryBtnText}
-              />
-            </TouchableOpacity>
-            {statusMessage
-              ? (() => {
-                  const parsed = parseStatusBanner(statusMessage);
-                  return (
-                    <View style={[styles.statusBanner, styles.statusBannerInfo]}>
-                      <MaterialIcons
-                        name={parsed.icon}
-                        size={16}
-                        color={parsed.color}
-                        style={{ marginTop: 1 }}
-                      />
-                      <TouchableOpacity
-                        style={{ flex: 1 }}
-                        activeOpacity={0.8}
-                        onPress={() => setStatusExpanded((prev) => !prev)}
-                      >
-                        <Text
-                          style={styles.statusText}
-                          numberOfLines={statusExpanded ? undefined : 3}
-                        >
-                          {parsed.text}
-                        </Text>
-                        {!statusExpanded &&
-                        (parsed.text.length > 110 || parsed.text.includes('\n')) ? (
-                          <Text style={styles.statusExpandHint}>Chạm để xem đầy đủ</Text>
-                        ) : null}
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={styles.statusCloseBtn}
-                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                        onPress={() => setStatusMessage('')}
-                      >
-                        <MaterialIcons name="close" size={16} color="#94a3b8" />
-                      </TouchableOpacity>
-                    </View>
-                  );
-                })()
-              : null}
-          </View>
-        </ScrollView>
-      </View>
+      <>
+        <OnboardingFlow
+          state={state}
+          isGoogleConnected={isGoogleConnected}
+          discoveringZones={discoveringOnboardingZones}
+          statusMessage={statusMessage}
+          statusExpanded={statusExpanded}
+          onToggleStatusExpanded={() => setStatusExpanded((prev) => !prev)}
+          onClearStatusMessage={() => setStatusMessage('')}
+          onStatusMessage={setStatusMessage}
+          onStateChange={setState}
+          onGoogleSignedIn={(updated) => {
+            onboardingZonesFetchedRef.current = false;
+            stateRef.current = updated;
+            setState(updated);
+          }}
+          onRefreshZones={refreshZonesFromCloud}
+          onPickAndJoinZone={handlePickAndJoinZone}
+          parseStatusBanner={parseStatusBanner}
+        />
+        <ExistingFolderDataModal
+          prompt={pendingFolderDecision?.prompt ?? null}
+          busy={resolvingFolderDecision}
+          onClose={() => setPendingFolderDecision(null)}
+          onChooseSubfolder={() => void handleResolveExistingFolderDecision('CREATE_SUBFOLDER')}
+          onChooseMerge={() => void handleResolveExistingFolderDecision('MERGE_ALL')}
+          onChooseAnother={handleChooseAnotherFolder}
+        />
+      </>
     );
   }
 
@@ -1064,9 +1175,6 @@ function AppContent() {
   const activeZoneObj = (state.zones ?? []).find((z) => z.zoneId === activeZoneId);
   const activeZoneTitle = activeZoneObj?.zoneName || state.activeZoneId || DEFAULT_ZONE_ID;
   const activeSafetyAlert = state.safetyAlerts?.[activeZoneId] ?? null;
-  const isGoogleConnected = Boolean(
-    state.googleAuth.accessToken || state.googleAuth.refreshToken,
-  );
   const joinedZones = (state.zones ?? []).filter((z) => z.joined);
 
   const explorerItems: ExplorerItem[] = (() => {
@@ -1146,7 +1254,7 @@ function AppContent() {
         <View style={[styles.inlineRowStart, { marginBottom: 9 }]}>
           <MaterialIcons name="folder" size={16} color="#f59e0b" />
           <Text style={[styles.folderUri, { flex: 1, marginBottom: 0 }]} numberOfLines={2}>
-            {formatDisplayFolderPath(state.syncDirectoryUri)}
+            {formatDisplayFolderPath(state.syncDirectoryUri ?? '')}
           </Text>
         </View>
 
@@ -1329,7 +1437,7 @@ function AppContent() {
               icon="link"
               iconSize={15}
               iconColor="#60a5fa"
-              text="Kết nối Google Drive để đồng bộ qua 4G/Wi-Fi"
+              text="Kết nối Google Drive"
               textStyle={styles.secondaryBtnText}
             />
           </TouchableOpacity>
@@ -1439,7 +1547,7 @@ function AppContent() {
                   icon="folder-open"
                   iconSize={13}
                   iconColor="#ffffff"
-                  text={resolvingSafetyAction ? 'Đang xử lý...' : 'Chọn thư mục & Khôi phục'}
+                  text={resolvingSafetyAction ? 'Đang xử lý...' : 'Chọn & Khôi phục'}
                   textStyle={[styles.primaryBtnText, { fontSize: 11 }]}
                 />
               </TouchableOpacity>
@@ -1500,7 +1608,7 @@ function AppContent() {
                   icon="restore"
                   iconSize={13}
                   iconColor="#ffffff"
-                  text="Khôi phục cũ & Giữ mới"
+                  text="Khôi phục cũ"
                   textStyle={[styles.primaryBtnText, { fontSize: 11 }]}
                 />
               </TouchableOpacity>
@@ -1959,6 +2067,14 @@ function AppContent() {
         activeZoneTitle={activeZoneTitle}
         onClose={() => setUploadPickerVisible(false)}
         onPick={(kind) => void handlePickUploadFiles(kind)}
+      />
+      <ExistingFolderDataModal
+        prompt={pendingFolderDecision?.prompt ?? null}
+        busy={resolvingFolderDecision}
+        onClose={() => setPendingFolderDecision(null)}
+        onChooseSubfolder={() => void handleResolveExistingFolderDecision('CREATE_SUBFOLDER')}
+        onChooseMerge={() => void handleResolveExistingFolderDecision('MERGE_ALL')}
+        onChooseAnother={handleChooseAnotherFolder}
       />
     </View>
   );

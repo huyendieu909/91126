@@ -32,7 +32,9 @@ import {
 } from '../storage/mobile-config';
 import {
   copyDirectoryFilesFlat,
+  createNativeSafSubdirectory,
   getPlatformFreeDiskBytes,
+  inspectSafDirectoryExistingFiles,
   probeMobileLanPeers,
   requestSyncDirectoryUri,
   scanPlatformDirectoryFast,
@@ -69,17 +71,83 @@ function applyZoneRemovalToLocalState(
   };
 }
 
+export type MobileExistingFolderStrategy = 'MERGE_ALL' | 'CREATE_SUBFOLDER';
+
+/** Tạo tên thư mục con gợi ý gọn đẹp khi người dùng chọn tách riêng dữ liệu trong thư mục đã có sẵn file. */
+export function buildSuggestedSubfolderName(zoneName?: string): string {
+  const slug = slugifyZoneId(zoneName || '')
+    .replace(/^zone-/, '')
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!slug || slug === 'default-zone' || slug === 'default') return 'FolderSync';
+  return `FolderSync_${slug}`;
+}
+
+/** Mở SAF picker, kiểm tra trùng vùng và đếm nhanh số tệp sẵn có trong thư mục vừa chọn. */
+export async function pickSafFolderWithInspection(options?: {
+  excludeZoneId?: string;
+  suggestedLabel?: string;
+}): Promise<{ folderUri: string; existingCount: number; samplePaths: string[] } | null> {
+  const folderUri = await requestSyncDirectoryUri(options?.suggestedLabel);
+  if (!folderUri) return null;
+
+  const current = await loadMobileConfig();
+  const duplicateZone = (current.zones ?? []).find(
+    (z) => z.zoneId !== options?.excludeZoneId && z.joined && z.localFolderPath === folderUri,
+  );
+  if (duplicateZone) {
+    throw new Error(
+      `Thư mục này đang được gắn cho vùng "${duplicateZone.zoneName}" (${duplicateZone.zoneId}). Hãy chọn thư mục khác để tránh xung đột list-file.md.`,
+    );
+  }
+
+  const inspection = await inspectSafDirectoryExistingFiles(folderUri);
+  return { folderUri, ...inspection };
+}
+
+async function resolveFolderUriWithStrategy(
+  folderUri: string,
+  strategy: MobileExistingFolderStrategy | undefined,
+  zoneName?: string,
+  excludeZoneId?: string,
+): Promise<string> {
+  if (strategy !== 'CREATE_SUBFOLDER') return folderUri;
+  const subDirName = buildSuggestedSubfolderName(zoneName);
+  const subUri = await createNativeSafSubdirectory(folderUri, subDirName);
+  const current = await loadMobileConfig();
+  const duplicateZone = (current.zones ?? []).find(
+    (z) => z.zoneId !== excludeZoneId && z.joined && z.localFolderPath === subUri,
+  );
+  if (duplicateZone) {
+    throw new Error(
+      `Thư mục con "${subDirName}" đang được gắn cho vùng "${duplicateZone.zoneName}" (${duplicateZone.zoneId}).`,
+    );
+  }
+  return subUri;
+}
+
 /** Chọn hoặc đổi thư mục đồng bộ SAF cho vùng hiện tại. */
 export async function pickAndSwitchAndroidSyncFolder(
   mode: SwitchFolderMode,
+  options?: {
+    preselectedFolderUri?: string;
+    existingDataStrategy?: MobileExistingFolderStrategy;
+  },
 ): Promise<{ state: MobileAppState; copiedCount: number } | null> {
   const current = await loadMobileConfig();
   const prevDirUri = current.syncDirectoryUri;
   const activeZoneId = current.activeZoneId || DEFAULT_ZONE_ID;
   const activeZoneObj = (current.zones ?? []).find((z) => z.zoneId === activeZoneId);
 
-  const newDirUri = await requestSyncDirectoryUri(activeZoneObj?.zoneName);
-  if (!newDirUri) return null;
+  const rawDirUri =
+    options?.preselectedFolderUri ?? (await requestSyncDirectoryUri(activeZoneObj?.zoneName));
+  if (!rawDirUri) return null;
+
+  const newDirUri = await resolveFolderUriWithStrategy(
+    rawDirUri,
+    options?.existingDataStrategy,
+    activeZoneObj?.zoneName,
+    activeZoneId,
+  );
 
   const duplicateZone = (current.zones ?? []).find(
     (z) => z.zoneId !== activeZoneId && z.joined && z.localFolderPath === newDirUri,
@@ -152,12 +220,22 @@ export async function joinOrCreateAndroidZone(params: {
   zoneId?: string;
   zoneName: string;
   description?: string;
+  preselectedFolderUri?: string;
+  existingDataStrategy?: MobileExistingFolderStrategy;
 }): Promise<MobileAppState | null> {
-  const folderUri = await requestSyncDirectoryUri(params.zoneName);
-  if (!folderUri) return null;
+  const rawFolderUri =
+    params.preselectedFolderUri ?? (await requestSyncDirectoryUri(params.zoneName));
+  if (!rawFolderUri) return null;
 
   const initialState = await loadMobileConfig();
   const zoneId = params.zoneId || slugifyZoneId(params.zoneName);
+  const folderUri = await resolveFolderUriWithStrategy(
+    rawFolderUri,
+    params.existingDataStrategy,
+    params.zoneName,
+    zoneId,
+  );
+
   const duplicateZone = (initialState.zones ?? []).find(
     (z) => z.zoneId !== zoneId && z.joined && z.localFolderPath === folderUri,
   );
@@ -214,6 +292,8 @@ export async function joinOrCreateAndroidZone(params: {
       activeZoneId: zoneId,
       syncDirectoryUri: folderUri,
       lastSyncedRevision: 0,
+      baselineHashes: {},
+      zoneBaselines: { ...(latest.zoneBaselines ?? {}), [zoneId]: {} },
       zones: [...(latest.zones ?? []).filter((z) => z.zoneId !== zoneId), binding],
     };
   });

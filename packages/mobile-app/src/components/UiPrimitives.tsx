@@ -38,6 +38,7 @@ export function IconLabel({
   text,
   textStyle,
   containerStyle,
+  gap = 6,
   numberOfLines = 1,
 }: {
   icon: MaterialIconName;
@@ -46,12 +47,13 @@ export function IconLabel({
   text: string;
   textStyle?: StyleProp<TextStyle>;
   containerStyle?: StyleProp<ViewStyle>;
+  gap?: number;
   numberOfLines?: number;
 }) {
   return (
-    <View style={[styles.inlineRow, containerStyle]}>
+    <View style={[styles.inlineRow, gap !== 6 ? { gap } : undefined, containerStyle]}>
       <MaterialIcons name={icon} size={iconSize} color={iconColor} />
-      <Text style={textStyle} numberOfLines={numberOfLines}>
+      <Text style={[textStyle, { flexShrink: 1 }]} numberOfLines={numberOfLines}>
         {text}
       </Text>
     </View>

@@ -70,27 +70,33 @@ import {
 } from './mobile-drive-api';
 import {
   activateAndroidZone,
+  buildSuggestedSubfolderName,
   discoverAndroidZones,
   joinOrCreateAndroidZone,
   leaveAndroidZone,
   pickAndSwitchAndroidSyncFolder,
+  pickSafFolderWithInspection,
   probeAndroidLanPeers,
   removeAndroidZoneDevices,
   renameAndroidZone,
   resolveAndroidZoneSafetyAlert as resolveSafetyAlertCore,
   voteDeleteAndroidZone,
+  type MobileExistingFolderStrategy,
 } from './mobile-zones-service';
 
 export {
   activateAndroidZone,
+  buildSuggestedSubfolderName,
   discoverAndroidZones,
   joinOrCreateAndroidZone,
   leaveAndroidZone,
   pickAndSwitchAndroidSyncFolder,
+  pickSafFolderWithInspection,
   probeAndroidLanPeers,
   removeAndroidZoneDevices,
   renameAndroidZone,
   voteDeleteAndroidZone,
+  type MobileExistingFolderStrategy,
 };
 
 function makeProgress(

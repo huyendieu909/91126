@@ -301,7 +301,7 @@ export function SettingsModal({
               icon="link"
               iconSize={16}
               iconColor="#ffffff"
-              text={authLoading ? 'Đang lấy khóa từ PC...' : 'Nhận khóa Google & Telegram từ PC'}
+              text={authLoading ? 'Đang lấy khóa từ PC...' : 'Nhận khóa từ PC'}
               textStyle={styles.primaryBtnText}
             />
           </TouchableOpacity>
@@ -326,7 +326,7 @@ export function SettingsModal({
                 icon="save"
                 iconSize={15}
                 iconColor="#ffffff"
-                text="Lưu địa chỉ PC"
+                text="Lưu"
                 textStyle={styles.primaryBtnText}
               />
             </TouchableOpacity>
@@ -355,12 +355,12 @@ export function SettingsModal({
                 />
                 <Text style={styles.transferStatusTitle} numberOfLines={1}>
                   {state.lastTransferStatus?.activeTransport === 'LAN'
-                    ? 'Đang dùng mạng LAN nội bộ'
+                    ? 'Đang dùng LAN'
                     : state.lastTransferStatus?.activeTransport === 'MIXED'
-                      ? 'Kết hợp LAN & Drive'
+                      ? 'LAN + Drive'
                       : transferMode === 'LAN_ONLY'
-                        ? 'Chỉ mạng LAN (chờ thiết bị)'
-                        : 'Đang dùng Google Drive'}
+                        ? 'Chỉ LAN (chờ PC)'
+                        : 'Đang dùng Drive'}
                 </Text>
               </View>
               <TouchableOpacity
@@ -372,7 +372,7 @@ export function SettingsModal({
                   icon="search"
                   iconSize={13}
                   iconColor="#e2e8f0"
-                  text={probingLan ? 'Đang dò...' : 'Kiểm tra LAN'}
+                  text={probingLan ? 'Đang dò...' : 'Dò LAN'}
                   textStyle={styles.miniChipText}
                 />
               </TouchableOpacity>
@@ -394,10 +394,10 @@ export function SettingsModal({
             )}
 
             <Text style={[styles.label, { marginTop: 12 }]}>Chế độ truyền tải file</Text>
-            <View style={styles.rowGap}>
+            <View style={[styles.rowGap, { gap: 8 }]}>
               {(
                 [
-                  ['AUTO', 'bolt', 'Ưu tiên LAN'],
+                  ['AUTO', 'bolt', 'Tự động'],
                   ['LAN_ONLY', 'home', 'Chỉ LAN'],
                   ['CLOUD_ONLY', 'cloud', 'Chỉ Cloud'],
                 ] as const
@@ -420,6 +420,7 @@ export function SettingsModal({
                       icon={modeIcon}
                       iconSize={13}
                       iconColor={active ? '#ffffff' : '#cbd5e1'}
+                      gap={4}
                       text={label}
                       textStyle={[
                         styles.transferModeChipText,
@@ -579,7 +580,7 @@ export function SettingsModal({
                 icon="save"
                 iconSize={15}
                 iconColor="#ffffff"
-                text="Lưu cài đặt"
+                text="Lưu"
                 textStyle={styles.primaryBtnText}
               />
             </TouchableOpacity>
@@ -630,7 +631,7 @@ export function SettingsModal({
                 icon="save"
                 iconSize={15}
                 iconColor="#ffffff"
-                text="Lưu thay đổi"
+                text="Lưu"
                 textStyle={styles.primaryBtnText}
               />
             </TouchableOpacity>
