@@ -2,19 +2,53 @@
   "expo": {
     "name": "FolderSync",
     "slug": "foldersync",
-    "version": "0.1.0",
+    "scheme": "com.foldersync.app",
+    "version": "0.1.2",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
+    "icon": "./assets/icon.png",
     "android": {
       "package": "com.foldersync.app",
+      "versionCode": 3,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#020617"
+      },
       "permissions": [
-        "READ_EXTERNAL_STORAGE",
-        "WRITE_EXTERNAL_STORAGE",
-        "INTERNET"
+        "INTERNET",
+        "ACCESS_NETWORK_STATE",
+        "RECEIVE_BOOT_COMPLETED",
+        "WAKE_LOCK"
       ]
     },
     "plugins": [
-      "expo-status-bar"
-    ]
+      "expo-status-bar",
+      "expo-web-browser",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 180,
+          "backgroundColor": "#020617"
+        }
+      ],
+      "expo-background-task",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true,
+            "enableMinifyInReleaseBuilds": false,
+            "extraProguardRules": "-keep class expo.modules.ExpoModulesPackageList { *; }\n-keep class expo.modules.filesystem.** { *; }"
+          }
+        }
+      ]
+    ],
+    "extra": {
+      "googleAndroidClientId": "270349985419-ua2nf85t8n7dvbvfgthdrfququ7qt1in.apps.googleusercontent.com",
+      "eas": {
+        "projectId": "18244962-f6b0-4c08-ba33-d14c8a92128d"
+      }
+    }
   }
 }

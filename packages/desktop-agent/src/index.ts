@@ -3,7 +3,7 @@
  * Khởi tạo toàn bộ các dịch vụ đồng bộ, bộ theo dõi thư mục, bot Telegram và HTTP/WS server.
  */
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ConfigService } from './services/config-service.js';
 import { FolderService } from './services/folder-service.js';
 import { FileIndexer } from './services/file-indexer.js';
@@ -30,7 +30,7 @@ export * from './server.js';
 export function startAgentServer(options?: {
   port?: number;
   customConfigPath?: string;
-}): void {
+}): { stop: () => Promise<void> } {
   const port = options?.port ?? Number(process.env.PORT || 8384);
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const staticWebDir = path.resolve(__dirname, '../../web-ui/dist');
@@ -74,14 +74,41 @@ export function startAgentServer(options?: {
   server.listen(port, () => {
     console.log(`[FolderSync Agent] Running on http://localhost:${port}`);
   });
+
+  let stopping = false;
+  const stop = async (): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
+    syncCoordinator.dispose();
+    telegramService.stop();
+    await folderWatcher.stop().catch(() => undefined);
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 5000);
+      server.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  };
+
+  return { stop };
 }
 
-// Chỉ tự động chạy server khi file này được thực thi trực tiếp (tránh chạy ngoài ý muốn khi import trong test)
+// Chỉ tự động chạy server khi file này được thực thi trực tiếp (hỗ trợ cả Linux/macOS và Windows)
+const entryPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const normalizedEntry = entryPath.replace(/\\/g, '/');
 const isMainModule =
-  import.meta.url === `file://${process.argv[1]}` ||
-  process.argv[1]?.endsWith('desktop-agent/src/index.ts') ||
-  process.argv[1]?.endsWith('desktop-agent/dist/index.js');
+  Boolean(entryPath) &&
+  (import.meta.url === pathToFileURL(entryPath).href ||
+    normalizedEntry.endsWith('/desktop-agent/src/index.ts') ||
+    normalizedEntry.endsWith('/desktop-agent/dist/index.js'));
 
 if (isMainModule) {
-  startAgentServer();
+  const { stop } = startAgentServer();
+  const handleSignal = (signal: string) => {
+    console.log(`[FolderSync Agent] Received ${signal}, shutting down...`);
+    void stop().finally(() => process.exit(0));
+  };
+  process.once('SIGINT', () => handleSignal('SIGINT'));
+  process.once('SIGTERM', () => handleSignal('SIGTERM'));
 }

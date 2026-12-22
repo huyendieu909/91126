@@ -4,12 +4,14 @@ import {
   shouldIgnoreSyncEntryName,
   shouldIgnoreSyncRelativePath,
   SYNC_TMP_DIR_NAME,
+  SYNC_TRASH_DIR_NAME,
   UNSYNCED_BACKUP_DIR_NAME,
 } from '../src/index.js';
 
 describe('sync-ignore constants & helpers', () => {
   it('identifies internal FolderSync artifact directories accurately', () => {
     expect(isInternalSyncArtifactName(SYNC_TMP_DIR_NAME)).toBe(true);
+    expect(isInternalSyncArtifactName(SYNC_TRASH_DIR_NAME)).toBe(true);
     expect(isInternalSyncArtifactName(UNSYNCED_BACKUP_DIR_NAME)).toBe(true);
     expect(isInternalSyncArtifactName('notes')).toBe(false);
     expect(isInternalSyncArtifactName('.git')).toBe(false);
@@ -27,6 +29,7 @@ describe('sync-ignore constants & helpers', () => {
       'desktop.ini',
       '.git',
       '.sync_tmp',
+      '.sync_trash',
       '.unsynced_local_backup',
       '.~lock.doc.odt#',
       '~$sheet.xlsx',
@@ -48,6 +51,7 @@ describe('sync-ignore constants & helpers', () => {
   it('filters relative paths across parent segments while preserving valid sync files', () => {
     expect(shouldIgnoreSyncRelativePath('')).toBe(true);
     expect(shouldIgnoreSyncRelativePath('.sync_tmp/dl_1.tmp')).toBe(true);
+    expect(shouldIgnoreSyncRelativePath('.sync_trash/2026-12-21/a.jpg')).toBe(true);
     expect(shouldIgnoreSyncRelativePath('.unsynced_local_backup/2026/a.txt')).toBe(true);
     expect(shouldIgnoreSyncRelativePath('.git/config')).toBe(true);
     expect(shouldIgnoreSyncRelativePath('list-file.md')).toBe(true);

@@ -400,10 +400,10 @@ export function diffListFiles(
 
     // Trường hợp 4: Local đánh dấu DELETED, Remote vẫn ACTIVE
     if (local.status === 'DELETED' && remote.status === 'ACTIVE') {
-      const localTime = Date.parse(local.modifiedAt) || 0;
-      const remoteTime = Date.parse(remote.modifiedAt) || 0;
-      // Chỉ lan truyền lệnh xóa lên Cloud nếu Remote chưa đổi so với baseline hoặc lệnh xóa mới hơn
-      if ((baseHash && remote.sha256 === baseHash) || localTime >= remoteTime) {
+      // Chỉ lan truyền lệnh xóa lên Cloud khi máy này thực sự từng giữ đúng phiên bản file đó ở lần sync gần nhất (có baseHash khớp).
+      // Nếu không có baseHash (chỉ là tombstone lịch sử còn sót từ lần xóa trước) hoặc Remote có hash mới khác baseline,
+      // luôn ưu tiên bảo toàn dữ liệu bằng cách tải bản ACTIVE từ Cloud về (bất kể mtime cũ hay mới).
+      if (baseHash && remote.sha256 === baseHash) {
         toMarkDeletedRemotely.push(local);
       } else {
         toDownload.push(remote);

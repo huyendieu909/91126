@@ -110,13 +110,18 @@ File `list-file.md` được lưu cả ở thư mục đồng bộ nội bộ l�
 │   │       ├── App.tsx
 │   │       ├── components/           # OnboardingView, FolderBrowserModal, SyncZonesPanel, ListFileTable...
 │   │       └── services/api.ts
-│   └── mobile-app/                   # Ứng dụng Android React Native (Expo SDK 58)
-│       ├── App.tsx                   # Zone Pills, File Manager, In-App Viewer, Messenger Upload, Dual-Bar
-│       └── src/
-│           ├── services/android-sync-engine.ts # Đồng bộ trực tiếp Drive/Telegram + Dual-Bar Progress
-│           └── storage/
-│               ├── mobile-config.ts  # Lưu cấu hình + Auto RefreshToken 4G/5G + PC 1-Tap Bridge
-│               └── platform-fs.ts    # Adapter SAF (Android)
+│   │   └── mobile-app/                   # Ứng dụng Android React Native (Expo SDK 58)
+│   │       ├── App.tsx                   # Màn hình chính: Zone Pills, File Explorer, Dual-Bar Progress
+│   │       └── src/
+│   │           ├── styles.ts             # StyleSheet tập trung cho toàn bộ Mobile UI
+│   │           ├── components/           # UiPrimitives, ZonesModal, SettingsModal, FileModals
+│   │           ├── services/
+│   │           │   ├── android-sync-engine.ts # Chu kỳ đồng bộ 2 chiều LAN/Drive & Dual-Bar
+│   │           │   ├── mobile-drive-api.ts    # Client Google Drive REST/Multipart & Telegram
+│   │           │   └── mobile-zones-service.ts # Quản lý Zone, quorum xóa, LAN probe & Safety resolve
+│   │           └── storage/
+│   │               ├── mobile-config.ts  # Lưu cấu hình + Auto RefreshToken 4G/5G + PC 1-Tap Bridge
+│   │               └── platform-fs.ts    # Adapter SAF (Android)
 ```
 
 ---

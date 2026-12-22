@@ -4,13 +4,14 @@
 1. Always address the user as "ck" and refer to yourself as "vk".
 2. Always explain the issue first, and only make any changes after receiving explicit approval (Exception: if ck's prompt contains "llrs" — "làm luôn review sau" — execute the changes immediately without waiting for approval).
 3. Luôn cập nhật docs và code song song.  
+4. Mỗi lần build APK/AAB cho `mobile-app` phải nâng `expo.version` và `expo.android.versionCode` (đã gắn tự động qua `scripts/bump-mobile-version.mjs` trong `build:apk` và `build:aab`).
 
 ## Repo overview
 - pnpm monorepo (`pnpm-workspace.yaml`), Node/TS (ESM). Main packages:
-  - `packages/shared` (`@foldersync/shared`): sync domain types, `list-file.md`/zones registry codec (`list-file-codec.ts`), diff logic, shared ignore constants/helpers (`sync-ignore.ts`), and dual-bar progress tracker (`sync-progress.ts`). Built to `dist/` and consumed by other packages.
+  - `packages/shared` (`@foldersync/shared`): sync domain types, `list-file.md`/zones registry codec (`list-file-codec.ts`), diff logic, shared sync protocol helpers (`sync-protocol.ts`), shared ignore constants/helpers (`sync-ignore.ts`), and dual-bar progress tracker (`sync-progress.ts`). Built to `dist/` and consumed by other packages.
   - `packages/desktop-agent` (`@foldersync/desktop-agent`): core PC agent/server (HTTP+WS), Google Drive/Telegram integration, folder watching/indexing, and sync orchestration. Serves static Web UI from `packages/web-ui/dist` when present.
   - `packages/web-ui` (`@foldersync/web-ui`): React/Vite dashboard (port 8384 via agent).
-  - `packages/mobile-app` (`@foldersync/mobile-app`): Expo/React Native (SDK 58) app with separate Android sync engine (`src/services/android-sync-engine.ts`) and SAF storage adapter (`src/storage/platform-fs.ts`).
+  - `packages/mobile-app` (`@foldersync/mobile-app`): Expo/React Native (SDK 58) app with modular Android sync engine (`src/services/android-sync-engine.ts`, `mobile-drive-api.ts`, `mobile-zones-service.ts`), UI modals/styles (`src/styles.ts`, `src/components/*`), and SAF storage adapter (`src/storage/platform-fs.ts`).
 - Canonical architecture/behavior docs: `docs/system-architecture.md`, `docs/implementation_plan.md`, phase docs in `docs/`.
 
 ## Commands (verified)
@@ -19,6 +20,8 @@
 - Run desktop agent (serves API + built Web UI): `pnpm start` (or `pnpm --filter @foldersync/desktop-agent start` after build). Dev: `pnpm dev`.
 - Second local PC node for multi-device testing: `pnpm dev:node2` (default port 8385, separate config at `~/.foldersync/desktop-agent-node2/config.json`, sync dir `/tmp/foldersync-pc-node2` unless env overridden).
 - Real Android dev client (Expo Go SDK 58): `pnpm mobile`.
+- Export Android production bundle check: `pnpm mobile:export:android` (or `pnpm --filter @foldersync/mobile-app run build:apk` with EAS CLI for standalone `.apk`).
+- Linux background service (`systemd --user`): `pnpm service:install:linux` / `pnpm service:uninstall:linux` (Windows: `scripts/install-windows-startup.ps1`). See `docs/production-deployment.md`.
 - Tests (all): `pnpm test` (`pnpm -r test`; `web-ui`/`mobile-app` scripts are placeholders that echo, so real tests are in `shared` and `desktop-agent`).
 - Focused tests: `pnpm --filter @foldersync/shared test`, `pnpm --filter @foldersync/desktop-agent test`, or run a single file with Vitest from package dir, e.g. `pnpm --filter @foldersync/desktop-agent exec vitest run test/sync-coordinator.test.ts`.
 

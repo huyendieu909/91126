@@ -163,3 +163,19 @@
 - [x] **Task 6.15**: Vá toàn bộ lỗi code review (`code_review.md`) & 3 lỗi thực tế trên Mobile (C1 conflict check `POST /api/lan/file`, C2 chặn vòng lặp `LAN_ONLY`, C3 giữ baseline khi lỗi SAF, S1 mã PIN 6 số + khóa CORS loopback, H1-H3 idle timeout/safety pause/ignore guard, M1-M7 cache/mutex/streaming upload/`resetTransfer`, giữ nguyên tên file upload, auto-refresh thành viên vùng & chặn mở file chưa tải về máy)
 - [x] **Task 6.16**: Bảo vệ đầy bộ nhớ cục bộ (`LOW_DISK_SPACE`), Auto-Resume khi giải phóng dung lượng, HTTP `507` trên LAN, dọn rác `.tmp` và nhận diện đầy quota Google Drive (`storageQuotaExceeded`) trên cả Shared, Desktop Agent, Web UI & Mobile App + unit/integration tests + docs
 - [x] **Task 6.17**: Lưu nhánh `legacy/mobile-web-sim` và gỡ bỏ toàn bộ code Android Web Simulator (`vite.mobile.config.ts`, `web-sim/`, `isWebSimulator()`) để giữ `@foldersync/mobile-app` thuần Expo Android (giữ nguyên Web Dashboard PC)
+
+---
+
+## Phase 7: Tối Ưu Mã Nguồn & Cải Tiến Giai Đoạn Mới
+> 📄 **Tài liệu chi tiết giai đoạn này**: [docs/phase-7-mobile-optimization.md](file:///home/quyhx/Downloads/tmp/91126/docs/phase-7-mobile-optimization.md)
+
+- [x] **Task 7.1**: Tối ưu & cắt giảm tối đa mã nguồn `mobile-app` (gỡ dead code/deps, gom logic giao thức chung vào `@foldersync/shared`, tách `mobile-drive-api.ts`, `mobile-zones-service.ts`, `styles.ts`, `UiPrimitives.tsx`, các modal khỏi `App.tsx`)
+- [x] **Task 7.2**: Chuyển màn hình chính Mobile sang 1 `FlatList` cuộn toàn trang (giữ cố định Header + Zone Pills, Card TỆP không bị che trên màn hình nhỏ), đồng thời làm gọn Card Vùng và bổ sung thu gọn/đóng nhanh banner thông báo
+- [x] **Task 7.3**: Bổ sung điều hướng nhanh cho danh sách tệp dài trên Mobile (cụm FAB `🔄` + `↑` ở góc dưới phải, chạm Header/pill về đầu trang, và thanh công cụ Card TỆP dính nổi khi cuộn qua Card Vùng)
+- [x] **Task 7.4**: Chuẩn bị Production & Đóng gói thành phẩm (`app.json` với `usesCleartextTraffic`, `enableMinifyInReleaseBuilds: false`, `expo-splash-screen`, `eas.json`, `metro.config.js`, bộ icon/splash, bỏ IP dev hardcode, Background Sync Android safe-load có bật/tắt & chọn chu kỳ trong Cài đặt, `AppErrorBoundary`, vá Windows entry + graceful shutdown ở `desktop-agent`, script `systemd`/Windows startup & `docs/production-deployment.md`)
+- [x] **Task 7.5**: Nâng cấp đăng nhập Google trên Mobile sang chuẩn Android Native PKCE 1-chạm (`expo-web-browser` + `scheme: "com.foldersync.app"`, bỏ copy/paste link callback thủ công và không cần `client_secret` cho Android Client)
+- [x] **Task 7.6**: Thiết kế lại nút Cài đặt thành 2 vòng tròn rỗng + Menu Popup ngữ cảnh chia 5 mục cài đặt riêng biệt, đồng thời chuẩn hóa toàn bộ icon ứng dụng Mobile sang Material Vector Icons (`@expo/vector-icons` + `expo-font`)
+- [x] **Task 7.7**: Vá lỗi race condition tạo thư mục con SAF gây nhân bản `dir (1)` trên Android (`createKeyedSingleFlight` + `createKeyedMutex`) và tách hàng đợi batch theo vùng trong `TelegramService` để không ghim nhầm số Revision giữa các vùng + unit tests & docs
+- [x] **Task 7.8**: Tự động nâng `expo.version` và `expo.android.versionCode` mỗi khi chạy `build:apk` / `build:aab` (`scripts/bump-mobile-version.mjs`), hiển thị phiên bản trong Cài đặt chung & lưu quy tắc vào `AGENTS.md`
+- [x] **Task 7.9**: Vá lỗi `diffListFiles` (bỏ `localTime >= remoteTime` ở Trường hợp 4 để tombstone cũ không xóa nhầm file có `mtime` cũ) và bổ sung thùng rác an toàn `.sync_trash/` cho `DELETE_LOCAL` trên Desktop Agent + unit/integration tests
+- [x] **Task 7.10**: Thiết kế luồng Onboarding 2 bước bắt buộc trên Mobile (`Đăng nhập Google` → `Chọn vùng & thư mục`) và hộp thoại cảnh báo khi thư mục SAF đã có sẵn dữ liệu (`Tạo thư mục con riêng` / `Gộp chung` / `Chọn thư mục khác`)

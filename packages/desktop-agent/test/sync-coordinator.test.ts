@@ -1439,4 +1439,38 @@ describe('Phase 4: Multi-Device SyncCoordinator (list-file.md + Cloud + Telegram
       sharedCloud.downloadFile = origDownload;
     }
   });
+
+  it('Task 7.9: moves remotely deleted local files into .sync_trash instead of permanent deletion and never re-uploads them', async () => {
+    const filePathA = path.join(nodeA.syncDir, 'sub', 'keep-safe.jpg');
+    await fs.mkdir(path.dirname(filePathA), { recursive: true });
+    await fs.writeFile(filePathA, 'important-photo-bytes', 'utf-8');
+
+    await nodeA.coordinator.syncNow('TRASH_A_UP');
+    await nodeB.coordinator.syncNow('TRASH_B_DOWN');
+
+    const filePathB = path.join(nodeB.syncDir, 'sub', 'keep-safe.jpg');
+    expect(await fs.readFile(filePathB, 'utf-8')).toBe('important-photo-bytes');
+
+    // Node A xóa file và đồng bộ lệnh xóa lên Cloud
+    await fs.rm(filePathA);
+    await nodeA.coordinator.syncNow('TRASH_A_DEL');
+
+    // Node B đồng bộ nhận lệnh xóa -> file biến mất khỏi vị trí gốc nhưng có bản dự phòng trong .sync_trash/
+    const resB = await nodeB.coordinator.syncNow('TRASH_B_DEL');
+    expect(resB?.deletedLocallyCount).toBe(1);
+    await expect(fs.access(filePathB)).rejects.toThrow();
+
+    const dayFolder = new Date().toISOString().slice(0, 10);
+    const trashSubDir = path.join(nodeB.syncDir, '.sync_trash', dayFolder, 'sub');
+    const trashFiles = await fs.readdir(trashSubDir);
+    expect(trashFiles.some((f) => f.endsWith('_keep-safe.jpg'))).toBe(true);
+    const trashedName = trashFiles.find((f) => f.endsWith('_keep-safe.jpg'))!;
+    expect(await fs.readFile(path.join(trashSubDir, trashedName), 'utf-8')).toBe(
+      'important-photo-bytes',
+    );
+
+    // Lần sync tiếp theo của Node B không được đẩy ngược file trong .sync_trash/ lên Cloud
+    const resB2 = await nodeB.coordinator.syncNow('TRASH_B_VERIFY_IGNORED');
+    expect(resB2?.uploadedCount).toBe(0);
+  });
 });
