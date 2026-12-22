@@ -67,3 +67,12 @@
 - **Task 7.8 — Tự Động Nâng Phiên Bản Khi Build APK/AAB & Hiển Thị Phiên Bản Trong App**:
   - Thêm `scripts/bump-mobile-version.mjs` (hỗ trợ `patch`/`minor`/`major` và `--dry-run`) đồng bộ tăng `expo.version`, `expo.android.versionCode` trong `app.json` và `version` trong `packages/mobile-app/package.json`.
   - Gắn tự động vào script `build:apk` và `build:aab` (kèm lệnh `version:bump`), bổ sung hiển thị `Phiên bản: v{version} (build {versionCode})` trong mục **Thiết bị & Cài đặt chung** (`SettingsModal.tsx`), và ghi thành quy tắc cố định trong `AGENTS.md`.
+
+- **Task 7.9 — Vá Lỗi Mất File Do Tombstone Cũ (`diffListFiles`) & Thùng Rác An Toàn `.sync_trash/`**:
+  - Sửa `diffListFiles` (`packages/shared/src/list-file-codec.ts`) ở Trường hợp 4 (`local.status === 'DELETED' && remote.status === 'ACTIVE'`): bỏ phép so sánh `|| localTime >= remoteTime`; chỉ cho phép lan truyền lệnh xóa khi `baseHash` khớp `remote.sha256`. Nếu `!baseHash` hoặc hash Cloud khác baseline, luôn ưu tiên tải bản `ACTIVE` về bảo toàn dữ liệu (tránh tombstone cũ xóa nhầm file vừa khôi phục có `mtime` cũ).
+  - Bổ sung `SYNC_TRASH_DIR_NAME = '.sync_trash'` vào `sync-ignore.ts` và cập nhật `SyncCoordinator` (`sync-coordinator.ts`) di chuyển file bị xóa từ xa (`DELETE_LOCAL`) vào `.sync_trash/<YYYY-MM-DD>/` (tự dọn sau 7 ngày, xóa thẳng khi ổ sắp đầy).
+
+- **Task 7.10 — Onboarding 2 Bước Bắt Buộc & Cảnh Báo Thư Mục SAF Có Sẵn Dữ Liệu**:
+  - Bổ sung `OnboardingFlow.tsx` bắt buộc người dùng đi đúng thứ tự: **Bước 1 (Đăng nhập Google / nhận khóa PC)** → **Bước 2 (Tự tải danh sách vùng từ Drive, chọn vùng hoặc tạo vùng mới + chọn thư mục SAF)** trước khi vào màn hình chính.
+  - Bổ sung kiểm tra dữ liệu sẵn có trên SAF (`inspectSafDirectoryExistingFiles`, `pickSafFolderWithInspection`) và hộp thoại `ExistingFolderDataModal` (`FileModals.tsx`) với 3 lựa chọn khi thư mục đã có sẵn tệp: **Tạo thư mục con riêng (`FolderSync_<vùng>`)**, **Gộp chung (`MERGE_ALL`)**, hoặc **Chọn thư mục khác**.
+  - Căn giữa dọc các modal ngắn (`modalScroll` `flexGrow: 0`), thêm `flexShrink: 1` cho `IconLabel` và rút gọn nhãn các nút/chip để không bị tràn sát lề trên màn hình nhỏ.
