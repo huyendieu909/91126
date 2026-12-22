@@ -432,4 +432,95 @@ describe('ListFileCodec (serialize, parse & diff)', () => {
       },
     ]);
   });
+
+  it('Task 7.9: never lets stale local DELETED tombstone without matching baseHash delete a newly restored file with older mtime', () => {
+    const localEntries: FileIndexEntry[] = [
+      {
+        relativePath: '1000049169.jpg',
+        sha256: '-',
+        size: 0,
+        modifiedAt: '2026-12-21T04:33:31.207Z',
+        status: 'DELETED',
+        updatedBy: 'quyhx',
+        driveFileId: '-',
+      },
+    ];
+
+    const remoteDoc: ListFileDocument = {
+      lastUpdatedAt: '2026-12-21T08:00:29.991Z',
+      updatedByDevice: 'quyhx',
+      revision: 56,
+      entries: [
+        {
+          relativePath: '1000049169.jpg',
+          sha256: 'hash_photo_9169',
+          size: 963153,
+          modifiedAt: '2026-11-26T10:41:33.828Z', // Older EXIF/Linux mv mtime
+          status: 'ACTIVE',
+          updatedBy: 'quyhx',
+          driveFileId: 'drive_9169',
+          syncedDevices: ['quyhx'],
+        },
+      ],
+    };
+
+    // Máy Iqoo không có baseHash cho 1000049169.jpg vì trước đó đã đồng bộ xóa xong rồi
+    const diff = diffListFiles(localEntries, remoteDoc, {});
+    expect(diff.toMarkDeletedRemotely).toEqual([]);
+    expect(diff.toDownload.map((e) => e.relativePath)).toEqual(['1000049169.jpg']);
+  });
+
+  it('Task 7.9: Case 4 propagates DELETED only when baseHash matches remote sha256, otherwise downloads newer remote file', () => {
+    const localDeleted: FileIndexEntry[] = [
+      {
+        relativePath: 'matching.txt',
+        sha256: '-',
+        size: 0,
+        modifiedAt: '2026-12-21T04:33:31Z',
+        status: 'DELETED',
+        updatedBy: 'PC-A',
+        driveFileId: '-',
+      },
+      {
+        relativePath: 'updated-remotely.txt',
+        sha256: '-',
+        size: 0,
+        modifiedAt: '2026-12-21T04:33:31Z',
+        status: 'DELETED',
+        updatedBy: 'PC-A',
+        driveFileId: '-',
+      },
+    ];
+    const remoteDoc: ListFileDocument = {
+      lastUpdatedAt: '2026-12-21T05:00:00Z',
+      updatedByDevice: 'PC-B',
+      revision: 10,
+      entries: [
+        {
+          relativePath: 'matching.txt',
+          sha256: 'hash_v1',
+          size: 10,
+          modifiedAt: '2026-12-21T05:00:00Z',
+          status: 'ACTIVE',
+          updatedBy: 'PC-B',
+          driveFileId: 'd1',
+        },
+        {
+          relativePath: 'updated-remotely.txt',
+          sha256: 'hash_v2',
+          size: 20,
+          modifiedAt: '2026-12-20T01:00:00Z',
+          status: 'ACTIVE',
+          updatedBy: 'PC-B',
+          driveFileId: 'd2',
+        },
+      ],
+    };
+    const diff = diffListFiles(localDeleted, remoteDoc, {
+      'matching.txt': 'hash_v1',
+      'updated-remotely.txt': 'hash_v1',
+    });
+    expect(diff.toMarkDeletedRemotely.map((e) => e.relativePath)).toEqual(['matching.txt']);
+    expect(diff.toDownload.map((e) => e.relativePath)).toEqual(['updated-remotely.txt']);
+  });
 });

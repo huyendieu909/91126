@@ -17,6 +17,7 @@ import {
   DISK_SAFETY_MARGIN_BYTES,
   LIST_FILE_NAME,
   SYNC_TMP_DIR_NAME,
+  SYNC_TRASH_DIR_NAME,
   SyncProgressTracker,
   buildZoneSafetyAlertMessage,
   calculateRequiredDownloadBytes,
@@ -2817,8 +2818,13 @@ export class SyncCoordinator extends EventEmitter {
     // 4B. Delete local files marked DELETED on remote FIRST to free disk space before downloading new files
     for (const remoteDel of diff.toDeleteLocally) {
       const targetFullPath = path.join(syncFolderPath, ...remoteDel.relativePath.split('/'));
+      let movedToTrash = false;
       await this.folderWatcher.withWriteLock(remoteDel.relativePath, async () => {
-        await fs.rm(targetFullPath, { force: true });
+        movedToTrash = await this.moveFileToSafeTrash(
+          syncFolderPath,
+          remoteDel.relativePath,
+          targetFullPath,
+        );
       });
       const nextDelSynced = Array.from(
         new Set([...(remoteDel.syncedDevices ?? [remoteDel.updatedBy]), deviceName]),
@@ -2838,7 +2844,7 @@ export class SyncCoordinator extends EventEmitter {
       this.appendLog(
         'INFO',
         'DELETE_LOCAL',
-        `Đã xóa file nội bộ "${remoteDel.relativePath}" (theo lệnh xóa từ ${remoteDel.updatedBy}).`,
+        `Đã xóa file nội bộ "${remoteDel.relativePath}" (theo lệnh xóa từ ${remoteDel.updatedBy})${movedToTrash ? ' (đã lưu bản dự phòng tại .sync_trash/)' : ''}.`,
       );
     }
 
@@ -3777,6 +3783,59 @@ export class SyncCoordinator extends EventEmitter {
     } catch (err) {
       await fs.rm(tmpFilePath, { force: true }).catch(() => undefined);
       throw err;
+    }
+  }
+
+  /** Di chuyển file bị xóa từ xa sang `.sync_trash/<YYYY-MM-DD>/` để bảo vệ khôi phục; xóa thẳng nếu ổ đĩa đang sắp đầy. */
+  private async moveFileToSafeTrash(
+    syncFolderPath: string,
+    relativePath: string,
+    targetFullPath: string,
+  ): Promise<boolean> {
+    try {
+      await fs.stat(targetFullPath);
+    } catch {
+      return false;
+    }
+
+    const freeBytes = await this.getFreeDiskBytes(syncFolderPath);
+    if (freeBytes !== null && freeBytes < this.diskSafetyMarginBytes * 2) {
+      await fs.rm(targetFullPath, { force: true }).catch(() => undefined);
+      return false;
+    }
+
+    const dayFolder = new Date().toISOString().slice(0, 10);
+    const normalizedParts = relativePath.replace(/\\/g, '/').split('/').filter(Boolean);
+    const baseName = normalizedParts.pop() || 'deleted-file';
+    const trashDir = path.join(syncFolderPath, SYNC_TRASH_DIR_NAME, dayFolder, ...normalizedParts);
+    const trashDestPath = path.join(trashDir, `${Date.now()}_${baseName}`);
+
+    try {
+      await fs.mkdir(trashDir, { recursive: true });
+      await fs.rename(targetFullPath, trashDestPath);
+      void this.pruneOldSyncTrash(syncFolderPath);
+      return true;
+    } catch {
+      await fs.rm(targetFullPath, { force: true }).catch(() => undefined);
+      return false;
+    }
+  }
+
+  /** Tự động dọn các thư mục ngày cũ hơn 7 ngày trong `.sync_trash/` để tránh phình dung lượng. */
+  private async pruneOldSyncTrash(syncFolderPath: string): Promise<void> {
+    try {
+      const trashRoot = path.join(syncFolderPath, SYNC_TRASH_DIR_NAME);
+      const entries = await fs.readdir(trashRoot, { withFileTypes: true });
+      const cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/.test(entry.name)) continue;
+        const parsedMs = Date.parse(`${entry.name}T00:00:00.000Z`);
+        if (!Number.isNaN(parsedMs) && parsedMs < cutoffMs) {
+          await fs.rm(path.join(trashRoot, entry.name), { recursive: true, force: true }).catch(() => undefined);
+        }
+      }
+    } catch {
+      // Bỏ qua lỗi dọn trash nền
     }
   }
 
