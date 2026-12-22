@@ -74,7 +74,7 @@ File `list-file.md` được lưu cả ở thư mục đồng bộ nội bộ l�
 
 ---
 
-> 📌 **Ghi chú**: Đây là bản thiết kế nền tảng ban đầu. Chi tiết kiến trúc mới nhất (Multi-Zone Sync, Trạm Trung Chuyển Tự Hủy, Mobile Expo SDK 58, Dual-Bar Progress) được cập nhật đầy đủ tại [`docs/system-architecture.md`](./system-architecture.md) và [`docs/phase-6-progress-and-dx.md`](./phase-6-progress-and-dx.md).
+> 📌 **Ghi chú**: Đây là bản thiết kế nền tảng ban đầu. Chi tiết kiến trúc mới nhất (Multi-Zone Sync, Trạm Trung Chuyển Tự Hủy, LAN Direct, Mobile APK Expo SDK 58, Dual-Bar Progress, Onboarding 2 bước & Safety Guards) được cập nhật đầy đủ tại [`docs/system-architecture.md`](./system-architecture.md), [`docs/phase-7-mobile-optimization.md`](./phase-7-mobile-optimization.md) và [`docs/production-deployment.md`](./production-deployment.md).
 
 ## 4. Cấu Trúc Thư Mục Dự Án Monorepo (`pnpm`)
 
@@ -83,19 +83,24 @@ File `list-file.md` được lưu cả ở thư mục đồng bộ nội bộ l�
 ├── docs/
 │   ├── implementation_plan.md
 │   ├── system-architecture.md
+│   ├── phase-7-mobile-optimization.md
+│   ├── production-deployment.md
 │   └── task.md
+├── scripts/                          # Script autostart Linux/Windows & bump-mobile-version.mjs
 ├── package.json
 ├── pnpm-workspace.yaml
 ├── packages/
-│   ├── shared/                       # Logic xử lý list-file.md, sync-ignore & Dual-Bar Progress
+│   ├── shared/                       # Logic xử lý list-file.md, sync-ignore, sync-safety, sync-protocol & Dual-Bar
 │   │   └── src/
 │   │       ├── types.ts              # AppConfig, ListFileDocument, SyncProgress, SyncZoneMetadata
 │   │       ├── list-file-codec.ts    # Bộ đọc (parse) & tạo (serialize) list-file.md + zones-registry
-│   │       ├── sync-ignore.ts        # Hằng số & bộ lọc bỏ qua file tạm/hệ thống dùng chung
+│   │       ├── sync-ignore.ts        # Hằng số & bộ lọc bỏ qua file tạm/hệ thống (.sync_tmp, .sync_trash)
+│   │       ├── sync-safety.ts        # Ngưỡng & đánh giá MISSING_LOCAL_FOLDER / MASS_DELETE_GUARD
+│   │       ├── sync-protocol.ts      # Single-flight, Mutex, ACK, Ephemeral Relay & LAN peer protocol
 │   │       └── sync-progress.ts      # SyncProgressTracker & formatSyncBytes (Dual-Bar)
 │   ├── desktop-agent/                # Node.js Sync Service cho Linux & Windows (Port 8384)
 │   │   └── src/
-│   │       ├── index.ts              # Khởi động Config, Watcher, Coordinator & HTTP/WS Server
+│   │       ├── index.ts              # Khởi động Config, Watcher, Coordinator, HTTP/WS & Graceful Shutdown
 │   │       ├── server.ts             # Node HTTP REST API + WebSocket (/ws) + phục vụ Web UI
 │   │       └── services/
 │   │           ├── config-service.ts       # Quản lý cấu hình & tự nạp .env
@@ -103,25 +108,27 @@ File `list-file.md` được lưu cả ở thư mục đồng bộ nội bộ l�
 │   │           ├── file-indexer.ts         # Quét thư mục + SHA-256 + .conflict
 │   │           ├── folder-watcher.ts       # Chokidar multi-zone + Debounce + Anti-Loop
 │   │           ├── google-drive-service.ts # OAuth2 + Streaming Upload/Download + list-file.md
-│   │           ├── sync-coordinator.ts     # Điều phối 3-way diff, Ephemeral Relay, Dual-Bar Progress
-│   │           └── telegram-service.ts     # Deep-Link Pairing 1-chạm + Thông báo 2 chiều
+│   │           ├── lan-transfer-service.ts # Khám phá peer LAN & truyền stream HTTP trực tiếp
+│   │           ├── sync-coordinator.ts     # Điều phối 3-way diff, .sync_trash, Ephemeral Relay & Dual-Bar
+│   │           └── telegram-service.ts     # Deep-Link Pairing 1-chạm & pendingByZone theo từng vùng
 │   ├── web-ui/                       # Giao diện React 18 + Vite + Tailwind CSS cho Desktop Web Dashboard
 │   │   └── src/
 │   │       ├── App.tsx
 │   │       ├── components/           # OnboardingView, FolderBrowserModal, SyncZonesPanel, ListFileTable...
 │   │       └── services/api.ts
-│   │   └── mobile-app/                   # Ứng dụng Android React Native (Expo SDK 58)
-│   │       ├── App.tsx                   # Màn hình chính: Zone Pills, File Explorer, Dual-Bar Progress
-│   │       └── src/
-│   │           ├── styles.ts             # StyleSheet tập trung cho toàn bộ Mobile UI
-│   │           ├── components/           # UiPrimitives, ZonesModal, SettingsModal, FileModals
-│   │           ├── services/
-│   │           │   ├── android-sync-engine.ts # Chu kỳ đồng bộ 2 chiều LAN/Drive & Dual-Bar
-│   │           │   ├── mobile-drive-api.ts    # Client Google Drive REST/Multipart & Telegram
-│   │           │   └── mobile-zones-service.ts # Quản lý Zone, quorum xóa, LAN probe & Safety resolve
-│   │           └── storage/
-│   │               ├── mobile-config.ts  # Lưu cấu hình + Auto RefreshToken 4G/5G + PC 1-Tap Bridge
-│   │               └── platform-fs.ts    # Adapter SAF (Android)
+│   └── mobile-app/                   # Ứng dụng Android React Native (Expo SDK 58)
+│       ├── App.tsx                   # Màn hình chính: cuộn toàn trang, Zone Pills, File Explorer, Dual-Bar
+│       └── src/
+│           ├── styles.ts             # StyleSheet tập trung cho toàn bộ Mobile UI
+│           ├── components/           # OnboardingFlow, UiPrimitives, ZonesModal, SettingsModal, FileModals
+│           ├── services/
+│           │   ├── android-sync-engine.ts    # Chu kỳ đồng bộ 2 chiều LAN/Drive & Dual-Bar
+│           │   ├── mobile-background-sync.ts # Đồng bộ ngầm định kỳ Android (expo-background-task)
+│           │   ├── mobile-drive-api.ts       # Client Google Drive REST/Multipart & Telegram
+│           │   └── mobile-zones-service.ts   # Quản lý Zone, quorum xóa, LAN probe & Safety resolve
+│           └── storage/
+│               ├── mobile-config.ts  # Lưu cấu hình + 1-Tap PKCE + Auto RefreshToken 4G/5G + PC Bridge
+│               └── platform-fs.ts    # Adapter SAF (Android) kèm Single-Flight & Mutex chống trùng thư mục
 ```
 
 ---
