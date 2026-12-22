@@ -74,5 +74,6 @@ cd android && ./gradlew assembleRelease
 File APK nằm tại `packages/mobile-app/android/app/build/outputs/apk/release/app-release.apk`.
 
 ### 3.4. Lưu ý vận hành trên điện thoại
+- **Khởi động lần đầu (Onboarding 2 bước bắt buộc)**: Khi cài mới APK, ứng dụng dẫn qua đúng 2 bước: **Bước 1** (Đăng nhập Google 1-chạm hoặc nhận khóa PC qua PIN) → **Bước 2** (Chọn/tạo vùng đồng bộ và chọn thư mục SAF; nếu thư mục đã có sẵn dữ liệu sẽ hiển thị hộp thoại chọn **Tạo thư mục con**, **Gộp chung**, hoặc **Chọn thư mục khác**).
 - **LAN & PC Bridge**: Lần đầu nhận khóa từ PC, nhập đúng địa chỉ LAN hiện tại của PC (ví dụ `http://192.168.1.x:8384`).
-- **Đồng bộ ngầm định kỳ (Background Sync)**: Có thể bật/tắt trực tiếp trong **Cài đặt (`⚙️`) → Đồng bộ ngầm định kỳ (khi đóng app)** và chọn chu kỳ `15 / 30 / 60 phút`. Trên một số máy Android (Xiaomi/OPPO/Vivo), nên tắt chế độ tiết kiệm pin cho app `FolderSync` để hệ điều hành không hoãn tác vụ nền.
+- **Đồng bộ ngầm định kỳ (Background Sync) & Xem phiên bản**: Bật/tắt trực tiếp trong **Menu góc trên phải (biểu tượng 2 vòng tròn) → Đồng bộ ngầm** và chọn chu kỳ `15 / 30 / 60 phút`. Có thể xem phiên bản & mã build hiện tại tại **Menu góc trên phải → Thiết bị & Chung**. Trên một số máy Android (Xiaomi/OPPO/Vivo), nên tắt chế độ tiết kiệm pin cho app `FolderSync` để hệ điều hành không hoãn tác vụ nền.
